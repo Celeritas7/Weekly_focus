@@ -9,7 +9,8 @@ const part = (start,end) => source.slice(source.indexOf(start),source.indexOf(en
 const plain = value => JSON.parse(JSON.stringify(value));
 function context() {
   const c = {TaskData,crypto:webcrypto,TextEncoder,Map,Set,entries:{},outbox:{},console:{warn(){}},
-    window:{},session:{user:{id:"owner"}},cloud:{board:"board"},boardScope:0,
+    window:{},session:{user:{id:"owner"}},cloud:{board:"board"},boardScope:0,meta:{},HELD:{},
+    localStorage:{getItem:()=>null,setItem(){}},saveHeld(){},toast(){},
     signedIn:()=>true,offlineKnown:()=>false,storedUid:()=>null,
     syncReady:()=>true,flushing:false,STALE:false,boardPulled:true,invPulled:true,
     BOARD_ITEM:"__board",TL_ITEM:"__timeline",IB_ITEM:"__inbox",CONF:{},recMigrating:false,
@@ -105,4 +106,33 @@ test("late acknowledgment cannot dequeue or publish into a different account/boa
   release();await pending;
   assert.deepEqual(Object.keys(c.outbox),["entry:keep"]);assert.deepEqual(Object.keys(c.entries),[]);
   assert.equal(Array.from(db.rows.values())[0].user_id,"owner");
+});
+
+test("upgrade preserves an explicitly pending legacy draft before removing only its board dirty keys",()=>{
+  const c=context(),local={weekOf:"2026-11-24",eowCarry:"offline original",wish:["keep"]},
+    cloud={weekOf:"2026-11-23",eowCarry:"remote original",wish:["remote"]};
+  c.meta=local;c.outbox["entry:__board"]={dk:["weekOf","eowCarry","wish"],row:{payload:{meta:local}}};
+  const map={__board:{meta:cloud}};
+  assert.equal(c.recoverLegacyWeekIntent(map),true);
+  assert.deepEqual(plain(c.outbox["entry:__board"].dk),["wish"]);
+  assert.deepEqual(map.__board.meta,cloud);
+  const key=Object.keys(map).find(k=>k.startsWith("__week_review:draft:"));
+  assert(key);assert.equal(map[key].carry,"offline original");assert.equal(map[key].week,"2026-11-23");
+  assert.equal(c.outbox["entry:"+key].row.payload.carry,"offline original");
+  assert.equal(c.weekSelection,"2026-11-24");
+});
+test("unassigned legacy draft stays recoverable and failed storage never discards the original queue",()=>{
+  const c=context(),local={weekOf:"week around New Year",eowNotes:"keep unassigned"};
+  c.meta=local;c.outbox["entry:__board"]={dk:["eowNotes"],row:{payload:{meta:local}}};
+  const remote={__board:{meta:{weekOf:"2026-11-23",eowNotes:"remote original"}}};
+  c.saveOutbox=()=>false;
+  assert.equal(c.recoverLegacyWeekIntent(remote),false);
+  assert.deepEqual(c.outbox["entry:__board"].dk,["eowNotes"]);
+  assert.equal(c.weekLegacyBlocked,true);
+  c.saveOutbox=()=>true;
+  assert.equal(c.recoverLegacyWeekIntent(remote),true);
+  const recovered=Object.values(remote).find(r=>r.recovered);
+  assert.equal(recovered.week,null);assert.equal(recovered.legacyWeek,"week around New Year");
+  assert.equal(recovered.notes,"keep unassigned");assert(!c.outbox["entry:__board"]);
+  assert.equal(remote.__board.meta.eowNotes,"remote original");
 });

@@ -74,7 +74,7 @@ test('queued unsafe and stale writes remain queued and never reach the database'
   // Stop at the next top-level function (cloudPullInventory in the current app).
   const next=source.indexOf('\n  async function ',start+10),stop=Math.min(end<0?Infinity:end,next<0?Infinity:next);
   let writes=0;
-  const c={syncReady:()=>true,flushing:false,session:{user:{id:'fixture-user'}},outbox:{'entry:a':{table:'weekly_focus_entries',row:{item_key:'a',payload:{taskSchemaVersion:2,subtasks:[]}},onConflict:'key'}},
+  const c={syncReady:()=>true,flushing:false,boardScope:0,session:{user:{id:'fixture-user'}},outbox:{'entry:a':{table:'weekly_focus_entries',row:{item_key:'a',payload:{taskSchemaVersion:2,subtasks:[]}},onConflict:'key'}},
     boardPulled:true,invPulled:true,STALE:false,BOARD_ITEM:'__board',taskWriteIssue:(k,p)=>D.writeIssue(p),OB_ERR:null,
     sb:{from:()=>({upsert:()=>{writes++;return Promise.resolve({})}})},saveOutbox:()=>{},updateCloudStatus:()=>{},saveCache:()=>{},recMigrating:false,navigator:{onLine:true}};
   vm.createContext(c);vm.runInContext(source.slice(start,stop),c);

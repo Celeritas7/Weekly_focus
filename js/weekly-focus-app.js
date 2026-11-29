@@ -1931,7 +1931,7 @@
   /* ---- meta (week + eow) ---- */
   var WEEK_PREFIX = "__week_review:";
   var weekSelection = null, weekDraftSelections = new Map(), weekOwnedDrafts = new Set();
-  var weekRecent = new Map(), weekSaving = false;
+  var weekRecent = new Map(), weekSaving = false, weekLegacyBlocked = false;
 
   // A week is a Monday-based civil date, independent of device timezone.
   // Never silently interpret ambiguous historical free-text labels.
@@ -1953,7 +1953,8 @@
   }
   function isWeekDraft(key, r) {
     return key.startsWith(WEEK_PREFIX + "draft:") && r && r.format === 1 &&
-      r.type === "weekly-draft" && canonicalWeek(r.week) === r.week &&
+      r.type === "weekly-draft" && ((typeof r.week === "string" && canonicalWeek(r.week) === r.week) ||
+        (r.week === null && r.recovered === true && typeof r.legacyWeek === "string")) &&
       Number.isSafeInteger(r.revision) && r.revision > 0;
   }
   // Saved time is provenance, not content identity. Canonical JSON also survives
@@ -2000,22 +2001,31 @@
       (currentWeekOwner() && cloud && cloud.board &&
         ((boardPulled && invPulled) || (localLoaded && CONF.inv != null))));
   }
+  function weekSelectionKey() {
+    var owner = currentWeekOwner();
+    return owner && cloud && cloud.board ? "wf_week_selection:" + owner + ":" + cloud.board : null;
+  }
   function selectedWeek() {
     if (weekSelection !== null) return weekSelection;
-    if (currentWeekOwner()) {
+    var key = weekSelectionKey();
+    if (key) {
       try {
-        var stored = localStorage.getItem(lsKey("wf_week_selection"));
+        var stored = localStorage.getItem(key);
         if (stored !== null) { weekSelection = stored; return stored; }
       } catch (e) {}
     }
     return String(meta.weekOf || "");
   }
-  function setSelectedWeek(value) {
+  function rememberWeek(value) {
     weekSelection = value;
-    if (currentWeekOwner()) {
-      try { localStorage.setItem(lsKey("wf_week_selection"), value); }
+    var key = weekSelectionKey();
+    if (key) {
+      try { localStorage.setItem(key, value); }
       catch (e) { toast("This device could not remember the selected week."); }
     }
+  }
+  function setSelectedWeek(value) {
+    rememberWeek(value);
     renderWeekDraft();
   }
   function legacyWeekDraft() {
@@ -2023,7 +2033,7 @@
   }
   function weekDraftOptions(week) {
     return Object.keys(entries).filter(function (key) {
-      return isWeekDraft(key,entries[key]) && entries[key].week === week;
+      return isWeekDraft(key,entries[key]) && (entries[key].week === week || entries[key].week === null);
     }).sort(function (a,b) {
       return String(entries[b].savedAt).localeCompare(String(entries[a].savedAt)) || b.localeCompare(a);
     });
@@ -2034,17 +2044,23 @@
     var choice = $("weekDraftChoice"), selected = weekDraftSelections.get(week);
     var matchesLegacy = hasLegacy && weekIdentity(meta.weekOf) === weekIdentity(raw);
     if (!(selected === "@blank" || (selected === "@legacy" && hasLegacy) || keys.includes(selected))) {
-      selected = keys[0] || (matchesLegacy ? "@legacy" : "@blank");
+      // Unassigned recovery notes require an explicit selection; do not
+      // automatically attribute them to the currently selected date.
+      selected = keys.find(function (key) { return entries[key].week === week && week !== null; }) ||
+        (matchesLegacy ? "@legacy" : "@blank");
     }
-    // Do not silently switch the selected draft if a different device syncs.
-    if (week) weekDraftSelections.set(week,selected);
+    // Pin an existing/explicitly selected draft, not the automatic empty
+    // placeholder shown before the first cloud pull.
+    if (selected !== "@blank" || weekDraftSelections.has(week)) weekDraftSelections.set(week,selected);
     choice.innerHTML = '<option value="@blank">New blank draft</option>' +
       (hasLegacy ? '<option value="@legacy">' + esc("Legacy board notes · " + (meta.weekOf || "unassigned")) + '</option>' : "") +
       keys.map(function (key,i) {
-        return '<option value="' + esc(key) + '">' + esc("Draft " + (keys.length-i) + " · " +
-          new Date(entries[key].savedAt).toLocaleString() + (weekOwnedDrafts.has(key) ? " · this editor" : "")) + '</option>';
+        var r = entries[key];
+        return '<option value="' + esc(key) + '">' + esc((r.recovered ? "Recovered legacy draft" : "Draft " + (keys.length-i)) +
+          (r.week === null ? " · unassigned: " + (r.legacyWeek || "no date") : "") + " · " +
+          new Date(r.savedAt).toLocaleString() + (weekOwnedDrafts.has(key) ? " · this editor" : "")) + '</option>';
       }).join("");
-    choice.value = selected; choice.disabled = !week || !weekEditorAvailable();
+    choice.value = selected; choice.disabled = !weekEditorAvailable();
     var draft = selected === "@legacy" ? legacy : (entries[selected] || {});
     // Old text-only dates remain visible for copying, but new writes require a valid date.
     var editable = !!week && !!weekEditorAvailable();
@@ -2058,7 +2074,7 @@
       "Editing another draft creates your own copy; existing versions are kept.";
     $("saveWeekProgress").disabled = !editable;
   }
-  function storeWeekRow(key,payload,immutable) {
+  function storeWeekRow(key,payload,immutable,deferFlush) {
     // Use the original user/board-scoped durable queue. Never write a legacy
     // board blob for a new weekly draft. The existing composite PK isolates
     // identical keys on different accounts and boards.
@@ -2069,7 +2085,7 @@
       method:immutable ? "week-insert" : "week-draft", onConflict:"user_id,board_id,item_key",
       row:{board_id:cloud.board,item_key:key,payload:payload,updated_at:nowISO()}};
     var durable = saveOutbox();
-    if (durable) flushOutbox();
+    if (durable && !deferFlush) flushOutbox();
     updateCloudStatus(); saveCache();
     return durable;
   }
@@ -2090,6 +2106,74 @@
       savedAt:nowISO(),wins:$("eowDone").value,carry:$("eowCarry").value,notes:$("eowNotes").value};
     if (!storeWeekRow(key,draft,false)) toast("Draft is in this open page but could not be stored on this device. Copy it before closing.");
     renderWeekDraft();
+  }
+  // Upgrade only explicitly pending legacy week fields, not the board's
+  // confirmed notes. Persist a separate recovery draft before removing those
+  // fields from the old whole-board write. All unrelated dirty keys remain.
+  var WEEK_LEGACY_FIELDS = ["weekOf","eowDone","eowCarry","eowNotes"];
+  function preserveLegacyWeekDraft(source,map) {
+    if (!source || typeof source !== "object") return null;
+    var raw = String(source.weekOf || ""), date = canonicalWeek(raw);
+    var draft = {format:1,type:"weekly-draft",week:date,recovered:true,legacyWeek:raw,
+      revision:1,savedAt:nowISO(),wins:String(source.eowDone || ""),
+      carry:String(source.eowCarry || ""),notes:String(source.eowNotes || "")};
+    var existing = Object.keys(map).find(function (key) {
+      var r = map[key];
+      return isWeekDraft(key,r) && r.week === date &&
+        (date !== null || r.legacyWeek === raw) && r.wins === draft.wins &&
+        r.carry === draft.carry && r.notes === draft.notes;
+    });
+    if (existing) return !outbox["entry:" + existing] || saveOutbox() ? existing : null;
+    if (!crypto.randomUUID) return null;
+    var key = WEEK_PREFIX + "draft:" + (date || "unassigned") + ":" + crypto.randomUUID();
+    if (!storeWeekRow(key,draft,false,true)) return null;
+    map[key] = draft;
+    return key;
+  }
+  function recoverLegacyWeekIntent(map) {
+    if (!map[BOARD_ITEM] || !map[BOARD_ITEM].meta) return true;
+    var pending = outbox["entry:" + BOARD_ITEM], held = HELD.dk || {};
+    var dirty = (pending && pending.dk) || [];
+    var oldFields = dirty.filter(function (k) { return WEEK_LEGACY_FIELDS.includes(k); });
+    var heldFields = WEEK_LEGACY_FIELDS.filter(function (k) { return Object.prototype.hasOwnProperty.call(held,k); });
+    if (!oldFields.length && !heldFields.length) { weekLegacyBlocked = false; return true; }
+    var sources = [];
+    if (oldFields.length) sources.push({value:pending.row && pending.row.payload && pending.row.payload.meta,fields:oldFields});
+    if (heldFields.length) {
+      var heldValue = Object.assign({},CONF.meta || meta);
+      heldFields.forEach(function (k) { heldValue[k] = held[k].v; });
+      sources.push({value:heldValue,fields:heldFields});
+    }
+    var saved = [];
+    for (var i=0;i<sources.length;i++) {
+      var key = preserveLegacyWeekDraft(sources[i].value,map);
+      if (!key) {
+        weekLegacyBlocked = true;
+        OB_ERR = "Could not preserve an unsent legacy weekly draft. Board upload paused; the original queue is kept.";
+        updateCloudStatus();
+        return false;
+      }
+      saved.push(key);
+    }
+    // If there was no new selection preference, restore the locally intended
+    // week. Recovery of an ambiguous label stays unassigned and selectable.
+    var last = sources[sources.length-1], chosen = selectedWeek();
+    if (weekSelection === null && last.fields.includes("weekOf")) {
+      rememberWeek(String(last.value.weekOf || "")); chosen = selectedWeek();
+    }
+    var date = canonicalWeek(chosen), current = weekDraftSelections.get(date), recovered = map[saved[saved.length-1]];
+    if (recovered && recovered.week === date && (!current || current === "@legacy")) {
+      weekDraftSelections.set(date,saved[saved.length-1]);
+    }
+    if (oldFields.length) {
+      pending.dk = dirty.filter(function (k) { return !WEEK_LEGACY_FIELDS.includes(k); });
+      if (!pending.dk.length) delete outbox["entry:" + BOARD_ITEM];
+      saveOutbox(); // the recovery draft was already durably queued
+    }
+    heldFields.forEach(function (k) { delete held[k]; });
+    if (heldFields.length) saveHeld();
+    weekLegacyBlocked = false;
+    return true;
   }
   function overlayRecentWeeks(map) {
     // A pull can begin before an insert/update is acknowledged. Keep the
@@ -3184,7 +3268,7 @@
     for (var i = 0; i < keys.length; i++) {
       if (scope !== boardScope) return;
       var op = outbox[keys[i]];
-      if (!op || (keys[i] === "entry:" + BOARD_ITEM && !boardPulled) || (keys[i] === "inv" && !invPulled)) continue;   // v104 (R1): a whole-document write never goes up before its first pull
+      if (!op || (keys[i] === "entry:" + BOARD_ITEM && (!boardPulled || weekLegacyBlocked)) || (keys[i] === "inv" && !invPulled)) continue;   // v104 (R1): a whole-document write never goes up before its first pull
       if (STALE) continue;   // hold every queued write until this client updates
       // Inspect the remote task format before replaying offline task edits/deletes.
       if (!boardPulled && op.table === "weekly_focus_entries" && /^(app|study|office):/.test(op.row ? op.row.item_key : op.match.item_key)) continue;
@@ -3311,6 +3395,9 @@
         }   // v104: the board row is merged per key below
         if (qk.indexOf("del:") === 0 && !TASK_LOCKS[qk.slice(4)]) { delete map[qk.slice(4)]; delete remoteSubsBy[qk.slice(4)]; }
       });
+      // Before merging the legacy board, recover explicitly pending old
+      // review notes without replacing the cloud's confirmed legacy notes.
+      if (!recoverLegacyWeekIntent(map)) return;
       var recRows = {}, recLocal = { cvault: meta.cvault, cchats: meta.cchats }, recLegacy = {};   // v103
       Object.keys(map).forEach(function (k) { if (recKey(k)) { recRows[k] = map[k]; delete map[k]; delete remoteSubsBy[k]; } });
       if (map[BOARD_ITEM] && map[BOARD_ITEM].meta) recLegacy = { cvault: map[BOARD_ITEM].meta.cvault, cchats: map[BOARD_ITEM].meta.cchats };
@@ -4128,7 +4215,7 @@
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
     boardScope++; flushing = false;
-    weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false;
+    weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false;
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
     treeOpen.clear(); TASK_LOCKS = {}; entries = {}; targetOrder = []; meta = {}; detailOpen = {}; outbox = {}; invTs = ""; invPulled = false; firstPull = true; boardU = 0; lastCloudSig = ""; boardPulled = false; boardDirty = false; REC_SIG = {}; recMigrating = false; TRASH = {}; HELD = {}; CONF = { inv: null, tl: null, ib: null, meta: null, t: null }; localLoaded = false; STALE = false; SEEN = { ent: false, inv: false };   // v105 / v106
   }
@@ -6369,7 +6456,7 @@
     $("weekHistoryVersion").addEventListener("change", function () { renderWeekHistory(); });
     $("weekDraftChoice").addEventListener("change", function () {
       var week = canonicalWeek(selectedWeek());
-      if (week && weekEditorAvailable()) { weekDraftSelections.set(week,this.value); renderWeekDraft(); }
+      if (weekEditorAvailable()) { weekDraftSelections.set(week,this.value); renderWeekDraft(); }
     });
     if (window.WFStartup) window.WFStartup.step("Preparing the Sphere");
     setTimeout(releaseHolds, 3000); setInterval(releaseHolds, 30000);   // 24h holds
