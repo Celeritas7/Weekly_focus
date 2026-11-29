@@ -266,7 +266,16 @@
       if (!state.loaded) { syncErr = "Could not open saved Code files. Reload to retry; your files are kept."; paintOwner(); return; }
       ownerReady = true;
       try { sel = Object.assign(sel, JSON.parse(lsGet(ownerKey("wfc_sel", owner)) || "{}")); openF = JSON.parse(lsGet(ownerKey("wfc_openf", owner)) || "{}") || {}; } catch (e) {}
-      if (!folderOk(sel.folder)) sel.folder = ""; if (!cur() || mobile()) sel.file = "";
+      if (!folderOk(sel.folder)) sel.folder = "";
+      var reopened = cur();
+      // Phone: return to the containing folder, not a hidden file viewer.
+      // Resolve only against the active owner's loaded records. Older saved
+      // selections may have a file and an unrelated folder (including root).
+      if (mobile()) {
+        if (reopened) sel.folder = folderOk(reopened.folder) ? (reopened.folder || "") : "";
+        sel.file = "";
+      } else if (!reopened) sel.file = "";
+      saveSel();
       Object.keys(items).forEach(function (id) { enqueue(id, state); });
       paintOwner(); paintTree(); paintViewer(); pull();
     });
@@ -681,7 +690,18 @@
   }
 
   /* ---------- actions ---------- */
-  function open(id) { sel.file = id; ver = -1; showHist = false; showMore = false; showFind = false; var r = items[id]; if (r && folderOk(r.folder)) { var f = r.folder; while (f) { openF[f] = 1; f = items[f] && folderOk(items[f].parent) ? items[f].parent : ""; } } saveSel(); paintTree(); paintViewer(); if (mobile()) window.scrollTo({ top: 0 }); }
+  function open(id) {
+    sel.file = id; ver = -1; showHist = false; showMore = false; showFind = false;
+    var r = cur();
+    if (r) {
+      if (mobile()) sel.folder = folderOk(r.folder) ? (r.folder || "") : "";
+      if (folderOk(r.folder)) {
+        var f = r.folder;
+        while (f) { openF[f] = 1; f = items[f] && folderOk(items[f].parent) ? items[f].parent : ""; }
+      }
+    }
+    saveSel(); paintTree(); paintViewer(); if (mobile()) window.scrollTo({ top: 0 });
+  }
   function copyText(t, btn) {
     var ctx = captureScope();
     function done() { if (!isCurrent(ctx)) return; if (btn) { btn.textContent = "Copied ✓"; setTimeout(function () { btn.textContent = "Copy"; }, 1400); } toast("Copied " + lines(t).toLocaleString() + " lines"); }
@@ -820,7 +840,15 @@
       var fi = e.target.closest(".wfc-file"); if (fi) { open(fi.getAttribute("data-id")); return; }
       var vr = e.target.closest("[data-ver]"); if (vr) { ver = +vr.getAttribute("data-ver"); var keep = showHist; paintViewer(); showHist = keep; paintTop(); return; }
       var a = e.target.closest("[data-wfa]"); if (!a) return; var k = a.getAttribute("data-wfa"), r = cur();
-      if (k === "back") { sel.file = ""; saveSel(); paintTree(); paintViewer(); return; }
+      if (k === "back") {
+        if (mobile() && r) {
+          // Search results and files moved while viewing return to the
+          // current containing folder, rather than an unrelated listing.
+          sel.folder = folderOk(r.folder) ? (r.folder || "") : "";
+          q = ""; $("wfcQ").value = ""; clearTimeout(qT);
+        }
+        sel.file = ""; saveSel(); paintTree(); paintViewer(); return;
+      }
       if (!r) return;
       if (k === "copy") copyText(viewCode(r), a);
       else if (k === "find") { showFind = !showFind; if (!showFind) { clearFind(); paintHits(); } paintTop(); var fq = $("wfcFindQ"); if (fq) fq.focus(); }

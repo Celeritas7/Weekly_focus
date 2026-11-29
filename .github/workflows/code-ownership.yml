@@ -8,7 +8,7 @@ on:
       - 'tests/code-*.cjs'
       - '.github/workflows/code-ownership.yml'
   push:
-    branches: [main]
+    branches: [main, correction/c2-code-offline-navigation]
     paths:
       - 'js/wf-code.js'
       - 'js/wf-code-hl.js'
@@ -31,6 +31,7 @@ jobs:
       - run: npm install --no-save --package-lock=false --ignore-scripts playwright@1.64.0
       - run: npx playwright install --with-deps chromium
       - run: node tests/code-ownership-browser.cjs
+      - run: node tests/code-browser.cjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
