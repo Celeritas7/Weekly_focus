@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v191", BUILD_N = 191;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v192", BUILD_N = 192;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -4530,7 +4530,7 @@
     if (akTickStop) akTickStop(); akTickStop=null;
     clearInterval(akPoll); akPoll=null;
     clearTimeout(rmT); rmT=null;
-    rmBusy=false; rmBlocked={}; rmErr={}; rmDoneLogged=false;
+    rmBusy=false; rmBlocked={}; rmErr={}; rmDoneLogged=false; rmFairness=null;
     akReplyBusy=null; akPollBusy=null; akPushBusy.clear();
     if (window.wf) {
       if (window.wf.banner) window.wf.banner.stop();
@@ -4689,6 +4689,9 @@
     // sending. Merge into fresh storage before the exact transport row drains.
     return rmRecordPublication(ctx,p.src_addr.item_key,p.payload,true);
   }
+  // R3D: rotate by stable address, not by the changing array index. The
+  // cursor is scheduling-only, scoped to the active board generation.
+  var rmFairness=null;
   function rmSoon() { clearTimeout(rmT); rmT = setTimeout(rmSync, 1500); }
   async function rmSync() {
     var ctx=rmScope(),hub=akHub;
@@ -4712,10 +4715,18 @@
           });
         } catch (e) { if (!rmCurrent(ctx) || hub!==akHub) return; console.warn("[rm] task source held for confirmation",k,e.message); }
       }
-      for (var i = 0; i < jobs.length && i < 50; i++) {
+      if (!rmFairness || !rmCurrent(rmFairness.ctx)) rmFairness={ctx:ctx,last:null};
+      var fairness=rmFairness;
+      jobs.forEach(function(j){ j.address=rmSeenKey(ctx,j.k,j.p.id); });
+      jobs.sort(function(a,b){ return a.address<b.address ? -1 : a.address>b.address ? 1 : 0; });
+      var start=fairness.last===null ? 0 : jobs.findIndex(function(j){return j.address>fairness.last;});
+      if (start<0) start=0;
+      var attempts=0;
+      for (var i=0; i<jobs.length && attempts<50; i++) {
         if (!rmCurrent(ctx) || hub!==akHub) return;
-        var j = jobs[i], pre = j.k.split(":")[0];
+        var j=jobs[(start+i)%jobs.length], pre=j.k.split(":")[0];
         if (rmBlocked[pre]) continue;
+        fairness.last=j.address; attempts++;
         try {
           var res = await hub.publish({ to: "rm", kind: "task.upsert", addr: { board_id: board, item_key: j.k, sub_id: j.p.id }, clock: j.p.u, payload: j.p });
           if (!rmCurrent(ctx) || hub!==akHub) return;
@@ -4730,7 +4741,7 @@
       }
       if (!rmCurrent(ctx) || hub!==akHub) return;
       if (!jobs.length && !rmDoneLogged) { rmDoneLogged = true; console.info("[rm] backfill done \u00b7 " + Object.keys(seen).length + " task.upsert rows sent from this device" + (Object.keys(rmErr).length ? " \u00b7 errors " + JSON.stringify(rmErr) : " \u00b7 no errors")); }
-      if (n) console.info("[rm] published " + n + " task.upsert" + (jobs.length > 50 ? " (" + (jobs.length - 50) + " left for the next tick)" : ""));
+      if (n) console.info("[rm] published " + n + " task.upsert (" + attempts + " attempted this tick)");
     } catch (e) { if (rmCurrent(ctx) && hub===akHub) console.warn("[rm] publication held; history preserved",e.message); }
     finally { if (rmBusy===ctx) rmBusy=false; }
   }
