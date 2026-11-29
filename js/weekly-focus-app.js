@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v185", BUILD_N = 185;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v186", BUILD_N = 186;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -3570,22 +3570,56 @@
       return scope === boardScope && client === sb && signedIn() && key === FG_SCOPE && key === fgScopeKey() &&
         read === FG_READ && mutation === FG_MUTATION;
     }
+    // R2E: both tables have scoped primary keys. Use all remaining key
+    // columns for deterministic ordering; an exact count avoids mistaking a
+    // shorter server-imposed page limit for the end of the result.
+    async function readAll(table, columns, keys) {
+      var rows = [], seen = new Set(), total = null, PAGE = 500;
+      while (current()) {
+        var q = client.from(table).select(columns, { count: "exact" }).eq("user_id", owner).eq("board_id", board);
+        keys.forEach(function (k) { q = q.order(k, { ascending: true }); });
+        var page = await q.range(rows.length, rows.length + PAGE - 1);
+        if (!current()) return null;
+        if (!page || page.error) throw (page && page.error) || new Error("Missing Focus group page");
+        if (!Array.isArray(page.data) || !Number.isSafeInteger(page.count) || page.count < 0)
+          throw new Error("Unverified Focus group page count");
+        if (total === null) total = page.count;
+        if (total !== page.count || page.data.length > PAGE || rows.length + page.data.length > total)
+          throw new Error("Focus group result changed during pagination");
+        for (var r of page.data) {
+          var parts = keys.map(function (k) { return r && r[k]; });
+          if (parts.some(function (v) { return typeof v !== "string" || !v; }))
+            throw new Error("Invalid Focus group row identity");
+          var identity = JSON.stringify(parts);
+          if (seen.has(identity)) throw new Error("Repeated Focus group row during pagination");
+          seen.add(identity); rows.push(r);
+        }
+        if (rows.length === total) return rows;
+        if (!page.data.length) throw new Error("Incomplete Focus group page");
+      }
+      return null; // a newer read, mutation, or scope transition owns the view
+    }
     try {
-      var a = await client.from("weekly_focus_groups").select("id,name,note,hue,ord,focus,archived_at,updated_at").eq("user_id", owner).eq("board_id", board);
-      if (!current()) return;
-      if (a.error) throw a.error;
-      var b = await client.from("weekly_focus_group_apps").select("item_key,group_id").eq("user_id", owner).eq("board_id", board);
-      if (!current()) return;
-      if (b.error) throw b.error;
-      var map = {};
-      (b.data || []).forEach(function (r) { (map[r.item_key] = map[r.item_key] || []).push(r.group_id); });
-      var next = fgOverlayPending(a.data || [], map);
+      var a = await readAll("weekly_focus_groups", "id,name,note,hue,ord,focus,archived_at,updated_at", ["id"]);
+      if (!current() || !a) return;
+      var b = await readAll("weekly_focus_group_apps", "item_key,group_id", ["item_key", "group_id"]);
+      if (!current() || !b) return;
+      var ids = new Set(a.map(function (g) { return g.id; })), map = Object.create(null);
+      b.forEach(function (r) {
+        if (!ids.has(r.group_id)) throw new Error("Membership references a group missing from this refresh");
+        (map[r.item_key] = map[r.item_key] || []).push(r.group_id);
+      });
+      var next = fgOverlayPending(a, map);
       var changed = !FG_READY || fgSigOf(next.groups, next.map) !== fgSigOf(FG.groups, FG.map);
-      FG.groups = next.groups; FG.map = next.map; FG_READY = true;
-      fgSaveLocal(); // an empty successful pull is also an owned, usable cache
+      if (!current()) return;
+      // Do not expose a partial or unpersisted replacement snapshot. Keep
+      // the existing envelope, the latest navigation state and pending edits.
+      localStorage.setItem(key, JSON.stringify({ v: 1, groups: next.groups, map: next.map, collapsed: FG_COLL }));
+      FG.groups = next.groups; FG.map = next.map; FG_READY = true; FG.warned = false;
       if (changed) syncRender();
     } catch (e) { if (current() && !FG.warned) { FG.warned = true; console.warn("[fg] focus groups not synced — keeping this account/board's last copy", e && e.message); } }
   }
+
   // Preserve in-progress typing across a sync-driven re-render: the never-saved
   // "Add subtask" box, plus whatever field is focused (value + caret).
   function syncRender() {

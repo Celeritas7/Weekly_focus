@@ -53,18 +53,35 @@ function context(storage=new Map()) {
 function signIn(c,owner,board="same") {
   c.resetBoardState(); c.session={user:{id:owner}}; c.lastUid=owner;c.cloud.board=board;c.fgLoadLocal();
 }
-function db(groups,members) {
+function db(groups,members,opts={}) {
   const reads=[],writes=[];
   return {reads,writes,from(table){
-    return {select(){
-      const filters={};return {eq(field,value){
-        filters[field]=value;
-        if(field==="board_id"){reads.push({table,filters:{...filters}});return Promise.resolve({data:table==="weekly_focus_groups"?groups:members,error:null});}
-        return this;
-      }};
+    return {select(columns,options){
+      const filters={},order=[];let bounds=null;
+      const q={eq(field,value){filters[field]=value;return q},
+        order(field,settings){order.push(field);assert.equal(settings?.ascending,true);return q},
+        range(from,to){bounds=[from,to];return q},
+        then(ok,bad){return Promise.resolve().then(async()=>{
+          const all=(table==="weekly_focus_groups"?groups:members).slice();
+          all.sort((a,b)=>{for(const k of order){if(a[k]<b[k])return -1;if(a[k]>b[k])return 1;}return 0});
+          const from=bounds?bounds[0]:0,to=bounds?bounds[1]+1:all.length;
+          const query={table,filters:{...filters},order:order.slice(),range:bounds, count:options?.count??null};
+          reads.push(query);
+          const result={data:plain(all.slice(from,Math.min(to,from+(opts.cap??1000)))),count:all.length,error:null};
+          if(opts.page){const override=await opts.page(query,result,reads.length);if(override!==undefined)return override;}
+          return result;
+        }).then(ok,bad)}};
+      return q;
     },async upsert(row){writes.push({table,row:plain(row)});return {error:null}},delete(){return {async match(row){writes.push({table,delete:plain(row)});return {error:null}}}}};
   }};
 }
+function gate(){
+  let release,hit;
+  const started=new Promise(r=>hit=r),wait=new Promise(r=>release=r);
+  return {started,wait,release,hit};
+}
+const largeGroups=n=>Array.from({length:n},(_,i)=>({id:"g_"+String(i).padStart(5,"0"),name:"Group "+i,ord:i}));
+const largeMembers=groups=>groups.map(g=>({item_key:appId,group_id:g.id}));
 test("unassigned legacy group/cache and collapsed navigation never load before or after sign-in",()=>{
   const old=JSON.stringify(cache("private A",true,true)), oldNav=JSON.stringify({[gid]:true});
   const c=context(new Map([["wf_fg_cache",old],["wf_fg_collapsed",oldNav]]));
@@ -118,8 +135,8 @@ test("first successful empty pull establishes only its scope; group writes carry
   c.sb=db([],[]);await c.cloudPullGroups();
   assert.equal(c.fgCanEdit(),true);assert.deepEqual(JSON.parse(c.storage.get(key("B","other"))).groups,[]);
   assert.deepEqual(plain(c.sb.reads),[
-    {table:"weekly_focus_groups",filters:{user_id:"B",board_id:"other"}},
-    {table:"weekly_focus_group_apps",filters:{user_id:"B",board_id:"other"}}
+    {table:"weekly_focus_groups",filters:{user_id:"B",board_id:"other"},order:["id"],range:[0,499],count:"exact"},
+    {table:"weekly_focus_group_apps",filters:{user_id:"B",board_id:"other"},order:["item_key","group_id"],range:[0,499],count:"exact"}
   ]);
   const g=c.fgCreate("my group");assert(g);
   assert.equal(c.fgSet(appId,g.id,true),true);c.fgArchive(g,true);assert.equal(c.fgArchived(appId),true);
@@ -141,32 +158,145 @@ test("a wrong-scope queued group operation is held unsent, never relabeled to th
 test("late first or second group query cannot change the next account/board or its cache",async()=>{
   for(const step of [1,2]){
     const c=context(new Map([[key("A","same"),JSON.stringify(cache("A"))],[key("B","same"),JSON.stringify(cache("B"))]]));
-    signIn(c,"A");let release,started;const gate=new Promise(r=>release=r),ready=new Promise(r=>started=r);
-    let calls=0;c.sb={from(){return {select(){return {eq(field){if(field!=="board_id")return this;calls++;
-      if(calls===step){started();return gate;}return Promise.resolve({data:[group("A delayed")],error:null});
-    }}}}}};
-    const pull=c.cloudPullGroups();await ready;signIn(c,"B");
-    const before=c.storage.get(key("B","same"));release({data:step===1?[group("A delayed")]:[{item_key:appId,group_id:gid}],error:null});
+    signIn(c,"A");const g=gate();
+    c.sb=db([group("A delayed")],[{item_key:appId,group_id:gid}],{page:async(q,r,n)=>{
+      if(n===step){g.hit();await g.wait;}return r;
+    }});
+    const pull=c.cloudPullGroups();await g.started;signIn(c,"B");
+    const before=c.storage.get(key("B","same"));g.release();
     await pull;assert.equal(c.FG.groups[0].name,"B");assert.equal(c.storage.get(key("B","same")),before);
     assert.equal(c.renders,0);
   }
 });
 test("a group pull begun before a local mutation cannot replace its cache, even after queue acknowledgment",async()=>{
   const c=context(new Map([[key("A","same"),JSON.stringify(cache("A"))]]));signIn(c,"A");
-  let release;const gate=new Promise(r=>release=r);const remote=db([],[]);
-  const original=remote.from;remote.from=table=>{
-    const api=original.call(remote,table);
-    if(table==="weekly_focus_groups")api.select=()=>({eq(field){return field==="board_id"?gate:this}});
-    return api;
-  };
-  c.sb=remote;const pull=c.cloudPullGroups();
+  const hold=gate(),remote=db([group("old remote")],[],{page:async(q,r,n)=>{if(n===1){hold.hit();await hold.wait;}return r}});
+  c.sb=remote;const pull=c.cloudPullGroups();await hold.started;
   const g=c.fgById(gid);g.name="new local";c.fgPushGroup(g);await c.flushOutbox();
-  assert.deepEqual(Object.keys(c.outbox),[]);release({data:[group("old remote")],error:null});await pull;
+  assert.deepEqual(Object.keys(c.outbox),[]);hold.release();await pull;
   assert.equal(c.FG.groups[0].name,"new local");assert.equal(JSON.parse(c.storage.get(key("A","same"))).groups[0].name,"new local");
 });
 test("failed membership query preserves the complete previous snapshot and never writes partial results",async()=>{
   const c=context(new Map([[key("A","same"),JSON.stringify(cache("A",true))]]));signIn(c,"A");
-  c.sb={from(table){return {select(){return {eq(field){return field==="board_id"?Promise.resolve(table==="weekly_focus_groups"?{data:[group("new")]}:{error:Error("offline")}):this}}}}}};
+  c.sb=db([group("new")],[],{page(q,r){return q.table==="weekly_focus_group_apps"?{error:Error("offline")}:r}});
   const before=c.storage.get(key("A","same"));await c.cloudPullGroups();
   assert.equal(c.fgArchived(appId),true);assert.equal(c.FG.groups[0].name,"A");assert.equal(c.storage.get(key("A","same")),before);
+});
+
+test("R2E retrieves more than 1000 groups and memberships without overwriting a complete cache with a prefix",async()=>{
+  const groups=largeGroups(1201),members=largeMembers(groups);
+  members.push({item_key:"app:other",group_id:groups[0].id},{item_key:"app:other",group_id:groups[1200].id});
+  const saved={v:1,groups,map:{[appId]:groups.map(g=>g.id),"app:other":[groups[0].id,groups[1200].id]},collapsed:{}};
+  const c=context(new Map([[key("A","same"),JSON.stringify(saved)]]));signIn(c,"A");
+  c.sb=db(groups.slice().reverse(),members.slice().reverse());await c.cloudPullGroups();
+  assert.equal(c.FG.groups.length,1201);assert.equal(c.fgIds(appId).length,1201);
+  assert.deepEqual(plain(c.fgIds(appId)),groups.map(g=>g.id));
+  assert.deepEqual(plain(c.fgIds("app:other")),[groups[0].id,groups[1200].id]);
+  assert.deepEqual(c.sb.reads.map(q=>q.range[0]),[0,500,1000,0,500,1000]);
+  for(const q of c.sb.reads){
+    assert.deepEqual(q.filters,{user_id:"A",board_id:"same"});
+    assert.equal(q.count,"exact");
+    assert.deepEqual(q.order,q.table==="weekly_focus_groups"?["id"]:["item_key","group_id"]);
+    assert.equal(q.range[1]-q.range[0],499);
+  }
+  const restored=context(c.storage);signIn(restored,"A");
+  assert.equal(restored.FG.groups.length,1201);assert.equal(restored.fgIds(appId).length,1201);
+});
+test("R2E shorter server caps and exact-multiple totals do not truncate the next page",async()=>{
+  const groups=largeGroups(1000),members=largeMembers(groups);
+  for(const cap of [137,250,500]){
+    const c=context();signIn(c,"A");c.sb=db(groups.slice().reverse(),members.slice().reverse(),{cap});
+    await c.cloudPullGroups();assert.equal(c.FG.groups.length,1000);assert.equal(c.fgIds(appId).length,1000);
+    const offsets=c.sb.reads.filter(q=>q.table==="weekly_focus_group_apps").map(q=>q.range[0]);
+    assert.deepEqual(offsets,Array.from({length:Math.ceil(1000/cap)},(_,i)=>i*cap));
+  }
+});
+test("R2E later page failure in either table retains memory and the prior complete cache",async()=>{
+  const groups=largeGroups(1201),members=largeMembers(groups);
+  for(const table of ["weekly_focus_groups","weekly_focus_group_apps"]){
+    const c=context(new Map([[key("A","same"),JSON.stringify(cache("last complete",true,true))]]));signIn(c,"A");
+    const before=c.storage.get(key("A","same")),memory=plain([c.FG.groups,c.FG.map]);
+    c.sb=db(groups,members,{page(q,r){if(q.table===table&&q.range[0]===500)return {error:Error("interrupted")};return r;}});
+    await c.cloudPullGroups();assert.deepEqual(plain([c.FG.groups,c.FG.map]),memory);
+    assert.equal(c.storage.get(key("A","same")),before);assert.equal(c.renders,0);assert.equal(c.FG_READY,true);
+    c.sb=db(groups,members);await c.cloudPullGroups();
+    assert.equal(c.FG.groups.length,1201);assert.equal(c.fgIds(appId).length,1201);assert.equal(c.renders,1);
+  }
+});
+test("R2E incomplete, inconsistent, duplicate or invalid pages and orphan memberships hold the last snapshot",async()=>{
+  const groups=largeGroups(1201),members=largeMembers(groups);
+  const bad=[
+    r=>({...r,count:null}),r=>({...r,count:r.count+1}),r=>({...r,data:[]}),
+    r=>({...r,data:null}),r=>({...r,data:[members[0],...r.data.slice(1)]}),
+    r=>({...r,data:[{item_key:null,group_id:groups[0].id},...r.data.slice(1)]}),
+    r=>({...r,data:[{item_key:appId,group_id:"missing-group"},...r.data.slice(1)]})
+  ];
+  for(const corrupt of bad){
+    const c=context(new Map([[key("A","same"),JSON.stringify(cache("kept"))]]));signIn(c,"A");
+    const before=c.storage.get(key("A","same"));c.sb=db(groups,members,{page(q,r){
+      return q.table==="weekly_focus_group_apps"&&q.range[0]===500?corrupt(r):r;
+    }});
+    await c.cloudPullGroups();assert.equal(c.FG.groups[0].name,"kept");
+    assert.equal(c.storage.get(key("A","same")),before);assert.equal(c.renders,0);
+  }
+});
+test("R2E a failed first refresh never establishes an editable partial cache",async()=>{
+  const groups=largeGroups(1201),members=largeMembers(groups),c=context();signIn(c,"A");
+  c.sb=db(groups,members,{page(q,r){return q.table==="weekly_focus_group_apps"&&q.range[0]===500?{error:Error("offline")}:r}});
+  await c.cloudPullGroups();assert.equal(c.FG.groups.length,0);assert.equal(c.FG_READY,false);
+  assert.equal(c.fgCanEdit(),false);assert.equal(c.storage.has(key("A","same")),false);
+});
+test("R2E a local edit and its acknowledgment during a later membership page invalidate the whole refresh",async()=>{
+  const c=context(new Map([[key("A","same"),JSON.stringify(cache("prior"))]]));signIn(c,"A");
+  const groups=[group("old remote"),...largeGroups(1201)],members=largeMembers(groups),hold=gate();
+  c.sb=db(groups,members,{page:async(q,r)=>{if(q.table==="weekly_focus_group_apps"&&q.range[0]===500){hold.hit();await hold.wait;}return r}});
+  const pulling=c.cloudPullGroups();await hold.started;
+  const g=c.fgById(gid);g.name="local edit";c.fgPushGroup(g);c.fgSet(appId,gid,false);
+  await c.flushOutbox();assert.equal(Object.keys(c.outbox).length,0);
+  const before=c.storage.get(key("A","same"));hold.release();await pulling;
+  assert.equal(c.fgById(gid).name,"local edit");assert.equal(c.fgHas(appId,gid),false);
+  assert.equal(c.storage.get(key("A","same")),before);assert.equal(c.renders,0);
+});
+test("R2E pre-existing pending group and membership edits overlay a complete refresh and survive reopening",async()=>{
+  const c=context(new Map([[key("A","same"),JSON.stringify(cache("old"))]]));signIn(c,"A");
+  const groups=[group("remote"),...largeGroups(1201)],members=largeMembers(groups);
+  c.outbox={["fg:"+gid]:pending("pending rename","same","A"),
+    ["fgm:"+appId+"|"+gid]:{table:"weekly_focus_group_apps",method:"delete",match:{user_id:"A",board_id:"same",item_key:appId,group_id:gid}}};
+  const pendingBefore=plain(c.outbox);c.sb=db(groups,members);
+  await c.cloudPullGroups();assert.equal(c.FG.groups.length,1202);assert.equal(c.fgById(gid).name,"pending rename");
+  assert.equal(c.fgHas(appId,gid),false);assert.equal(c.fgIds(appId).length,1201);
+  assert.deepEqual(plain(c.outbox),pendingBefore);
+  const reopened=context(c.storage);signIn(reopened,"A");assert.equal(reopened.fgById(gid).name,"pending rename");
+  assert.equal(reopened.fgIds(appId).length,1201);
+});
+test("R2E a later-page response cannot overwrite another account or board or a newer refresh",async()=>{
+  for(const next of [{owner:"B",board:"same"},{owner:"A",board:"other"},null]){
+    const c=context(new Map([[key("A","same"),JSON.stringify(cache("prior"))],
+      [key("B","same"),JSON.stringify(cache("B"))],[key("A","other"),JSON.stringify(cache("other"))]]));signIn(c,"A");
+    const groups=largeGroups(1201),hold=gate();
+    c.sb=db(groups,largeMembers(groups),{page:async(q,r)=>{if(q.table==="weekly_focus_group_apps"&&q.range[0]===500){hold.hit();await hold.wait;}return r}});
+    const pulling=c.cloudPullGroups();await hold.started;
+    if(next)signIn(c,next.owner,next.board);
+    else {c.sb=db([group("newer")],[{item_key:appId,group_id:gid}]);await c.cloudPullGroups();}
+    const scopeKey=key(next?.owner??"A",next?.board??"same"),before=c.storage.get(scopeKey);
+    const expected=next?(next.owner==="B"?"B":"other"):"newer";
+    hold.release();await pulling;assert.equal(c.FG.groups[0].name,expected);assert.equal(c.storage.get(scopeKey),before);
+    if(next)assert.equal(JSON.parse(c.storage.get(key("A","same"))).groups[0].name,"prior");
+  }
+});
+test("R2E failed replacement-cache persistence retains the previous complete view and supports retry",async()=>{
+  const c=context(new Map([[key("A","same"),JSON.stringify(cache("kept",true,true))]]));signIn(c,"A");
+  const groups=largeGroups(1201),before=c.storage.get(key("A","same")),put=c.localStorage.setItem;
+  c.sb=db(groups,largeMembers(groups));c.localStorage.setItem=()=>{throw Error("quota")};
+  await c.cloudPullGroups();assert.equal(c.FG.groups[0].name,"kept");assert.equal(c.fgArchived(appId),true);
+  assert.equal(c.storage.get(key("A","same")),before);assert.equal(c.renders,0);
+  c.localStorage.setItem=put;await c.cloudPullGroups();
+  assert.equal(c.FG.groups.length,1201);assert.equal(c.fgIds(appId).length,1201);
+  assert.equal(JSON.parse(c.storage.get(key("A","same"))).groups.length,1201);
+});
+test("R2E complete empty membership refresh can remove previously cached memberships",async()=>{
+  const c=context(new Map([[key("A","same"),JSON.stringify(cache("old",true))]]));signIn(c,"A");
+  c.sb=db([group("still exists")],[]);await c.cloudPullGroups();
+  assert.equal(c.FG.groups[0].name,"still exists");assert.equal(c.fgIds(appId).length,0);
+  assert.deepEqual(JSON.parse(c.storage.get(key("A","same"))).map,{});
 });
