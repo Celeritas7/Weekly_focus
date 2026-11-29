@@ -167,7 +167,8 @@ test('each completion handler uses only the revision-aware preview adapter with 
 test('Roadmap validates blocked and eligible parent completion before a storage attempt',()=>{
   const {c,writes}=appContext(tree());
   const i=source.indexOf('  function rmPlan('),j=source.indexOf('  function rmReply(',i);
-  vm.runInContext(source.slice(i,j),c);
+  const d=source.indexOf('  function rmDefer('),e=source.indexOf('  function rmIdentity(',d);
+  vm.runInContext(source.slice(d,e)+source.slice(i,j),c);
   const intent={kind:'task.done',sub:'root',createdAt:'2026-11-15T00:00:00Z',requestedAt:'2026-11-15T00:00:00Z'};
   assert(c.rmPlan(c.entries[c.k],intent,intent.createdAt).defer);assert.equal(writes.length,0);
   c.entries[c.k].subtasks=tree().map(n=>({...n,done:n.id!=='root'}));

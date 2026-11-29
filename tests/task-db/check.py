@@ -81,6 +81,8 @@ def check(port, pwd):
         assert admin.execute("select count(*) from wf_demo.receipts").fetchone() == (6,)
         print("PASS concurrent duplicate applied once")
         check_permissions(admin, connect, cc, pwd, apply)
+        from roadmap_ack import check_roadmap_ack
+        check_roadmap_ack(admin, connect, race)
         from lifecycle import check_lifecycle, check_branch_restore, check_repeat, check_weekly_schedule
         check_lifecycle(admin, connect)
         check_branch_restore(admin, connect)

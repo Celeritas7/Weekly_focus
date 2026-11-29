@@ -210,3 +210,11 @@ test("reusing a sequence with another target cannot return or replace the origin
   assert.equal(db.get().payload.subtasks[1].done,false);
   assert.equal(db.events.filter(x=>x==="task-update").length,1);
 });
+
+test("lost commit marker before receipt finalization never causes a second task mutation",async()=>{
+  const {db,c}=fixture();db.deliver(intent());db.fail("task-update","lost");await c.consume();
+  const later=entry();later.notes="legacy writer replaced marker";later.subtasks[0].u=Date.parse(NOW)+1;
+  db.seed(addr(),later,"2026-11-29T00:00:01Z");
+  const fresh=context(db);assert.equal(await fresh.consume(),0);assert.equal(db.acks.length,0);
+  assert.equal(db.events.filter(x=>x==="task-update").length,1);assert.deepEqual(db.get().payload,later);
+});
