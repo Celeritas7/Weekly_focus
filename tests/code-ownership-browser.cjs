@@ -209,8 +209,18 @@ async function fixture(browser, { owner = 'A', holdInitial = false, legacy = [],
     if (persistedSession) localStorage.setItem('wf2_sb_auth', JSON.stringify(persistedSession));
     if (lastUid) localStorage.setItem('wf2_last_uid', lastUid);
   }, { sdkMode, persistedSession, lastUid });
-  if (offline) await context.setOffline(true);
+  if (offline) {
+    await context.setOffline(true);
+    // Require actual browser offline state before app boot. Routing synthetic
+    // assets successfully does not prove navigator.onLine was emulated.
+    await page.waitForFunction(() => navigator.onLine === false);
+  }
   await page.goto(ORIGIN + '/');
+  if (offline) {
+    const state = await page.evaluate(() => ({ atInit: window.__fixtureAuthDiagnostics.onlineAtInit, current: navigator.onLine }));
+    assert.equal(state.atInit, false, 'cold-offline app must begin with the browser reporting offline');
+    assert.equal(state.current, false, 'cold-offline app must remain in actual browser offline state');
+  }
   await page.waitForFunction(() => window.__wfCode && typeof window.__wfCode.owner === 'function');
   async function ready(id) {
     try { await page.waitForFunction(id => window.__wfCode.owner() === (id || ''), id); }
@@ -539,6 +549,52 @@ scenario('offline cold reopen uses the saved A session when SDK refresh returns 
       assert(!f.cloud.requests.some(r => r.authorization === 'Bearer token-B'));
     } finally { await f.close(); }
   }
+});
+
+scenario('a session lookup crossing offline preserves the saved owner and its newly unsent edit', async browser => {
+  const persistedSession = { user: { id: 'A' }, access_token: 'expired-synthetic-A', refresh_token: 'synthetic-refresh-A', expires_at: 1 };
+  const f = await fixture(browser, { persistedSession, owned: [record('A', 'crossing', 'A before disconnection', {
+    name: 'crossing.txt', vers: [{ code: 'A earlier version', u: 1, lang: 'Text' }] })] });
+  try {
+    await f.ready('A');
+    await eventually(() => f.cloud.requests.some(r => r.table === 'wf_code_shares'), 'initial owner refresh did not finish');
+    await f.page.evaluate(() => {
+      window.__fixtureAuth.holdSessionOnce(null);
+      window.__crossingPull = window.__wfCode.pull();
+    });
+    await f.page.waitForFunction(() => !!window.__releaseHeldSession);
+    await f.context.setOffline(true); await f.page.waitForFunction(() => navigator.onLine === false);
+    await f.page.evaluate(() => { window.__pendingAdd = window.__wfCode.add('crossing.txt', 'A unsent edit during disconnection'); });
+    await f.page.click('[data-dup="replace"]'); await f.page.evaluate(() => window.__pendingAdd);
+    await f.saved(rows => rows.some(r => r.owner === 'A' && r.code === 'A unsent edit during disconnection' && !r.synced));
+    const requestsBeforeReply = f.cloud.requests.length;
+    await f.page.evaluate(() => { window.__releaseHeldSession(); return window.__crossingPull; });
+    assert.equal(await f.page.evaluate(() => window.__wfCode.owner()), 'A', 'null lookup after disconnect must retain the saved offline owner');
+    assert.equal(await f.page.evaluate(() => window.__wfCode.files()), 1);
+    assert.match(await f.page.locator('#wfcLines').innerText(), /A unsent edit during disconnection/);
+    const a = (await f.read()).find(r => r.owner === 'A');
+    assert.equal(a.synced, false); assert.deepEqual(a.vers.map(v => v.code), ['A before disconnection', 'A earlier version']);
+    assert.equal(f.cloud.requests.length, requestsBeforeReply, 'offline reply processing must not send cloud requests');
+    assert(!f.cloud.requests.some(r => r.method === 'upsert'));
+    await f.change('A'); await f.context.setOffline(false);
+    await f.saved(rows => rows.some(r => r.owner === 'A' && r.synced && r.code === 'A unsent edit during disconnection'));
+    assert(f.cloud.requests.some(r => r.method === 'upsert' && r.row.user_id === 'A' && r.row.payload.code === a.code));
+    // The same fallback must not reopen A after an explicit sign-out while a
+    // second request's null session result is still pending.
+    await f.page.evaluate(() => window.__wfCode.pull());
+    await f.page.evaluate(() => {
+      window.__fixtureAuth.holdSessionOnce(null);
+      window.__signedOutPull = window.__wfCode.pull();
+    });
+    await f.page.waitForFunction(() => !!window.__releaseHeldSession);
+    await f.context.setOffline(true); await f.page.waitForFunction(() => navigator.onLine === false);
+    await f.change(null); const requestsBeforeSignOutReply = f.cloud.requests.length;
+    await f.page.evaluate(() => { window.__releaseHeldSession(); return window.__signedOutPull; });
+    assert.equal(await f.page.evaluate(() => window.__wfCode.owner()), ''); await noFiles(f.page);
+    assert(await f.page.locator('#wfcAdd').isDisabled());
+    assert.equal((await f.read()).find(r => r.owner === 'A').code, 'A unsent edit during disconnection');
+    assert.equal(f.cloud.requests.length, requestsBeforeSignOutReply);
+  } finally { await f.close(); }
 });
 
 scenario('explicit offline sign-out blocks saved-session fallback and late null authentication results', async browser => {

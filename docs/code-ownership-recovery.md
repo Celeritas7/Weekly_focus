@@ -89,7 +89,10 @@ result or evidence of merge/deployment.
 - [ ] Hold an import read and a duplicate dialog across a switch; keep the
   incoming content with its initiating account and preserve both duplicates.
 - [ ] Reconnect or refresh the same account's session; confirm its eligible
-  pending uploads resume and device-only files remain local.
+  pending uploads resume and device-only files remain local. Hold an online
+  session lookup across disconnection: a null response must retain the saved
+  offline owner's files without sending a cloud request; explicit sign-out
+  must still lock Code.
 
 ## Safe physical-device checks — pending
 
@@ -118,7 +121,7 @@ need their separate rehearsals before production rollout.
 | --- | --- |
 | Node tests: Code queue/refresh, real vendored SDK credential dispatch, startup, task data/engine/outbox/revision/writer checks | 56 passed. |
 | Standalone task-reminder identity checks | Passed. |
-| C1 browser suite with real IndexedDB and synthetic accounts/cloud | 18 scenarios passed, including expired-session offline reopening and explicit sign-out. |
+| C1 browser suite with real IndexedDB and synthetic accounts/cloud | 19 scenarios passed, including expired-session offline reopening, an online session lookup completing after disconnection, and explicit sign-out. |
 | Existing startup browser suite | 14 scenarios passed, including the shipped SDK, service worker and offline saved-session reopen. |
 | Existing `code-browser.cjs` | Still stops at the previously documented C2 `page.click('[data-parent]')` after offline reload. Preceding upload/retry/offline-save checks passed; reconnect and ZIP assertions did not run. |
 | JavaScript syntax and diff whitespace checks | Passed. |
@@ -130,8 +133,33 @@ credential when the shared client's later session lookup returns B.
 
 The first local startup-browser run stopped while capturing a screenshot
 because font loading did not settle. The complete rerun passed with
-`PW_TEST_SCREENSHOT_NO_FONTS_READY=1`; app assertions were unchanged. A cached
-Playwright Chromium executable was used because the local `/usr/bin/chromium`
-wrapper's target was unavailable. These local results do not claim hosted
-deployment or physical-device acceptance. The dedicated `Code ownership`
+`PW_TEST_SCREENSHOT_NO_FONTS_READY=1`; app assertions were unchanged. Local
+browser runs used Playwright `1.62.1` with cached Chromium build `1194` because
+the local `/usr/bin/chromium` wrapper's target was unavailable. Hosted deployment
+and physical-device acceptance remain unverified. The dedicated `Code ownership`
 workflow runs the three Code Node tests and the C1 browser suite on pull requests.
+
+### CI diagnosis and focused offline follow-up
+
+[Diagnostic run 46225217921](https://github.com/Celeritas7/Weekly_focus/actions/runs/46225217921)
+at `59cd154` recorded Chromium `151.0.7922.34` with `configuredOffline=true`
+but `navigator.onLine=true` at initialization, session lookup and timeout.
+The saved A session and IndexedDB records remained intact. The application
+therefore saw an online browser during the cold-offline test. This matches
+[Playwright issue #42174](https://github.com/microsoft/playwright/issues/42174),
+closed by [#42925](https://github.com/microsoft/playwright/pull/42925) after the
+Chromium correction. The Code workflow moves to
+[Playwright 1.64.0](https://github.com/microsoft/playwright/releases/tag/v1.64.0)
+(released 7 October 2026, Chromium `156.0.8078.4`), and the fixture explicitly
+asserts the browser's cold-offline state.
+
+Separately, a local regression reproduced an application lifecycle defect:
+`connection()` started a session lookup online, then hid A's files when that
+lookup returned null after disconnection despite A's persisted session.
+Its one-line correction routes that result through `ownerSession()` to retain
+the existing offline owner. The operation still returns without a cloud
+request; explicit sign-out and stale-operation guards remain in force. A
+focused browser regression covers this transition. The 56 Node checks and
+standalone reminder checks passed again after this correction. The earlier
+failed run is retained as diagnostic evidence; current workflow results are
+recorded in [PR #79](https://github.com/Celeritas7/Weekly_focus/pull/79).

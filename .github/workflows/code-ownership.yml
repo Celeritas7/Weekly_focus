@@ -28,7 +28,7 @@ jobs:
           node-version: '24'
       - run: node --check js/wf-code.js
       - run: node --test tests/code-upload-queue.cjs tests/code-refresh.cjs tests/code-sdk-auth.cjs
-      - run: npm install --no-save --package-lock=false --ignore-scripts playwright@1.62.1
+      - run: npm install --no-save --package-lock=false --ignore-scripts playwright@1.64.0
       - run: npx playwright install --with-deps chromium
       - run: node tests/code-ownership-browser.cjs
       - uses: actions/upload-artifact@v4

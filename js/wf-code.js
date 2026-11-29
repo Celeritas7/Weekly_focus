@@ -56,7 +56,7 @@
     if (revision !== authRevision) { var changed = new Error("Sign-in refreshed; retry with the current session."); changed.staleAuth = true; throw changed; }
     var session = result && result.data && result.data.session;
     if (!session || !session.user || session.user.id !== ctx.state.owner) {
-      activateOwner(session); return null;
+      activateOwner(ownerSession(session)); return null;
     }
     if (!session.access_token) return null;
     return { scope: ctx, token: session.access_token };
