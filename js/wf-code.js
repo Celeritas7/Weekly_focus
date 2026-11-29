@@ -23,6 +23,44 @@
   function $(id) { return document.getElementById(id); }
   function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+  // Independent device revisions; a clock is not a concurrency token.
+  function codeRevision() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)),function(b){return b.toString(16).padStart(2,"0");}).join("");
+  }
+  function validRevision(v) { return typeof v === "string" && /^[a-f0-9]{32}$/.test(v); }
+  function jsonCopy(v) { return JSON.parse(JSON.stringify(v)); }
+  function canonical(v) {
+    if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
+    if (v && typeof v === "object") return "{" + Object.keys(v).sort().filter(function(k){return v[k] !== undefined;}).map(function(k){
+      return JSON.stringify(k) + ":" + canonical(v[k]);
+    }).join(",") + "}";
+    return JSON.stringify(v);
+  }
+  function sameJSON(a,b) { return canonical(a) === canonical(b); }
+  function sameStamp(a,b) {
+    return typeof a === "string" && typeof b === "string" && Number.isFinite(Date.parse(a)) && Date.parse(a) === Date.parse(b);
+  }
+  async function legacyHash(v) {
+    if (!crypto.subtle) return null; // no weak fingerprint fallback
+    var digest = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(canonical(v)));
+    return Array.from(new Uint8Array(digest),function(b){return b.toString(16).padStart(2,"0");}).join("");
+  }
+  async function confirmedBase(row,observed) {
+    if (!row || !row.payload || typeof row.payload !== "object" || !Number.isFinite(Date.parse(row.updated_at))) return null;
+    var token = validRevision(row.payload.codeRevision) ? row.payload.codeRevision : null;
+    return {stamp:row.updated_at,token:token,hash:row.payload.codeRevision == null ? await legacyHash(row.payload) : null,observed:!!observed};
+  }
+  async function cachedBase(record) {
+    if (!record.synced) return null;
+    if (record.syncBase) return record.syncBase;
+    var stamp = record.remoteStamp || (Number.isFinite(record.u) ? new Date(record.u).toISOString() : null);
+    return confirmedBase({payload:payload(record),updated_at:stamp},!!record.remoteStamp);
+  }
+  async function matchesBase(base,row) {
+    if (!base || !row || !row.payload || !sameStamp(base.stamp,row.updated_at)) return false;
+    if (base.token) return row.payload.codeRevision === base.token;
+    return row.payload.codeRevision == null && !!base.hash && base.hash === await legacyHash(row.payload);
+  }
   function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
   function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
   function lines(s) { if (!s) return 1; var n = 1, i = -1; while ((i = s.indexOf("\n", i + 1)) >= 0) n++; return n; }
@@ -142,18 +180,20 @@
     r.owner = state.owner;
     r.u = Math.max(Date.now(), (r.u || 0) + 1);
     r.synced = false;
-    delete r.remoteStamp;
+    // Later offline edits change the intent, never the observed base.
+    if (!Object.prototype.hasOwnProperty.call(r,"syncBase")) r.syncBase = null;
+    r.codeRevision = codeRevision();
     delete r.cloudErr;
     state.items[r.id] = r;
-    var revision = r.u;
+    var revision = r.codeRevision;
     state.deviceState.set(r.id, "Saving on device");
     put(r).then(function () {
-      if (state.items[r.id] !== r || r.u !== revision) return;
+      if (state.items[r.id] !== r || r.codeRevision !== revision) return;
       state.deviceState.delete(r.id);
       enqueue(r.id, state);
       if (stateVisible(state)) paintFoot();
     }, function () {
-      if (state.items[r.id] !== r || r.u !== revision) return;
+      if (state.items[r.id] !== r || r.codeRevision !== revision) return;
       state.deviceState.set(r.id, "Device save failed");
       enqueue(r.id, state);
       if (stateVisible(state)) paintFoot();
@@ -170,40 +210,187 @@
     if (!ownerReady || !currentScope || activeUpload || wakeTimer || !queue.size || navigator.onLine === false) return;
     wakeTimer = setTimeout(drainUpload, Math.max(300, retryAt - Date.now()));
   }
+  function keyFor(r) { return (r.kind === "folder" ? "fold:" : "code:") + r.id; }
+  function currentEdit(state,r,revision) { return state.items[r.id] === r && r.codeRevision === revision; }
+  function codeAddress(owner,key) { return {user_id:owner,board_id:BOARD,item_key:key}; }
+  function addressed(query,owner,key) { return query.eq("user_id",owner).eq("board_id",BOARD).eq("item_key",key); }
+  async function readCodeRow(ctx,request,key) {
+    var res = await authorized(addressed(ctx.client.from("weekly_focus_entries").select("payload,updated_at"),ctx.state.owner,key).maybeSingle(),request);
+    if (!isCurrent(ctx)) throw new Error("Account changed");
+    if (res.error) throw res.error;
+    if (res.data && (!res.data.payload || typeof res.data.payload !== "object" || Array.isArray(res.data.payload))) throw new Error("Invalid remote Code row");
+    return res.data || null;
+  }
+  function isConfirmed(row,sent) {
+    return !!(row && row.payload && row.payload.codeRevision === sent.codeRevision && sameJSON(row.payload,sent));
+  }
+  async function writeCodeRow(ctx,request,snapshot) {
+    var key = keyFor(snapshot), sent = payload(snapshot), remote = await readCodeRow(ctx,request,key);
+    if (isConfirmed(remote,sent)) return {row:remote};
+    // A pre-C7 queued upload may have committed. Only exact content is evidence.
+    if (remote && !snapshot.syncBase && remote.payload.codeRevision == null) {
+      var legacy = Object.assign({},sent); delete legacy.codeRevision;
+      if (sameJSON(remote.payload,legacy)) return {row:remote};
+    }
+    var values = {payload:sent,updated_at:new Date(snapshot.u).toISOString()}, query;
+    if (!remote) {
+      if (snapshot.syncBase && snapshot.syncBase.observed) return {conflict:true,row:null};
+      query = ctx.client.from("weekly_focus_entries").upsert(Object.assign(codeAddress(ctx.state.owner,key),values),
+        {onConflict:"user_id,board_id,item_key",ignoreDuplicates:true});
+    } else {
+      if (!(await matchesBase(snapshot.syncBase,remote))) return {conflict:true,row:remote};
+      if (!isCurrent(ctx)) throw new Error("Account changed");
+      query = addressed(ctx.client.from("weekly_focus_entries").update(values),ctx.state.owner,key).eq("updated_at",remote.updated_at);
+      if (snapshot.syncBase.token) query = query.eq("payload->>codeRevision",snapshot.syncBase.token);
+      else {
+        // All C7 writers install a token in the first conditional mutation.
+        // Exact equality for small legacy payloads avoids a giant request URL.
+        query = query.is("payload->>codeRevision",null);
+        var raw = JSON.stringify(remote.payload);
+        if (bytes(raw) <= 2048) query = query.eq("payload",raw);
+      }
+    }
+    var res = await authorized(query.select("payload,updated_at").maybeSingle(),request);
+    if (!isCurrent(ctx)) throw new Error("Account changed");
+    if (res.error) throw res.error;
+    if (isConfirmed(res.data,sent)) return {row:res.data};
+    remote = await readCodeRow(ctx,request,key);
+    if (isConfirmed(remote,sent)) return {row:remote};
+    if (!remote && !snapshot.syncBase) throw new Error("Code create not confirmed");
+    return {conflict:true,row:remote};
+  }
+  async function remoteRecord(row,id,owner,kind) {
+    var record = norm(Object.assign({},row.payload,{id:id,owner:owner,kind:kind,synced:true,remoteStamp:row.updated_at}));
+    record.syncBase = await confirmedBase(row,true);
+    delete record.cloudErr;
+    return record;
+  }
+  function conflictName(s) {
+    var suffix = " (" + (s.del ? "delete conflict " : "conflict ") + s.codeRevision.slice(0,12) + ")";
+    if (s.kind === "folder") return s.name + suffix;
+    var m = /^(.*?)(\.[^.]*)?$/.exec(s.name);
+    return m[1] + suffix + (m[2] || "");
+  }
+  function conflictCopy(s) {
+    var copy = jsonCopy(s);
+    copy.id = "conflict-" + s.codeRevision; copy.name = conflictName(s);
+    copy.codeConflict = {originId:s.id,originName:s.name,editRevision:s.codeRevision,action:s.del ? "delete" : "edit"};
+    copy.del = false; copy.synced = false; copy.syncBase = null; delete copy.remoteStamp; delete copy.cloudErr;
+    return copy;
+  }
+  // One device transaction preserves the draft before replacing the original.
+  function putConflict(snapshot,copy,original) {
+    var saved = false;
+    return tx("readwrite",function(st){
+      var get = st.get([snapshot.owner,snapshot.id]);
+      get.onsuccess = function(){
+        var old = get.result;
+        if (!old || old.synced || old.codeRevision !== snapshot.codeRevision || old.u !== snapshot.u) return;
+        var prior = st.get([copy.owner,copy.id]);
+        prior.onsuccess = function(){
+          if (prior.result && (!prior.result.codeConflict ||
+            prior.result.codeConflict.editRevision !== snapshot.codeRevision ||
+            prior.result.codeConflict.originId !== snapshot.id)) { st.transaction.abort(); return; }
+          if (!prior.result) st.put(copy);
+          st.put(original); saved = true;
+        };
+      };
+    }).then(function(){return saved;});
+  }
+  async function preserveConflict(ctx,r,snapshot,row) {
+    var state = ctx.state, revision = snapshot.codeRevision;
+    if (!isCurrent(ctx) || !currentEdit(state,r,revision)) { enqueue(r.id,state); return; }
+    var copy = conflictCopy(snapshot);
+    var original = row ? await remoteRecord(row,snapshot.id,state.owner,snapshot.kind) :
+      norm(Object.assign({},snapshot,{del:true,synced:true,syncBase:null,remoteStamp:null,code:"",vers:[]}));
+    if (!isCurrent(ctx) || !currentEdit(state,r,revision)) { enqueue(r.id,state); return; }
+    if (state.items[copy.id] && (!state.items[copy.id].codeConflict ||
+      state.items[copy.id].codeConflict.editRevision !== revision)) throw new Error("Conflict copy identity collision");
+    state.deviceState.set(r.id,"Preserving conflict on device");
+    if (!(await putConflict(snapshot,copy,original))) throw new Error("Conflict draft changed before device commit");
+    // The originating account owns both rows, including across account switch.
+    if (!state.items[copy.id]) state.items[copy.id] = copy;
+    enqueue(copy.id,state);
+    if (currentEdit(state,r,revision)) {
+      state.items[r.id] = original; state.queue.delete(r.id); state.deviceState.delete(r.id);
+      if (stateVisible(state)) {
+        delete NC[r.id]; delete NC[copy.id];
+        if (sel.file === r.id && copy.kind === "file") open(copy.id);
+        else { paintTree(); if (sel.file === r.id) { ver = -1; paintViewer(); } }
+      }
+    }
+    if (stateVisible(state)) {
+      paintOwner(); paintTree();
+      toast(snapshot.del ? "Delete conflict: remote version kept; your local copy is preserved." :
+        "Code conflict: both versions kept. Review the named conflict copy.");
+    }
+  }
+  async function acknowledgeCode(ctx,r,snapshot,row) {
+    var state = ctx.state, base = await confirmedBase(row,true);
+    if (!isCurrent(ctx)) { enqueue(r.id,state); return; }
+    if (!base || state.items[r.id] !== r) return;
+    var latest = r.codeRevision, same = latest === snapshot.codeRevision;
+    // Advance a newer in-flight descendant only on a confirmed own commit.
+    if (!same && !sameJSON(r.syncBase,snapshot.syncBase)) { enqueue(r.id,state); return; }
+    r.syncBase = base; r.remoteStamp = row.updated_at;
+    if (same) {
+      r.synced = true;
+      if (validRevision(row.payload.codeRevision)) r.codeRevision = row.payload.codeRevision;
+      else delete r.codeRevision;
+      if (r.del && r.kind === "file") { r.code = ""; r.vers = []; }
+    }
+    var savedRevision = r.codeRevision;
+    try {
+      await put(r);
+      if (currentEdit(state,r,savedRevision)) {
+        state.deviceState.delete(r.id);
+        if (!r.synced) enqueue(r.id,state);
+      }
+    } catch(e) {
+      if (currentEdit(state,r,savedRevision)) {
+        state.deviceState.set(r.id,"Device save failed"); r.synced = false;
+        if (!validRevision(r.codeRevision)) r.codeRevision = codeRevision();
+        enqueue(r.id,state);
+      }
+    }
+  }
   async function drainUpload() {
     wakeTimer = null;
     var ctx = captureScope();
     if (!isCurrent(ctx) || activeUpload || navigator.onLine === false) return;
-    var id = queue.values().next().value;
-    queue.delete(id);
+    var id = queue.values().next().value; queue.delete(id);
     var state = ctx.state, r = state.items[id];
     if (!r || r.synced || deviceState.get(id) === "Saving on device") { scheduleUpload(); return; }
     activeId = id; activeUpload = ctx;
     try {
+      if (r.owner !== state.owner) return;
+      if (!r.del && r.kind === "file" && bytes(r.code) > CLOUD_MAX) { r.cloudErr = "Over 8 MB · device only"; return; }
+      // Legacy pending identity must be saved before dispatch.
+      var needsSave = !validRevision(r.codeRevision) || state.deviceState.has(id);
+      if (!validRevision(r.codeRevision)) { r.codeRevision = codeRevision(); r.syncBase = null; }
+      var revision = r.codeRevision;
+      if (needsSave) {
+        await put(r);
+        if (!isCurrent(ctx) || !currentEdit(state,r,revision)) { enqueue(id,state); return; }
+        state.deviceState.delete(id);
+      }
       var request = await connection(ctx);
       if (!request) { state.queue.add(id); if (isCurrent(ctx)) retryAt = Date.now() + 30000; return; }
-      if (r.owner !== state.owner) return;
-      if (!r.del && r.kind === "file" && bytes(r.code) > CLOUD_MAX) {
-        r.cloudErr = "Over 8 MB · device only";
-        return;
-      }
+      if (!currentEdit(state,r,revision)) { enqueue(id,state); return; }
+      var snapshot = jsonCopy(r);
+      if (bytes(JSON.stringify(payload(snapshot))) > CLOUD_MAX) { r.cloudErr = "Over 8 MB · device only"; return; }
       paintFoot();
-      var revision = r.u;
-      var res = await authorized(ctx.client.from("weekly_focus_entries").upsert({
-        user_id: state.owner, board_id: BOARD, item_key: (r.kind === "folder" ? "fold:" : "code:") + id,
-        payload: payload(r), updated_at: new Date(revision).toISOString()
-      }, { onConflict: "user_id,board_id,item_key" }), request);
+      var result = await writeCodeRow(ctx,request,snapshot);
       if (!isCurrent(ctx)) { state.queue.add(id); return; }
-      if (res.error) throw res.error;
-      if (state.items[id] === r && r.u === revision) {
-        r.synced = true;
-        try { await put(r); if (r.u === revision) state.deviceState.delete(id); }
-        catch (e) { if (r.u === revision) state.deviceState.set(id, "Device save failed"); }
-      }
+      if (result.conflict) {
+        if (currentEdit(state,r,revision)) await preserveConflict(ctx,r,snapshot,result.row);
+        else enqueue(id,state);
+      } else await acknowledgeCode(ctx,r,snapshot,result.row);
       if (isCurrent(ctx)) { failures = 0; retryAt = 0; retryId = ""; }
     } catch (e) {
-      state.queue.add(id);
+      if (state.items[id] && !state.items[id].synced) state.queue.add(id);
       if (isCurrent(ctx)) {
+        if (state.deviceState.get(id) === "Preserving conflict on device") state.deviceState.set(id,"Device save failed");
         retryId = id;
         retryAt = e.staleAuth ? 0 : Date.now() + Math.min(120000, 3000 * Math.pow(2, Math.min(failures++, 6)));
       }
@@ -216,7 +403,11 @@
   /* ---------- account lifecycle ---------- */
   function paintOwner() {
     var label = $("wfcOwnerStatus");
-    if (label) label.textContent = syncErr || (ownerReady ? "Files for this account" : currentScope ? "Opening this account's Code files…" : "Sign in to open your Code files.");
+    if (label) {
+      var conflicts = ownerReady ? Object.values(items).filter(function(r){return r.codeConflict && !r.del;}).length : 0;
+      label.textContent = syncErr || (ownerReady ? "Files for this account" + (conflicts ? " · " + conflicts + " preserved conflict " + (conflicts === 1 ? "copy" : "copies") : "") :
+        currentScope ? "Opening this account's Code files…" : "Sign in to open your Code files.");
+    }
     var add = $("wfcAdd"); if (add) add.disabled = !ownerReady;
     var recovery = $("wfcRecovery"); if (recovery) recovery.hidden = !legacyCount;
     var count = $("wfcLegacyCount"); if (count) count.textContent = legacyCount + " earlier saved items are kept separately on this device. Their owner is unknown, so they are not uploaded.";
@@ -253,13 +444,18 @@
       await storageReady;
       if (!state.loaded) {
         if (!state.loading) state.loading = getAll(state.owner).then(function (records) {
-          (records || []).forEach(function (r) {
-            if (r.owner !== state.owner) return;
-            var local = state.items[r.id];
-            if (!local || (local.synced && (r.u || 0) > (local.u || 0))) state.items[r.id] = norm(r);
-          });
-          state.loaded = true;
-        }).catch(function () { state.loadError = true; }).finally(function () { state.loading = null; });
+          return (async function(){
+            for (var r of records || []) {
+              if (r.owner !== state.owner) continue;
+              var local = state.items[r.id];
+              if (!local || (local.synced && (r.u || 0) > (local.u || 0))) {
+                var record = norm(r);
+                if (record.synced && !record.syncBase) record.syncBase = await cachedBase(record);
+                state.items[r.id] = record;
+              }
+            }
+          })();
+        }).then(function(){ state.loaded = true; }).catch(function () { state.loadError = true; }).finally(function () { state.loading = null; });
         await state.loading;
       }
       if (currentScope !== state || ownerEpoch !== epoch || authClient !== client || sb() !== client) return;
@@ -311,9 +507,11 @@
 
   /* ---------- cloud ---------- */
   function payload(r) {
-    if (r.kind === "folder") return { kind: "folder", name: r.name, parent: r.parent || "", c: r.c, u: r.u, del: !!r.del };
-    var p = { kind: "file", name: r.name, folder: r.folder || "", lang: r.lang, code: r.del ? "" : r.code, vers: r.del ? [] : r.vers.slice(), c: r.c, u: r.u, del: !!r.del };
-    while (p.vers.length && bytes(JSON.stringify(p)) > CLOUD_MAX) p.vers.pop();
+    var p = r.kind === "folder" ? {kind:"folder",name:r.name,parent:r.parent || "",c:r.c,u:r.u,del:!!r.del} :
+      {kind:"file",name:r.name,folder:r.folder || "",lang:r.lang,code:r.del ? "" : r.code,vers:r.del ? [] : r.vers.slice(),c:r.c,u:r.u,del:!!r.del};
+    if (validRevision(r.codeRevision)) p.codeRevision = r.codeRevision;
+    if (r.codeConflict) p.codeConflict = r.codeConflict;
+    while (p.vers && p.vers.length && bytes(JSON.stringify(p)) > CLOUD_MAX) p.vers.pop();
     return p;
   }
   var lastRefresh = 0, refreshMessage = "", readyToRefresh = false;
@@ -335,7 +533,7 @@
       refreshMessage = "Checking for changes"; showRefresh();
       var after = "", downloaded = 0;
       for (;;) {
-        var query = ctx.client.from("weekly_focus_entries").select("item_key,updated_at")
+        var query = ctx.client.from("weekly_focus_entries").select("item_key,updated_at,code_revision:payload->>codeRevision")
           .eq("user_id", ctx.state.owner).eq("board_id", BOARD).order("item_key").limit(100);
         if (after) query = query.gt("item_key", after);
         var page = await authorized(query, request);
@@ -345,23 +543,24 @@
         for (var meta of page.data) {
           var key = meta.item_key, id = key.replace(/^(code|fold):/, ""), local = items[id];
           if (!id || !/^(code|fold):/.test(key)) continue;
-          if (local && (!local.synced || local.remoteStamp === meta.updated_at ||
-              (!local.remoteStamp && Date.parse(meta.updated_at) === local.u))) continue;
+          if (local && (!local.synced || activeId === id || (sameStamp(local.remoteStamp || (local.syncBase && local.syncBase.stamp) ||
+              (Number.isFinite(local.u) ? new Date(local.u).toISOString() : null),meta.updated_at) &&
+              (local.codeRevision || null) === (meta.code_revision || null)))) continue;
+          var localClock = local && local.u, localRevision = local && local.codeRevision;
           // Each payload can be several MB. Fetch only one at a time.
           var detail = await authorized(ctx.client.from("weekly_focus_entries").select("payload,updated_at")
             .eq("user_id", ctx.state.owner).eq("board_id", BOARD).eq("item_key", key).maybeSingle(), request);
           if (!isCurrent(ctx)) return;
           if (detail.error) throw detail.error;
           if (!detail.data) continue;
-          local = items[id];
-          var row = detail.data, payload = row.payload;
-          if (local && (!local.synced || (payload.u || 0) < local.u)) continue;
-          var record = norm(Object.assign({}, payload, { id: id, owner: ctx.state.owner, kind: key.startsWith("fold:") ? "folder" : "file",
-            synced: true, remoteStamp: row.updated_at }));
+          if (items[id] !== local || (local && (!local.synced || activeId === id || local.u !== localClock || local.codeRevision !== localRevision))) continue;
+          var row = detail.data;
+          var record = await remoteRecord(row,id,ctx.state.owner,key.startsWith("fold:") ? "folder" : "file");
+          if (!isCurrent(ctx) || items[id] !== local || (local && (!local.synced || activeId === id || local.u !== localClock || local.codeRevision !== localRevision))) continue;
           await put(record);
           if (!isCurrent(ctx)) return;
           // A local edit during this transaction queued its own, newer device write.
-          if (items[id] !== local || (local && !local.synced)) continue;
+          if (items[id] !== local || (local && (!local.synced || activeId === id || local.u !== localClock || local.codeRevision !== localRevision))) continue;
           items[id] = record; changed = true;
           if (id === sel.file) openChanged = true;
           refreshMessage = "Received " + (++downloaded) + " changes"; showRefresh();
@@ -378,8 +577,8 @@
     } finally {
       if (pulling === ctx) {
         pulling = false; showRefresh();
-        if (changed) paintTree();
-        if (openChanged && ver < 0) paintViewer();
+        if (changed) { paintOwner(); paintTree(); }
+        if (openChanged) { ver = -1; paintViewer(); }
         paintFoot();
       }
     }
@@ -612,6 +811,9 @@
       '<div class="wfc-acts"><button class="tbtn primary" type="button" data-wfa="copy">Copy</button><button class="tbtn' + (showFind ? " on" : "") + '" type="button" data-wfa="find">Find</button><button class="tbtn' + (wrapOn() ? " on" : "") + '" type="button" data-wfa="wrap">Wrap</button>' +
       (r.vers.length ? '<button class="tbtn' + (showHist ? " on" : "") + '" type="button" data-wfa="hist">History · ' + r.vers.length + '</button>' : "") +
       '<button class="tbtn' + (showMore ? " on" : "") + '" type="button" data-wfa="more">More</button></div></div>';
+    if (r.codeConflict) h += '<div class="wfc-sub wfc-old" role="status"><span>' +
+      (r.codeConflict.action === "delete" ? "Delete was not applied. " : "Both versions were preserved. ") +
+      'Conflict copy of <b>' + esc(r.codeConflict.originName) + '</b>. Review before replacing or deleting either copy.</span></div>';
     if (showMore) h += '<div class="wfc-sub"><span>Language</span><select id="wfcLang">' + LANGS.map(function (l) { return '<option' + (l === r.lang ? " selected" : "") + '>' + l + '</option>'; }).join("") + '</select><span>Folder</span><select id="wfcMove">' + opts + '</select><button class="tbtn" type="button" data-wfa="dl">Download</button><button class="tbtn" type="button" data-wfa="del">Delete</button></div>';
     if (showFind) h += '<div class="wfc-sub"><input class="grow" id="wfcFindQ" placeholder="Find in this file" value="' + esc(findQ) + '" autocomplete="off"><span id="wfcFindN">' + hitLabel() + '</span><button class="tbtn" type="button" data-wfa="prev" aria-label="Previous match">↑</button><button class="tbtn" type="button" data-wfa="next" aria-label="Next match">↓</button><input class="num" id="wfcLine" type="number" min="1" inputmode="numeric" placeholder="Line"><button class="tbtn" type="button" data-wfa="go">Go</button><button class="tbtn" type="button" data-wfa="closefind" aria-label="Close find">×</button></div>';
     if (showHist && r.vers.length) h += '<div class="wfc-sub wfc-ver"><button type="button" class="vr' + (ver < 0 ? " on" : "") + '" data-ver="-1"><b>Current</b><span>' + when(r.u) + ' · ' + nLines(r).toLocaleString() + ' lines</span></button>' + r.vers.map(function (v, i) { return '<button type="button" class="vr' + (ver === i ? " on" : "") + '" data-ver="' + i + '">Older ' + (i + 1) + '<span>' + when(v.u) + ' · ' + lines(v.code).toLocaleString() + ' lines</span></button>'; }).join("") + '</div>';
@@ -712,7 +914,7 @@
     var f = items[fid]; if (!f) return; var ids = [fid].concat(descFolders(fid)), n = 0;
     all("file").forEach(function (r) { if (ids.indexOf(r.folder) >= 0) n++; });
     if (!confirm("Delete folder “" + f.name + "”" + (n ? " and the " + n + " file" + (n > 1 ? "s" : "") + " in it" : "") + "? This removes it from every device.")) return;
-    all("file").forEach(function (r) { if (ids.indexOf(r.folder) >= 0) { r.del = true; r.code = ""; r.vers = []; save(r); } });
+    all("file").forEach(function (r) { if (ids.indexOf(r.folder) >= 0) { r.del = true; save(r); } });
     ids.forEach(function (id) { items[id].del = true; save(items[id]); });
     if (ids.indexOf(sel.folder) >= 0) sel.folder = ""; if (!cur()) sel.file = "";
     saveSel(); paintTree(); paintViewer();
@@ -862,7 +1064,7 @@
       else if (k === "current") { ver = -1; var kh = showHist; paintViewer(); showHist = kh; paintTop(); }
       else if (k === "restore") { var old = r.vers.splice(ver, 1)[0]; r.vers.unshift({ code: r.code, u: r.u, lang: r.lang }); r.vers = r.vers.slice(0, MAX_VERS); r.code = old.code; r.lang = old.lang || r.lang; save(r); ver = -1; paintViewer(); paintTree(); toast("Restored that copy. The previous one is in History."); }
       else if (k === "dl") { var u = URL.createObjectURL(new Blob([viewCode(r)], { type: "text/plain" })), l = document.createElement("a"); l.href = u; l.download = r.name; document.body.appendChild(l); l.click(); setTimeout(function () { URL.revokeObjectURL(u); l.remove(); }, 800); }
-      else if (k === "del") { if (confirm("Delete “" + r.name + "”? This removes it from every device.")) { r.del = true; r.code = ""; r.vers = []; save(r); sel.file = ""; saveSel(); paintTree(); paintViewer(); } }
+      else if (k === "del") { if (confirm("Delete “" + r.name + "”? This removes it from every device.")) { r.del = true; save(r); sel.file = ""; saveSel(); paintTree(); paintViewer(); } }
     });
     root.addEventListener("input", function (e) {
       if (!ownerReady) return;
