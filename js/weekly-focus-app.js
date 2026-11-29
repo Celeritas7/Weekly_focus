@@ -2029,6 +2029,11 @@
       var b=e.target.closest("[data-task-diagram]");if(b)openTaskDiagram(b.getAttribute("data-task-diagram"),b);
     });
     $("taskDiagramClose").addEventListener("click",function(){closeTaskDiagram();});
+    // Consume Escape inside the topmost dialog before the document-level
+    // shortcuts can also close the underlying project card or Sphere sheet.
+    dialog.addEventListener("keydown",function(e){
+      if(e.key==="Escape"){e.preventDefault();e.stopPropagation();closeTaskDiagram();}
+    });
     dialog.addEventListener("cancel",function(e){e.preventDefault();closeTaskDiagram();});
     $("taskDiagramCanvas").addEventListener("click",function(e){
       var b=e.target.closest("[data-diagram-toggle]");if(!b||!taskDiagram)return;
