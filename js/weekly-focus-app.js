@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v182", BUILD_N = 182;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v183", BUILD_N = 183;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -3015,16 +3015,24 @@
   function saveOutbox() {
     var k = obKey(); if (!k) return false;
     var keep = {}; Object.keys(outbox).forEach(function (q) { if (obKeep(q)) keep[q] = outbox[q]; });
-    try { if (Object.keys(keep).length) localStorage.setItem(k, JSON.stringify(keep)); else localStorage.removeItem(k); return true; }
+    try {
+      // Do not replace unreadable recovery evidence with an empty or partial
+      // in-memory queue after loadOutbox refused it.
+      var stored=JSON.parse(localStorage.getItem(k) || "{}");
+      if (!stored || typeof stored !== "object" || Array.isArray(stored)) throw new Error("Invalid stored queue");
+      if (Object.keys(keep).length) localStorage.setItem(k, JSON.stringify(keep)); else localStorage.removeItem(k);
+      return true;
+    }
     catch (e) { OB_ERR = "this device couldn’t store unsent changes (" + ((e && e.name) || "storage") + ")"; return false; }
   }
   function loadOutbox() {
     var k = obKey(); if (!k) return;
     try {
-      var s = JSON.parse(localStorage.getItem(k) || "{}") || {}, n = 0;
+      var s = JSON.parse(localStorage.getItem(k) || "{}"), n = 0;
+      if (!s || typeof s !== "object" || Array.isArray(s)) throw new Error("Invalid stored queue");
       Object.keys(s).forEach(function (q) { if (!(q in outbox) && obKeep(q)) { outbox[q] = s[q]; n++; } });   // anything queued in memory this session is newer
       if (n) console.info("[wf] v104: restored " + n + " unsent change" + (n > 1 ? "s" : "") + " from this device");
-    } catch (e) {}
+    } catch (e) { OB_ERR = "This device's stored queue could not be read; kept for recovery."; return; }
     saveOutbox();
   }
 
@@ -3104,14 +3112,17 @@
   function loadLocal() {   // on open, before any pull: the last pulled copy + this device's unsent edits on top
     var groupLocal = fgLoadLocal(); // scoped outbox is loaded before the group cache and the first render
     weekLoadSync();
+    var confirmedTasks = {};
+    try { confirmedTasks = taskRestoreConfirmed(); }
+    catch (e) { OB_ERR = "Confirmed tasks could not be read; local recovery data kept."; }
     var k = cacheKey(), hk = heldKey(); if (!k) return groupLocal;
     var c = null, h = null;
     try { c = JSON.parse(localStorage.getItem(k) || "null"); } catch (e) {}
     try { h = JSON.parse(localStorage.getItem(hk) || "null"); } catch (e) {}
     HELD = (h && typeof h === "object") ? h : {};
     if (!c || c.v !== 1) {
-      if (heldCount() || weekConfirmed.size || Object.keys(outbox).some(function (key) { return key.startsWith("entry:" + WEEK_PREFIX); })) {
-        overlayRecentWeeks(entries); applyHeld(); applyOutboxLocal(); return true;
+      if (heldCount() || weekConfirmed.size || Object.keys(confirmedTasks).length || Object.keys(outbox).some(function (key) { return key.startsWith("entry:" + WEEK_PREFIX); })) {
+        taskOverlayConfirmed(entries,confirmedTasks); overlayRecentWeeks(entries); applyHeld(); applyOutboxLocal(); return true;
       }
       return groupLocal;
     }
@@ -3123,7 +3134,7 @@
     REC_SIG = Object.assign({}, c.sig || {}); TRASH = Object.assign({}, c.trash || {});
     SEEN.ent = Object.keys(ce).length > 0 || Object.keys(CONF.meta || {}).length > 0; SEEN.inv = state.apps.length > 0 || state.study.length > 0;   // v106
     // Synchronously retained acknowledgments can be newer than the board cache.
-    overlayRecentWeeks(entries); applyHeld(); applyOutboxLocal();
+    taskOverlayConfirmed(entries,confirmedTasks); overlayRecentWeeks(entries); applyHeld(); applyOutboxLocal();
     console.info("[wf] v105: opened from this device’s copy (" + new Date(c.at).toLocaleString() + ")" + (heldCount() ? " with " + heldCount() + " unsent edit(s) on top" : ""));
     return true;
   }
@@ -3137,9 +3148,14 @@
   function applyOutboxLocal() {
     Object.keys(outbox).forEach(function (q) {
       var op = outbox[q]; if (!op) return;
-      if (q.indexOf("del:") === 0) { delete entries[q.slice(4)]; return; }
+      if (q.indexOf("del:") === 0) {
+        var deletedKey=q.slice(4);
+        if (!TaskData.writeIssue(entries[deletedKey])) delete entries[deletedKey];
+        return;
+      }
       if (q.indexOf("entry:") !== 0 || !op.row) return;
       var k = op.row.item_key, p = op.row.payload || {};
+      if (rmItemKey(k) && TaskData.writeIssue(entries[k])) return; // keep a confirmed newer format read-only offline
       if (k === BOARD_ITEM) { (op.dk || []).forEach(function (dk) { if (dk === "__t") { if (Array.isArray(p.targetOrder)) targetOrder = deep(p.targetOrder); } else if (p.meta && p.meta[dk] !== undefined) meta[dk] = deep(p.meta[dk]); }); return; }
       if (recKey(k)) {
         var K = k.indexOf("__v:") === 0 ? RECK[0] : RECK[1], id = k.slice(K.p.length);
@@ -3458,6 +3474,8 @@
 
   async function flushOutbox() {
     if (!syncReady() || flushing) return;
+    try { taskRestoreConfirmed(); }
+    catch (e) { OB_ERR = "Task confirmation recovery could not be read; queue retained."; updateCloudStatus(); return; }
     flushing = true;
     var uidv = session.user.id, keys = Object.keys(outbox), scope = boardScope;
     for (var i = 0; i < keys.length; i++) {
@@ -3479,9 +3497,15 @@
       try {
         var r, taskKey = op.table === "weekly_focus_entries" && (op.row || op.match).item_key;
         if (taskKey && /^(app|study|office):/.test(taskKey) && rmItemKey(taskKey)) {
+          // A later confirmation may replace this task's previous checkpoint
+          // only after the new operation is itself durable. Give legacy queue
+          // records an identity before dispatch, including deletes and no-ops.
+          if (!op.taskOpId) op.taskOpId = crypto.randomUUID();
+          if (!taskValidPair(taskQueuePair(outbox,taskKey),taskKey)) throw new Error("Task queue scope or format mismatch; kept unsent.");
+          if (!saveOutbox()) throw new Error(OB_ERR || "Task queue could not be stored; kept unsent.");
           var confirmed = await taskLocalWrite(op,keys[i]);
           if (scope !== boardScope) return;
-          taskLocalConfirmed(taskKey,op,confirmed);
+          taskLocalConfirmed(taskKey,op,confirmed,keys[i]);
           r = {error:null};
         } else if (op.method === "delete") r = await sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match));
         else r = await sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), {
@@ -3512,7 +3536,8 @@
         if (keys[i] === "inv") { CONF.inv = { apps: deep(op.row.apps), study: deep(op.row.study), office: deep(op.row.office || []) }; if (!outbox.inv) heldClear("inv"); }   // v105: confirmed → it is the cloud copy now
         else if (keys[i] === "entry:" + TL_ITEM || keys[i] === "entry:" + IB_ITEM) { var hs2 = keys[i] === "entry:" + TL_ITEM ? "tl" : "ib"; CONF[hs2] = deep(op.row.payload); if (!outbox[keys[i]]) heldClear(hs2); }
         else if (keys[i] === "entry:" + BOARD_ITEM) { CONF.meta = deep((op.row.payload && op.row.payload.meta) || {}); CONF.t = deep((op.row.payload && op.row.payload.targetOrder) || []); }
-        saveOutbox(); OB_ERR = null;
+        if (!saveOutbox()) throw new Error(OB_ERR || "Local queue update could not be stored.");
+        OB_ERR = null;
       } catch (e) { if (scope !== boardScope) return; if (navigator.onLine) { OB_ERR = String((e && (e.message || e.code)) || "upload failed"); console.warn("[wf] upload failed (" + keys[i] + "): " + OB_ERR); } continue; }
     }
     flushing = false; updateCloudStatus(); saveCache();
@@ -3612,6 +3637,9 @@
         if (row.item_key.startsWith(RM_JOURNAL)) return;
         var p = row.payload || {}; map[row.item_key] = p; TASK_LOCKS[row.item_key] = TaskData.writeIssue(p); remoteSubsBy[row.item_key] = normSubs(p.subtasks);
       });
+      // A complete, non-fenced read can supersede an earlier confirmation.
+      // Save its raw task state before pending edits/deletes overlay the map.
+      var confirmedTaskRows=taskAcceptConfirmedRemote(map);
       weekAcceptRemote(map); overlayRecentWeeks(map);
       var REM = {}; REM[TL_ITEM] = map[TL_ITEM] ? deep(map[TL_ITEM]) : null; REM[IB_ITEM] = map[IB_ITEM] ? deep(map[IB_ITEM]) : null;   // v105: the cloud copy, before local overlays
       Object.keys(outbox).forEach(function (qk) {                 // pending local writes win (scalars); subtasks merged below
@@ -3660,7 +3688,7 @@
         var remoteBase = map[k], coordinated = /^(app|study|office):/.test(k) && rmItemKey(k);
         // Do not turn a pending snapshot or a pre-completion cache into a new
         // implicit task intent. Explicit changes are rebased by the writer.
-        if (coordinated && (rmPending(k) || remoteBase[RM_MARKERS] || (entries[k] || {})[RM_MARKERS])) return;
+        if (coordinated && (rmPending(k) || Object.prototype.hasOwnProperty.call(confirmedTaskRows,k) || remoteBase[RM_MARKERS] || (entries[k] || {})[RM_MARKERS])) return;
         var remoteSubs = remoteSubsBy[k] || [];
         var merged = mergeSubs(remoteSubs, normSubs((entries[k] || {}).subtasks));
         map[k] = Object.assign({}, map[k], { subtasks: merged });
@@ -4212,6 +4240,7 @@
   function taskHasBase(op) { return Object.prototype.hasOwnProperty.call(op,"taskBase"); }
   function taskQueueIntent(op,key,previous,automatic) {
     var pending = outbox["entry:"+key] || outbox["del:"+key];
+    op.taskOpId = crypto.randomUUID();
     op.taskOwner = pending ? pending.taskOwner || obUid() : obUid();
     if (pending) {
       if (pending.taskAuto && !automatic) {
@@ -4228,6 +4257,110 @@
     } else if (previous !== undefined) {
       op.taskBase = deep(previous);
       if (automatic) op.taskAuto = true;
+    }
+  }
+  /* R2B: localStorage cannot atomically replace the board cache and outbox.
+     One scoped checkpoint retains the accepted raw state (null is deletion)
+     and the exact queue transition before any confirmed intent is removed.
+     It is offline recovery state, not a new cloud writer or revision token. */
+  function taskConfirmedKey() {
+    var owner = obUid();
+    return owner && cloud && cloud.board ? "wf_task_confirmed:"+JSON.stringify([owner,cloud.board]) : null;
+  }
+  function taskObject(value) { return !!value && typeof value === "object" && !Array.isArray(value); }
+  function taskQueuePair(queue,key) { return {entry:queue["entry:"+key] || null,del:queue["del:"+key] || null}; }
+  function taskValidPair(pair,key) {
+    return taskObject(pair) && Object.keys(pair).length===2 && ["entry","del"].every(function (slot) {
+      if (!Object.prototype.hasOwnProperty.call(pair,slot)) return false;
+      var op=pair[slot]; if (op===null) return true;
+      var address=op && (slot==="del" ? op.match : op.row);
+      return taskObject(op) && op.table==="weekly_focus_entries" &&
+        (slot==="del" ? op.method==="delete" : op.method==null || op.method==="upsert") &&
+        taskObject(address) && address.item_key===key && address.board_id===cloud.board &&
+        (address.user_id==null || address.user_id===obUid()) &&
+        (op.taskOwner==null || op.taskOwner===obUid()) &&
+        (op.taskOpId==null || (typeof op.taskOpId==="string" && /^[a-f0-9-]{36}$/.test(op.taskOpId))) &&
+        (slot==="del" || taskObject(address.payload));
+    });
+  }
+  function taskReadStoredQueue() {
+    var key=obKey(); if (!key) throw new Error("Task queue scope is unavailable");
+    var queue=JSON.parse(localStorage.getItem(key) || "{}");
+    if (!taskObject(queue)) throw new Error("Invalid stored task queue");
+    return queue;
+  }
+  function taskReadConfirmed() {
+    var key=taskConfirmedKey(); if (!key) return {};
+    var raw=localStorage.getItem(key); if (raw===null) return {};
+    var saved=JSON.parse(raw);
+    if (!taskObject(saved) || saved.v!==1 || saved.owner!==obUid() || saved.board!==cloud.board || !taskObject(saved.rows)) {
+      throw new Error("Task confirmation scope or format mismatch");
+    }
+    Object.keys(saved.rows).forEach(function (key) {
+      var row=saved.rows[key];
+      if (!/^(app|study|office):/.test(key) || !rmItemKey(key) || !taskObject(row) ||
+          !(row.payload===null || taskObject(row.payload)) ||
+          !taskValidPair(row.before,key) || !taskValidPair(row.after,key)) {
+        throw new Error("Invalid task confirmation record");
+      }
+    });
+    return saved.rows;
+  }
+  function taskStoreConfirmed(rows) {
+    var key=taskConfirmedKey(); if (!key) throw new Error("Task confirmation scope is unavailable");
+    try { localStorage.setItem(key,JSON.stringify({v:1,owner:obUid(),board:cloud.board,rows:rows})); }
+    catch (e) { throw new Error("Confirmed task could not be preserved on this device; queue retained."); }
+  }
+  function taskOverlayConfirmed(map,rows) {
+    Object.keys(rows).forEach(function (key) {
+      if (rows[key].payload===null) delete map[key];
+      else map[key]=deep(rows[key].payload);
+    });
+  }
+  function taskRestoreConfirmed() {
+    var rows=taskReadConfirmed();
+    if (!Object.keys(rows).length) return rows;
+    var stored=taskReadStoredQueue(), persist=false;
+    Object.keys(rows).forEach(function (key) {
+      var row=rows[key], pair=taskQueuePair(outbox,key), durablePair=taskQueuePair(stored,key);
+      // Match both slots together. A newly queued operation has a new ID and
+      // must never be consumed by an older, otherwise identical confirmation.
+      if (!rmSame(pair,row.before) && !rmSame(pair,row.after)) return;
+      if (!rmSame(durablePair,row.before) && !rmSame(durablePair,row.after)) return;
+      if (!rmSame(pair,row.after)) {
+        ["entry","del"].forEach(function (slot) {
+          if (row.after[slot]===null) delete outbox[slot+":"+key];
+          else outbox[slot+":"+key]=deep(row.after[slot]);
+        });
+        taskOverlayConfirmed(entries,{[key]:row});
+        if (!TaskData.writeIssue(row.payload)) {
+          if (row.after.entry) entries[key]=deep(row.after.entry.row.payload);
+          if (row.after.del) delete entries[key];
+        }
+      }
+      if (!rmSame(durablePair,row.after)) persist=true;
+    });
+    if (persist) saveOutbox(); // checkpoint still covers a failed cleanup
+    return rows;
+  }
+  function taskAcceptConfirmedRemote(map) {
+    var rows=taskReadConfirmed(), changed=false;
+    Object.keys(rows).forEach(function (key) {
+      var payload=Object.prototype.hasOwnProperty.call(map,key) ? map[key] : null;
+      if (!rmSame(rows[key].payload,payload)) { rows[key].payload=deep(payload); changed=true; }
+    });
+    if (changed) {
+      try { taskStoreConfirmed(rows); }
+      catch (e) { OB_ERR="Updated task state could not be stored; previous offline confirmation kept."; throw e; }
+    }
+    return rows;
+  }
+  function taskAdvancePending(latest,op) {
+    // The user edited the submitted local view, not unseen remote fields.
+    if (op.row && taskHasBase(latest)) {
+      latest.taskBase=deep(op.row.payload);
+      delete latest.taskAuto;
+      if (latest.taskCarry && rmSame(latest.taskCarry,op.taskCarry || op)) delete latest.taskCarry;
     }
   }
   function taskAutoRecoveryKey(ctx,key) {
@@ -4398,19 +4531,19 @@
     if (!result.data || !rmSame(result.data.payload,next)) taskConflict();
     return result.data.payload;
   }
-  function taskLocalConfirmed(key,op,payload) {
+  function taskLocalConfirmed(key,op,payload,qkey) {
     taskFencePulls();
     var latest=outbox["entry:"+key] || outbox["del:"+key];
+    var rows=taskReadConfirmed(), before=taskQueuePair(taskReadStoredQueue(),key), after=deep(taskQueuePair(outbox,key));
+    if (latest && latest!==op) taskAdvancePending(after[outbox["entry:"+key]===latest ? "entry" : "del"],op);
+    if (outbox[qkey]===op) after[qkey.startsWith("del:") ? "del" : "entry"]=null;
+    if (!taskValidPair(before,key) || !taskValidPair(after,key)) throw new Error("Task confirmation queue scope mismatch; queue retained.");
+    rows[key]={payload:deep(payload),before:deep(before),after:after};
+    taskStoreConfirmed(rows); // synchronous, before memory changes or dequeue
     if (latest && latest!==op) {
       // Edits made while the request was in flight are relative to the
       // submitted local snapshot, not to remote fields the user never saw.
-      if (op.row && taskHasBase(latest)) {
-        latest.taskBase=deep(op.row.payload);
-        delete latest.taskAuto;
-        // A confirmed predecessor either committed the automatic proposal
-        // itself or already retained it in the scoped recovery archive.
-        if (latest.taskCarry && rmSame(latest.taskCarry,op.taskCarry || op)) delete latest.taskCarry;
-      }
+      taskAdvancePending(latest,op);
       return;
     }
     if (payload===null) delete entries[key];
@@ -4688,7 +4821,7 @@
       if (n && !confirm(n + (n > 1 ? " changes haven\u2019t" : " change hasn\u2019t") + " reached the cloud yet" + (navigator.onLine ? "" : " (you\u2019re offline)") + ".\n\nSigning out now discards " + (n > 1 ? "them" : "it") + " on this device. Sign out anyway?")) {
         cloudSetStatus("Still signed in. " + n + " change" + (n > 1 ? "s" : "") + " waiting to upload \u2014 " + (navigator.onLine ? "retrying now." : "they go up when you\u2019re back online."), true); flushOutbox(); return;
       }
-      var gone = [obKey(), heldKey(), cacheKey(), fgScopeKey(), weekRowsKey(), weekDraftSelectionKey()];   // v105: this account's local copy and queue leave with it
+      var gone = [obKey(), heldKey(), cacheKey(), fgScopeKey(), weekRowsKey(), weekDraftSelectionKey(), taskConfirmedKey()];   // v105: this account's local copy and queue leave with it
       if (sb) { try { await sb.auth.signOut(); } catch (e) {} }
       gone.forEach(function (k) { try { if (k) localStorage.removeItem(k); } catch (e) {} });
       session = null; resetBoardState(); renderAll(); renderAuthUI(); updateCloudStatus();   // v100: never carry one account's board into the next
