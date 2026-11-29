@@ -162,14 +162,28 @@ async function realFixture(cached=false,expired=false){
     await page.locator('#weekInput').fill('2026-11-16');
     await page.locator('#eowCarry').fill('Continue reading');
     await save.click();
+    await history.getByText('Fixture goal · 1 of 2 complete').waitFor();
     assert.match(await history.innerText(), /Fixture goal · 1 of 2 complete/);
     assert.match(await history.innerText(), /Continue reading/);
     await save.click();
     assert.equal(await page.locator('#weekHistoryChoice option').count(),1);
+    // A different day within the same civil week is not a second week.
+    await page.locator('#weekInput').fill('2026-11-20');
+    assert.equal(await page.locator('#eowCarry').inputValue(),'Continue reading');
+    await page.locator('#eowNotes').fill('A conflicting review note');
+    await save.click();
+    await page.locator('#weekHistoryVersion option').nth(1).waitFor({state:'attached'});
+    assert.equal(await page.locator('#weekHistoryChoice option').count(),1);
+    assert.equal(await page.locator('#weekHistoryVersion option').count(),2);
+    assert.match(await history.innerText(), /A conflicting review note/);
+    await page.locator('#weekHistoryVersion').selectOption({index:0});
+    assert.doesNotMatch(await history.innerText(), /A conflicting review note/);
     await page.locator('#weekInput').fill('2026-11-23');
+    assert.equal(await page.locator('#eowCarry').inputValue(),'');
     await page.locator('#fiveGrid [data-sid="one"] [data-act="subtoggle"]').click();
     await page.locator('#eowCarry').fill('Ready to publish');
     await save.click();
+    await history.getByText('Fixture goal · 2 of 2 complete').waitFor();
     assert.match(await history.innerText(), /Fixture goal · 2 of 2 complete/);
     const previous=page.locator('#weekHistoryChoice option').filter({hasText:'2026-11-16'});
     await page.locator('#weekHistoryChoice').selectOption(await previous.getAttribute('value'));
@@ -226,6 +240,31 @@ async function realFixture(cached=false,expired=false){
     await context.setOffline(true);await page.reload({waitUntil:'domcontentloaded'});
     await page.locator('.sd-slot[data-sdk="app:cached-0"]').waitFor({state:'visible',timeout:10000});
     assert.equal(await page.evaluate(k=>localStorage.getItem(k),key),before);
+    // C5: use the actual shipped SDK, cached board, and installed worker.
+    // Saving a review while disconnected must persist both the draft and
+    // immutable snapshot without altering the pre-existing pending task edit.
+    await page.locator('[data-sphere-view="scrWeek"]').click();
+    await page.locator('#weekInput').fill('2026-11-26');
+    await page.locator('#eowNotes').fill('Unsent weekly draft survives reload');
+    await page.locator('#saveWeekProgress').click();
+    await page.locator('#weekHistoryBody').getByText('Unsent weekly draft survives reload',{exact:true}).waitFor();
+    const saved=await page.evaluate(k=>JSON.parse(localStorage.getItem(k)),key);
+    const draftKey=Object.keys(saved).find(k=>k.startsWith('entry:__week_review:draft:'));
+    const reviewKey=Object.keys(saved).find(k=>k.startsWith('entry:__week_review:v2:'));
+    assert(draftKey && reviewKey);
+    assert.equal(saved[reviewKey].row.payload.week,'2026-11-23');
+    assert.equal(saved[reviewKey].method,'week-insert');
+    assert.deepEqual(saved['entry:app:cached-0'],JSON.parse(before)['entry:app:cached-0']);
+    await page.reload({waitUntil:'domcontentloaded'});
+    await page.locator('.sd-slot[data-sdk="app:cached-0"]').waitFor({state:'visible',timeout:10000});
+    await page.locator('[data-sphere-view="scrWeek"]').click();
+    assert.equal(await page.locator('#weekInput').inputValue(),'2026-11-26');
+    assert.equal(await page.locator('#eowNotes').inputValue(),'Unsent weekly draft survives reload');
+    assert.equal(await page.locator('#weekHistoryCount').innerText(),'(1)');
+    await page.locator('#weekHistory summary').click();
+    assert.match(await page.locator('#weekHistoryBody').innerText(),/Unsent weekly draft survives reload/);
+    const restored=await page.evaluate(k=>JSON.parse(localStorage.getItem(k)),key);
+    assert.deepEqual(restored[reviewKey],saved[reviewKey]);assert.deepEqual(restored[draftKey],saved[draftKey]);
     assert.deepEqual(errors,[]);await context.close();
   });
   await run('stalled real auth refresh reports its stage and Update app files responds without deleting data',async()=>{
