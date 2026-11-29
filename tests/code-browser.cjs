@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { chromium } = require("playwright");
 
-const origin = "http://fixture.test";
+const origin = "http://localhost:41784";
 const nestedText = "offline text — 日本語";
 const assets = new Set(["/css/wf-code-browser.css", "/js/wf-code-hl.js", "/js/wf-zip.js", "/js/wf-code.js"]);
 
@@ -106,8 +106,12 @@ async function ownedRows(page) {
       await new Promise(resolve => setTimeout(resolve, 90));
       busy--;
       if (attempt.failed) return {error: {message: "Synthetic timeout"}};
+      if(cloud.has(row.item_key))return {data:null};
       cloud.set(row.item_key, structuredClone(row));
-      return {};
+      return {data:structuredClone(row)};
+    });
+    await page.exposeBinding("fixtureRead", async (_source, key, authorization) => {
+      assert.equal(authorization,"Bearer token-fixture");return {data:key?structuredClone(cloud.get(key)||null):[...cloud.values()].map(r=>({item_key:r.item_key,updated_at:r.updated_at,code_revision:r.payload.codeRevision??null}))};
     });
     await context.route("**/*", route => {
       const url = new URL(route.request().url());
@@ -122,12 +126,13 @@ async function ownedRows(page) {
       window.__wfSb = {
         auth:{getSession: async () => ({data:{session:{user:{id:"fixture"},access_token:"token-fixture"}}}),onAuthStateChange(){}},
         from() {return {
-          select(){return {eq(){return this},order(){return this},limit(){return this},
+          select(){return {eq(k,v){if(k==="item_key")this.key=v;return this},order(){return this},limit(){return this},gt(){return this},maybeSingle(){return this},
             setHeader(k,v){this.authorization=v;return this},abortSignal(){return this},
-            then(resolve,reject){if(this.authorization!=="Bearer token-fixture")return Promise.reject(new Error("Unpinned synthetic read")).then(resolve,reject);return Promise.resolve({data:[]}).then(resolve,reject);}}},
-          upsert(row) {
+            then(resolve,reject){if(this.authorization!=="Bearer token-fixture")return Promise.reject(new Error("Unpinned synthetic read")).then(resolve,reject);return window.fixtureRead(this.key,this.authorization).then(resolve,reject);}}},
+          upsert(row,options) {
+            if(!options.ignoreDuplicates)throw Error("Unconditional Code create");
             let sent;
-            return {setHeader(k,v){this.authorization=v;return this},abortSignal(){return this},
+            return {select(){return this},maybeSingle(){return this},setHeader(k,v){this.authorization=v;return this},abortSignal(){return this},
               then(resolve,reject){
                 if(this.authorization!=="Bearer token-fixture"||row.user_id!=="fixture")return Promise.reject(new Error("Unpinned synthetic write")).then(resolve,reject);
                 if(!sent)sent=window.fixtureWrite(row,this.authorization);
