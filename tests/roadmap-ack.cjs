@@ -224,8 +224,9 @@ test("lost commit marker before receipt finalization never causes a second task 
 
 /* R1D: the shipped ordinary outbox writer and C6 handler share the same
    synthetic atomic table, not an independently implemented writer. */
-function localContext(db){
+function localContext(db,storage=new Map()){
   const c=context(db);
+  c.storage=storage;c.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)};
   Object.assign(c,{flushing:false,boardPulled:true,invPulled:true,BOARD_ITEM:"__board",TL_ITEM:"__tl",IB_ITEM:"__ib",
     OB_ERR:null,recMigrating:false,syncReady:()=>true,saveOutbox:()=>true,updateCloudStatus(){},deep:copy,obUid:()=>c.session.user.id});
   vm.runInContext(source.slice(source.indexOf("  async function flushOutbox()"),source.indexOf("  function boardSig()")),c);
@@ -318,4 +319,141 @@ test("R1D explicit deletion waits for durable Roadmap receipt",async()=>{
   assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");await local.flushOutbox();
   assert(!db.get());assert.equal(Object.keys(local.outbox).length,0);
   assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");
+});
+
+
+/* R2A: separate a stale automatic proposal from the explicit edit made on
+   its displayed view. Reuse the shipped outbox/conditional writer, not a
+   second implementation of the merge algorithm. */
+const recoveryKey=(owner="A",b=board,k=key)=>"wf_task_auto_recovery:"+JSON.stringify([owner,b,k]);
+function autoProposal(local) {
+  const p=entry();p.subtasks[0].t="cached title";p.subtasks[0].u=999;
+  return local.enqueue(p,entry(),true);
+}
+test("R2A explicit edits survive stale automatic convergence and keep the original proposal",async()=>{
+  const {db,c}=fixture(),local=localContext(db);
+  const auto=autoProposal(local),original=copy(auto);
+  assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");
+  const marker=copy(db.get().payload.wfRoadmapCommits);
+  const first=local.enqueue({...copy(local.entries[key]),notes:"explicit note"});
+  assert(!first.taskAuto);assert.deepEqual(copy(first.taskCarry),original);
+  const second=local.enqueue({...copy(local.entries[key]),objective:"explicit goal"});
+  assert(!second.taskAuto);assert.deepEqual(copy(second.taskCarry),original);
+  assert.equal(second.taskBase.subtasks[0].t,"cached title");
+  // Persisted queue can reopen with both intents intact.
+  const reopened=localContext(db,local.storage);reopened.outbox=copy(local.outbox);reopened.entries=copy(local.entries);
+  await reopened.flushOutbox();
+  const p=db.get().payload;
+  assert.equal(p.notes,"explicit note");assert.equal(p.objective,"explicit goal");
+  assert.equal(p.subtasks[0].t,"Read");assert.equal(p.subtasks[0].done,true);
+  assert.deepEqual(p.wfRoadmapCommits,marker);assert.deepEqual(p.subtasks[1],entry().subtasks[1]);
+  assert.deepEqual(JSON.parse(local.storage.get(recoveryKey())),[original]);
+  assert.equal(Object.keys(reopened.outbox).length,0);
+  assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");
+});
+test("R2A unchanged automatic baseline can safely carry the cache change and explicit edit together",async()=>{
+  const {db}=fixture(),local=localContext(db),auto=autoProposal(local);
+  const p=copy(local.entries[key]);p.subtasks[0].t="user title";p.subtasks[0].u=1000;p.notes="explicit note";
+  local.enqueue(p);await local.flushOutbox();
+  assert.equal(db.get().payload.subtasks[0].t,"user title");assert.equal(db.get().payload.notes,"explicit note");
+  assert(db.get().payload.subtasks[0].u>entry().subtasks[0].u);
+  assert.deepEqual(db.get().payload.subtasks[0].history,entry().subtasks[0].history);
+  assert.deepEqual(JSON.parse(local.storage.get(recoveryKey())),[copy(auto)]);
+  assert.equal(Object.keys(local.outbox).length,0);
+});
+test("R2A automatic proposal committed in flight cannot consume its newer explicit descendant",async()=>{
+  const {db}=fixture(),local=localContext(db),auto=autoProposal(local);
+  const hold=db.hold("task-update"),sending=local.flushOutbox();await hold.hit;
+  const next=local.enqueue({...copy(local.entries[key]),notes:"typed while sending"});
+  assert(next.taskCarry);assert(!next.taskAuto);
+  hold.release();await sending;
+  assert.equal(local.outbox["entry:"+key],next);assert(!next.taskCarry);assert(!next.taskAuto);
+  assert.equal(db.get().payload.subtasks[0].t,auto.row.payload.subtasks[0].t);
+  const remote=copy(db.get().payload);remote.subtasks[0].done=true;remote.subtasks[0].u=Date.parse(NOW)+500;
+  db.seed(addr(),remote,NOW);
+  await local.flushOutbox();
+  assert.equal(db.get().payload.notes,"typed while sending");assert.equal(db.get().payload.subtasks[0].done,true);
+  assert.equal(Object.keys(local.outbox).length,0);assert.equal(local.storage.size,0);
+});
+test("R2A archive write failure retains both intents before any mutation; replay archives once",async()=>{
+  const {db,c}=fixture(),local=localContext(db),auto=autoProposal(local);
+  await c.rmApply(intent(),"done");
+  const pending=local.enqueue({...copy(local.entries[key]),notes:"explicit edit"});
+  const put=local.localStorage.setItem;local.localStorage.setItem=()=>{throw Error("quota");};
+  await local.flushOutbox();assert.equal(local.outbox["entry:"+key],pending);
+  assert.deepEqual(copy(pending.taskCarry),copy(auto));
+  assert.equal(db.get().payload.notes,"keep notes");assert.equal(db.get().payload.subtasks[0].done,true);
+  assert.equal(local.storage.size,0);
+  local.localStorage.setItem=put;db.fail("task-update","lost");await local.flushOutbox();
+  assert.equal(local.outbox["entry:"+key],pending);assert.equal(db.get().payload.notes,"explicit edit");
+  await local.flushOutbox();assert.equal(Object.keys(local.outbox).length,0);
+  assert.deepEqual(JSON.parse(local.storage.get(recoveryKey())),[copy(auto)]);
+});
+test("R2A recovery storage is owner/board scoped and mismatched carries fail closed",async()=>{
+  const {db}=fixture(),local=localContext(db);autoProposal(local);
+  const op=local.enqueue({...copy(local.entries[key]),notes:"user edit"});
+  op.taskCarry.taskOwner="B";
+  await local.flushOutbox();assert.equal(local.outbox["entry:"+key],op);assert.equal(local.storage.size,0);
+  assert.equal(db.get().payload.notes,"keep notes");
+  op.taskCarry.taskOwner="A";op.taskCarry.row.board_id="other";
+  await local.flushOutbox();assert.equal(local.storage.size,0);assert.equal(db.get().payload.notes,"keep notes");
+  op.taskCarry.row.board_id=board;
+  await local.flushOutbox();assert(local.storage.has(recoveryKey()));assert(!local.storage.has(recoveryKey("B")));
+  assert(!local.storage.has(recoveryKey("A","other")));
+});
+test("R2A new explicit deletion is not relabeled automatic or allowed to erase newer Roadmap evidence",async()=>{
+  const {db,c}=fixture(),local=localContext(db),auto=autoProposal(local);
+  await c.rmApply(intent(),"done");
+  const op={method:"delete",table:"weekly_focus_entries",match:{board_id:board,item_key:key}};
+  local.taskQueueIntent(op,key,copy(local.entries[key]),false);
+  delete local.outbox["entry:"+key];local.outbox["del:"+key]=op;
+  assert(!op.taskAuto);assert.deepEqual(copy(op.taskCarry),copy(auto));
+  await local.flushOutbox();
+  assert.equal(local.outbox["del:"+key],op);assert(db.get().payload.subtasks[0].done);
+  assert.deepEqual(JSON.parse(local.storage.get(recoveryKey())),[copy(auto)]);
+});
+test("R2A actual rebased edit advances a future remote clock once and preserves unrelated records",async()=>{
+  const {db,c}=fixture(),local=localContext(db);
+  await c.rmApply(intent(),"done");
+  const remote=copy(db.get().payload),future=Date.now()+600000;
+  remote.subtasks[0].u=future;db.seed(addr(),remote,NOW);
+  const p=entry();p.subtasks[0].t="edited title";p.subtasks[0].u=20;
+  local.enqueue(p);db.fail("task-update","lost");await local.flushOutbox();
+  const stored=copy(db.get().payload);assert.equal(stored.subtasks[0].t,"edited title");
+  assert(stored.subtasks[0].u>future);assert(stored.subtasks[0].done);
+  assert.deepEqual(stored.subtasks[1],remote.subtasks[1]);assert.deepEqual(stored.wfRoadmapCommits,remote.wfRoadmapCommits);
+  assert.equal(Object.keys(local.outbox).length,1);const writes=db.events.filter(e=>e==="task-update").length;
+  await local.flushOutbox();assert.equal(Object.keys(local.outbox).length,0);
+  assert.deepEqual(db.get().payload,stored);assert.equal(db.events.filter(e=>e==="task-update").length,writes);
+});
+test("R2A lost response for new subtask recognizes matching content with the accepted clock",async()=>{
+  const {db}=fixture(),local=localContext(db),p=entry();
+  p.subtasks.push({id:"new",t:"new task",u:3,done:false});
+  local.enqueue(p);db.fail("task-update","lost");await local.flushOutbox();
+  const stored=copy(db.get().payload);assert(stored.subtasks.find(s=>s.id==="new").u>=3);
+  await local.flushOutbox();assert.equal(Object.keys(local.outbox).length,0);
+  assert.deepEqual(db.get().payload,stored);assert.equal(db.events.filter(e=>e==="task-update").length,1);
+});
+test("R2A clock-only and already-applied field changes never generate a new write",async()=>{
+  const {db}=fixture(),local=localContext(db),p=entry();
+  p.subtasks[0].u=Date.now()+1000;local.enqueue(p);await local.flushOutbox();
+  assert.equal(db.events.filter(e=>e==="task-update").length,0);assert.equal(Object.keys(local.outbox).length,0);
+  const remote=entry();remote.subtasks[0].t="same requested title";remote.subtasks[0].u=Date.now()+5000;db.seed(addr(),remote,NOW);
+  const desired=entry();desired.subtasks[0].t=remote.subtasks[0].t;desired.subtasks[0].u=3;
+  local.enqueue(desired,entry());await local.flushOutbox();assert.deepEqual(db.get().payload,remote);
+  assert.equal(db.events.filter(e=>e==="task-update").length,0);assert.equal(Object.keys(local.outbox).length,0);
+});
+test("R2A title edits retain legacy identity and fail closed when a clock cannot advance safely",async()=>{
+  const {db}=fixture(),local=localContext(db),base=entry();delete base.subtasks[0].id;
+  const remote=copy(base);remote.subtasks[0].done=true;remote.subtasks[0].u=Date.now()+600000;
+  db.seed(addr(),remote,NOW);const p=copy(base);p.subtasks[0].id=TaskData.legacyId("Read");
+  p.subtasks[0].t="renamed legacy task";p.subtasks[0].u=20;
+  local.enqueue(p,base);await local.flushOutbox();
+  assert.equal(db.get().payload.subtasks[0].id,TaskData.legacyId("Read"));
+  assert.equal(db.get().payload.subtasks[0].t,p.subtasks[0].t);assert(db.get().payload.subtasks[0].done);
+  assert(db.get().payload.subtasks[0].u>remote.subtasks[0].u);
+  const newer=copy(db.get().payload);newer.subtasks[0].u=Number.MAX_SAFE_INTEGER;db.seed(addr(),newer,NOW);
+  const q=copy(local.entries[key]);q.subtasks[0].t="not safe to stamp";q.subtasks[0].u=50;
+  const op=local.enqueue(q);await local.flushOutbox();assert.equal(local.outbox["entry:"+key],op);
+  assert.deepEqual(db.get().payload,newer);
 });

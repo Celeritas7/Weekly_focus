@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v181", BUILD_N = 181;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v182", BUILD_N = 182;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -3339,7 +3339,10 @@
       if (key === TL_ITEM) SNAP.tl = deep(payload); else SNAP.ib = deep(payload);
       heldSet(hs, payload, CONF[hs]);   // v105: survives a reload until the upload is confirmed (the outbox never stores these)
     }
-    if (rmItemKey(key)) rmSoon();
+    if (rmItemKey(key)) {
+      if (automatic && rmPending(key)) return; // convergence must not replace a queued explicit intent
+      rmSoon();
+    }
     var op = { table: "weekly_focus_entries", onConflict: "user_id,board_id,item_key", row: { board_id: cloud.board, item_key: key, payload: payload, updated_at: nowISO() } };
     if (rmItemKey(key)) taskQueueIntent(op,key,previous,automatic);
     queue("entry:" + key, op);
@@ -4211,12 +4214,62 @@
     var pending = outbox["entry:"+key] || outbox["del:"+key];
     op.taskOwner = pending ? pending.taskOwner || obUid() : obUid();
     if (pending) {
-      if (taskHasBase(pending)) op.taskBase = deep(pending.taskBase);
-      if (pending.taskAuto) op.taskAuto = true;
+      if (pending.taskAuto && !automatic) {
+        // The user edited the displayed projection, not the older cloud
+        // baseline. Keep the original automatic proposal intact, especially
+        // for pre-R2A queues that may already contain mixed user changes.
+        op.taskCarry = deep(pending);
+        if (previous !== undefined) op.taskBase = deep(previous);
+      } else {
+        if (taskHasBase(pending)) op.taskBase = deep(pending.taskBase);
+        if (pending.taskCarry) op.taskCarry = deep(pending.taskCarry);
+        if (pending.taskAuto) op.taskAuto = true;
+      }
     } else if (previous !== undefined) {
       op.taskBase = deep(previous);
       if (automatic) op.taskAuto = true;
     }
+  }
+  function taskAutoRecoveryKey(ctx,key) {
+    return "wf_task_auto_recovery:"+JSON.stringify([ctx.owner,ctx.board,key]);
+  }
+  function taskArchiveCarry(ctx,key,carry) {
+    rmAssertScope(ctx);
+    var address=carry && carry.row;
+    if (!carry || carry.taskAuto!==true || carry.table!=="weekly_focus_entries" ||
+        !address || address.item_key!==key || address.board_id!==ctx.board ||
+        (address.user_id!=null && address.user_id!==ctx.owner) ||
+        (carry.taskOwner!=null && carry.taskOwner!==ctx.owner)) taskConflict();
+    // A successfully separated intent must not silently consume the previous
+    // automatic snapshot. Store its complete original queue record, once,
+    // in the originating scope before any network mutation or dequeue.
+    var storageKey=taskAutoRecoveryKey(ctx,key);
+    try {
+      var raw=localStorage.getItem(storageKey), rows=raw===null?[]:JSON.parse(raw);
+      if (!Array.isArray(rows)) throw new Error("Invalid recovery archive");
+      if (!rows.some(function(row){return rmSame(row,carry);})) {
+        rows.push(deep(carry));
+        localStorage.setItem(storageKey,JSON.stringify(rows));
+      }
+    } catch(e) {
+      throw new Error("Could not preserve earlier automatic task proposal; explicit edit kept unsent.");
+    }
+  }
+  function taskCarryUnchanged(op,current) {
+    var carry=op.taskCarry;
+    return !!(carry && taskHasBase(carry) && carry.taskBase && current &&
+      !current[RM_MARKERS] && !(carry.row.payload || {})[RM_MARKERS] &&
+      rmSame(carry.taskBase,current));
+  }
+  function taskContent(s) {
+    var value=Object.assign({},s); delete value.u; return value;
+  }
+  function taskNextClock(local,remote,base) {
+    // Client clocks are not revision tokens. But an actual accepted edit
+    // must still be newer than its observed task clocks, including skew.
+    var u=Math.max(Date.now(),Number(local)||0,(Number(remote)||0)+1,(Number(base)||0)+1);
+    if (!Number.isSafeInteger(u) || u<=Number(remote||0)) taskConflict();
+    return u;
   }
   function taskConflict() { throw new Error("Task changed in cloud; pending local edit kept for review."); }
   function taskFields(base,local,remote,raw,skip) {
@@ -4246,14 +4299,21 @@
     ln.forEach(function (l) {
       var id=String(l.id), b=B.get(id), c=R.get(id);
       if (!b) {
-        if (c && !rmSame(l,c)) taskConflict();
-        if (!c) raw.set(id,deep(l));
+        if (c && !rmSame(taskContent(l),taskContent(c))) taskConflict();
+        if (!c) raw.set(id,Object.assign({},deep(l),{u:taskNextClock(l.u,0,0)}));
         return;
       }
-      if (rmSame(b,l)) return;
+      // Clock-only differences are not an edit. In particular, a retry
+      // after the server accepted the same fields must not bump u again.
+      if (rmSame(taskContent(b),taskContent(l))) return;
       if (!c) taskConflict();
       var merged=taskFields(b,l,c,raw.get(id),["u"]);
-      if (l.u !== b.u) merged.u=Math.max(Number(c.u)||0,Number(l.u)||0);
+      var proposed=normSubs([Object.assign({},merged,{id:c.id})])[0];
+      if (rmSame(taskContent(proposed),taskContent(c))) return;
+      // Materialize the observed stable legacy identity before a title
+      // change; never derive a replacement identity from the new title.
+      merged.id=c.id;
+      merged.u=taskNextClock(l.u,c.u,b.u);
       raw.set(id,merged);
     });
     var ids=function (list) { return list.map(function (s) { return String(s.id); }); };
@@ -4279,9 +4339,11 @@
     ready();
     var current=remote && remote.payload, desired=op.row && op.row.payload;
     if (TaskData.writeIssue(current) || TaskData.writeIssue(desired)) taskConflict();
+    if (op.taskCarry) taskArchiveCarry(ctx,key,op.taskCarry);
+    var carryUnchanged=taskCarryUnchanged(op,current);
     if (op.method==="delete") {
       if (!remote) return null;
-      if (!taskHasBase(op) || !rmSame(taskComparable(op.taskBase),taskComparable(current))) taskConflict();
+      if (!taskHasBase(op) || (!carryUnchanged && !rmSame(taskComparable(op.taskBase),taskComparable(current)))) taskConflict();
       // Deletion is explicit, but cannot remove the only evidence of an
       // applied Roadmap request before its separate receipt is confirmed.
       var markers=current[RM_MARKERS] || {};
@@ -4320,7 +4382,12 @@
       // rebase it across a changed row or a Roadmap marker.
       if (!rmSame(op.taskBase,current) || current[RM_MARKERS] || desired[RM_MARKERS]) taskConflict();
       next=desired;
-    } else next=taskRebase(op.taskBase,desired,current);
+    } else {
+      // Only an exact, unmarked automatic baseline can carry the old
+      // convergence changes forward. Otherwise apply just the user's
+      // observed delta, while retaining the separated proposal for recovery.
+      next=taskRebase(carryUnchanged ? op.taskCarry.taskBase : op.taskBase,desired,current);
+    }
     if (rmSame(next,current)) return current;
     ready();
     var result=await rmQuery(ctx,ctx.client.from(op.table).update({payload:next,updated_at:nowISO()})
@@ -4340,6 +4407,9 @@
       if (op.row && taskHasBase(latest)) {
         latest.taskBase=deep(op.row.payload);
         delete latest.taskAuto;
+        // A confirmed predecessor either committed the automatic proposal
+        // itself or already retained it in the scoped recovery archive.
+        if (latest.taskCarry && rmSame(latest.taskCarry,op.taskCarry || op)) delete latest.taskCarry;
       }
       return;
     }
