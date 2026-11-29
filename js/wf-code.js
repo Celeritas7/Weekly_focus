@@ -5,7 +5,7 @@
    Same name + same folder → Replace (old copy kept in History, last 5) / Keep both / Skip. Deletes are tombstones. */
 (function () {
   "use strict";
-  var BOARD = "wf-code", DB = "wf-code", STORE = "snips";
+  var BOARD = "wf-code", DB = "wf-code", STORE = "snips", OWNED_STORE = "owned-snips";
   var CLOUD_MAX = 8 * 1024 * 1024, HL_LINES = 3000, HL_BYTES = 400 * 1024, CHUNK = 1500, MAX_VERS = 5, MAX_FILE = 20 * 1024 * 1024;
   var LANGS = ["Text", "JavaScript", "TypeScript", "Python", "SQL", "HTML", "CSS", "JSON", "Shell", "Java", "C#"];
   var EXT = { JavaScript: "js", TypeScript: "ts", Python: "py", SQL: "sql", HTML: "html", CSS: "css", JSON: "json", Shell: "sh", Java: "java", "C#": "cs", Text: "txt" };
@@ -13,6 +13,13 @@
   var items = {}, db = null, pulling = false, syncErr = "", NC = {};
   var sel = { folder: "", file: "" }, q = "", openF = {}, ver = -1, findQ = "", hits = [], hitI = -1, src = [], pend = [], rendered = 0, renderTok = 0;
   var showFind = false, showHist = false, showMore = false, qT = null;
+  // Legacy snips have no trustworthy owner. Keep them untouched; new records
+  // use [owner, id]. In-memory drafts also stay with their original owner.
+  var owners = new Map(), currentScope = null, ownerReady = false, ownerEpoch = 0;
+  var authClient = null, authSubscription = null, authRevision = 0, ownerAbort = null;
+  var explicitlySignedOut = false;
+  var storageReady = Promise.resolve(), legacyCount = 0, cancelDuplicate = null;
+  var pickerTasks = {}, activeUpload = null;
   function $(id) { return document.getElementById(id); }
   function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
@@ -27,7 +34,40 @@
   function mobile() { return window.innerWidth <= 760; }
   function wrapOn() { var w = lsGet("wfc_wrap"); return w == null ? mobile() : w === "1"; }
   function sb() { return window.__wfSb || null; }
-  async function user() { var c = sb(); if (!c) return null; try { var r = await c.auth.getSession(); return r && r.data && r.data.session ? r.data.session.user : null; } catch (e) { return null; } }
+  function ownerSession(session) {
+    if (session && session.user && session.user.id) return session;
+    // Match the app's existing offline-session policy. An expired token can
+    // yield null while the SDK retains the saved session after a failed refresh.
+    // This only opens that owner's local store; connection() still gates sync.
+    if (explicitlySignedOut || navigator.onLine !== false) return null;
+    try {
+      var saved = JSON.parse(lsGet("wf2_sb_auth") || "null");
+      return saved && saved.user && saved.user.id && saved.refresh_token ? saved : null;
+    } catch (e) { return null; }
+  }
+  function captureScope() { return currentScope && ownerReady && authClient && sb() === authClient ? { state: currentScope, epoch: ownerEpoch, client: authClient, signal: ownerAbort && ownerAbort.signal } : null; }
+  function isCurrent(ctx) { return !!ctx && currentScope === ctx.state && ownerReady && ownerEpoch === ctx.epoch && authClient === ctx.client && sb() === ctx.client; }
+  function stateVisible(state) { return ownerReady && currentScope === state; }
+  async function connection(ctx) {
+    if (!isCurrent(ctx) || !ctx.client) return null;
+    var revision = authRevision;
+    var result = await ctx.client.auth.getSession();
+    if (!isCurrent(ctx)) return null;
+    if (revision !== authRevision) { var changed = new Error("Sign-in refreshed; retry with the current session."); changed.staleAuth = true; throw changed; }
+    var session = result && result.data && result.data.session;
+    if (!session || !session.user || session.user.id !== ctx.state.owner) {
+      activateOwner(session); return null;
+    }
+    if (!session.access_token) return null;
+    return { scope: ctx, token: session.access_token };
+  }
+  function authorized(query, request) {
+    if (!request || !isCurrent(request.scope)) throw new Error("Account changed; work remains with its owner.");
+    // Supabase may otherwise obtain the *next* session while dispatching a
+    // thenable. Pin this request's credential as well as its row/filter owner.
+    query = query.setHeader("Authorization", "Bearer " + request.token);
+    return query.abortSignal && request.scope.signal ? query.abortSignal(request.scope.signal) : query;
+  }
   function langOf(name, code) { var l = window.WFCodeHL.langFromName(name); return l === "Text" && code ? guess(code) : l; }
   function guess(s) {
     var h = s.slice(0, 3000);
@@ -49,17 +89,17 @@
     else { r.parent = r.parent || ""; r.name = r.name || "Folder"; }
     delete r.title; return r;
   }
-  function all(kind) { return Object.keys(items).map(function (k) { return items[k]; }).filter(function (r) { return !r.del && r.kind === kind; }); }
-  function folderOk(fid) { return !fid || (items[fid] && !items[fid].del && items[fid].kind === "folder"); }
+  function all(kind, state) { var records = state ? state.items : items; return Object.keys(records).map(function (k) { return records[k]; }).filter(function (r) { return !r.del && r.kind === kind; }); }
+  function folderOk(fid, state) { var records = state ? state.items : items; return !fid || (records[fid] && !records[fid].del && records[fid].kind === "folder"); }
   function byName(a, b) { return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }); }
-  function kids(pid) { return all("folder").filter(function (f) { return (folderOk(f.parent) ? f.parent : "") === pid; }).sort(byName); }
-  function filesIn(fid) { return all("file").filter(function (f) { return (folderOk(f.folder) ? f.folder : "") === fid; }).sort(byName); }
-  function path(fid) { var p = [], g = 0; while (fid && items[fid] && g++ < 50) { p.unshift(items[fid].name); fid = folderOk(items[fid].parent) ? items[fid].parent : ""; } return p; }
-  function pathLabel(fid) { var p = path(fid); return p.length ? p.join(" / ") : "All code"; }
+  function kids(pid, state) { return all("folder", state).filter(function (f) { return (folderOk(f.parent, state) ? f.parent : "") === pid; }).sort(byName); }
+  function filesIn(fid, state) { return all("file", state).filter(function (f) { return (folderOk(f.folder, state) ? f.folder : "") === fid; }).sort(byName); }
+  function path(fid, state) { var records = state ? state.items : items, p = [], g = 0; while (fid && records[fid] && g++ < 50) { p.unshift(records[fid].name); fid = folderOk(records[fid].parent, state) ? records[fid].parent : ""; } return p; }
+  function pathLabel(fid, state) { var p = path(fid, state); return p.length ? p.join(" / ") : "All code"; }
   function countIn(fid) { var n = filesIn(fid).length; kids(fid).forEach(function (f) { n += countIn(f.id); }); return n; }
   function descFolders(fid) { var out = []; kids(fid).forEach(function (f) { out.push(f.id); out = out.concat(descFolders(f.id)); }); return out; }
-  function uniqueName(name, fid, except) {
-    var taken = {}; filesIn(fid).forEach(function (f) { if (f.id !== except) taken[f.name.toLowerCase()] = 1; });
+  function uniqueName(name, fid, except, state) {
+    var taken = {}; filesIn(fid, state).forEach(function (f) { if (f.id !== except) taken[f.name.toLowerCase()] = 1; });
     if (!taken[name.toLowerCase()]) return name;
     var m = /^(.*?)(\.[^.]*)?$/.exec(name), base = m[1], ext = m[2] || "";
     for (var i = 2; ; i++) { var n = base + " (" + i + ")" + ext; if (!taken[n.toLowerCase()]) return n; }
@@ -67,78 +107,197 @@
   function cur() { var r = items[sel.file]; return r && !r.del && r.kind === "file" ? r : null; }
   function viewCode(r) { return ver >= 0 && r.vers[ver] ? r.vers[ver].code : r.code; }
   function viewLang(r) { return ver >= 0 && r.vers[ver] ? (r.vers[ver].lang || r.lang) : r.lang; }
-  function saveSel() { lsSet("wfc_sel", JSON.stringify(sel)); lsSet("wfc_openf", JSON.stringify(openF)); }
+  function ownerKey(key, owner) { return key + ":" + encodeURIComponent(owner); }
+  function saveSel() { if (!currentScope || !ownerReady) return; lsSet(ownerKey("wfc_sel", currentScope.owner), JSON.stringify(sel)); lsSet(ownerKey("wfc_openf", currentScope.owner), JSON.stringify(openF)); }
 
   /* ---------- device storage ---------- */
-  function openDb() { return new Promise(function (res, rej) { var r = indexedDB.open(DB, 1); r.onupgradeneeded = function () { r.result.createObjectStore(STORE, { keyPath: "id" }); }; r.onsuccess = function () { res(r.result); }; r.onerror = function () { rej(r.error); }; }); }
-  function tx(mode, fn) { return new Promise(function (res, rej) { var t = db.transaction(STORE, mode), out = fn(t.objectStore(STORE)); t.oncomplete = function () { res(out && out.result); }; t.onabort = t.onerror = function () { rej(t.error); }; }); }
-  var put = function (r) { return tx("readwrite", function (st) { st.put(r); }); };
-  function getAll() { return tx("readonly", function (st) { return st.getAll(); }); }
+  function openDb() { return new Promise(function (res, rej) {
+    var r = indexedDB.open(DB, 2);
+    r.onupgradeneeded = function () {
+      var d = r.result;
+      if (!d.objectStoreNames.contains(STORE)) d.createObjectStore(STORE, { keyPath: "id" });
+      if (!d.objectStoreNames.contains(OWNED_STORE)) d.createObjectStore(OWNED_STORE, { keyPath: ["owner", "id"] }).createIndex("owner", "owner");
+    };
+    r.onblocked = function () { syncErr = "Close other Weekly Focus tabs to open saved Code files. Your files are kept."; paintOwner(); };
+    r.onsuccess = function () {
+      r.result.onversionchange = function () { r.result.close(); db = null; syncErr = "Reload to reopen Code storage. Your files are kept."; paintOwner(); };
+      res(r.result);
+    };
+    r.onerror = function () { rej(r.error); };
+  }); }
+  function tx(mode, fn, store) { return new Promise(function (res, rej) {
+    if (!db) { rej(new Error("Device storage unavailable")); return; }
+    var name = store || OWNED_STORE, t = db.transaction(name, mode), out = fn(t.objectStore(name));
+    t.oncomplete = function () { res(out && out.result); }; t.onabort = t.onerror = function () { rej(t.error); };
+  }); }
+  var put = function (r) {
+    if (!r.owner) return Promise.reject(new Error("Code file owner is required"));
+    return tx("readwrite", function (st) { st.put(r); });
+  };
+  function getAll(owner) { return tx("readonly", function (st) { return st.index("owner").getAll(owner); }); }
   var queue = new Set(), deviceState = new Map(), activeId = "", wakeTimer, retryAt = 0, failures = 0, retryId = "";
-  function save(r) {
+  function save(r, state) {
+    state = state || (ownerReady && currentScope);
+    if (!state || (r.owner && r.owner !== state.owner)) return false;
+    r.owner = state.owner;
     r.u = Math.max(Date.now(), (r.u || 0) + 1);
     r.synced = false;
     delete r.remoteStamp;
     delete r.cloudErr;
-    items[r.id] = r;
+    state.items[r.id] = r;
     var revision = r.u;
-    deviceState.set(r.id, "Saving on device");
+    state.deviceState.set(r.id, "Saving on device");
     put(r).then(function () {
-      if (items[r.id].u !== revision) return;
-      if (db) deviceState.delete(r.id);
-      else deviceState.set(r.id, "Device storage unavailable");
-      enqueue(r.id);
-      paintFoot();
+      if (state.items[r.id] !== r || r.u !== revision) return;
+      state.deviceState.delete(r.id);
+      enqueue(r.id, state);
+      if (stateVisible(state)) paintFoot();
     }, function () {
-      if (items[r.id].u !== revision) return;
-      deviceState.set(r.id, "Device save failed");
-      enqueue(r.id);
-      paintFoot();
+      if (state.items[r.id] !== r || r.u !== revision) return;
+      state.deviceState.set(r.id, "Device save failed");
+      enqueue(r.id, state);
+      if (stateVisible(state)) paintFoot();
     });
+    return true;
   }
-  function enqueue(id) {
-    if (!items[id].synced && !items[id].cloudErr) queue.add(id);
-    scheduleUpload();
+  function enqueue(id, state) {
+    state = state || currentScope;
+    var r = state && state.items[id];
+    if (r && r.owner === state.owner && !r.synced && !r.cloudErr) state.queue.add(id);
+    if (stateVisible(state)) scheduleUpload();
   }
   function scheduleUpload() {
-    if (activeId || wakeTimer || !queue.size || navigator.onLine === false) return;
+    if (!ownerReady || !currentScope || activeUpload || wakeTimer || !queue.size || navigator.onLine === false) return;
     wakeTimer = setTimeout(drainUpload, Math.max(300, retryAt - Date.now()));
   }
   async function drainUpload() {
     wakeTimer = null;
+    var ctx = captureScope();
+    if (!isCurrent(ctx) || activeUpload || navigator.onLine === false) return;
     var id = queue.values().next().value;
     queue.delete(id);
-    var r = items[id];
+    var state = ctx.state, r = state.items[id];
     if (!r || r.synced || deviceState.get(id) === "Saving on device") { scheduleUpload(); return; }
-    activeId = id;
+    activeId = id; activeUpload = ctx;
     try {
-      var c = sb(), u = await user();
-      if (!c || !u) { queue.add(id); retryAt = Date.now() + 30000; return; }
+      var request = await connection(ctx);
+      if (!request) { state.queue.add(id); if (isCurrent(ctx)) retryAt = Date.now() + 30000; return; }
+      if (r.owner !== state.owner) return;
       if (!r.del && r.kind === "file" && bytes(r.code) > CLOUD_MAX) {
         r.cloudErr = "Over 8 MB · device only";
         return;
       }
       paintFoot();
       var revision = r.u;
-      var res = await c.from("weekly_focus_entries").upsert({
-        user_id: u.id, board_id: BOARD, item_key: (r.kind === "folder" ? "fold:" : "code:") + id,
+      var res = await authorized(ctx.client.from("weekly_focus_entries").upsert({
+        user_id: state.owner, board_id: BOARD, item_key: (r.kind === "folder" ? "fold:" : "code:") + id,
         payload: payload(r), updated_at: new Date(revision).toISOString()
-      }, { onConflict: "user_id,board_id,item_key" });
+      }, { onConflict: "user_id,board_id,item_key" }), request);
+      if (!isCurrent(ctx)) { state.queue.add(id); return; }
       if (res.error) throw res.error;
-      if (items[id] === r && r.u === revision) {
+      if (state.items[id] === r && r.u === revision) {
         r.synced = true;
-        try { await put(r); if (db && r.u === revision) deviceState.delete(id); }
-        catch (e) { if (r.u === revision) deviceState.set(id, "Device save failed"); }
+        try { await put(r); if (r.u === revision) state.deviceState.delete(id); }
+        catch (e) { if (r.u === revision) state.deviceState.set(id, "Device save failed"); }
       }
-      failures = 0; retryAt = 0; retryId = "";
+      if (isCurrent(ctx)) { failures = 0; retryAt = 0; retryId = ""; }
     } catch (e) {
-      queue.add(id);
-      retryId = id;
-      retryAt = Date.now() + Math.min(120000, 3000 * Math.pow(2, Math.min(failures++, 6)));
+      state.queue.add(id);
+      if (isCurrent(ctx)) {
+        retryId = id;
+        retryAt = e.staleAuth ? 0 : Date.now() + Math.min(120000, 3000 * Math.pow(2, Math.min(failures++, 6)));
+      }
     } finally {
-      activeId = "";
+      activeUpload = null; activeId = "";
       paintFoot(); paintTreeSoon(); scheduleUpload();
     }
+  }
+
+  /* ---------- account lifecycle ---------- */
+  function paintOwner() {
+    var label = $("wfcOwnerStatus");
+    if (label) label.textContent = syncErr || (ownerReady ? "Files for this account" : currentScope ? "Opening this account's Code files…" : "Sign in to open your Code files.");
+    var add = $("wfcAdd"); if (add) add.disabled = !ownerReady;
+    var recovery = $("wfcRecovery"); if (recovery) recovery.hidden = !legacyCount;
+    var count = $("wfcLegacyCount"); if (count) count.textContent = legacyCount + " earlier saved items are kept separately on this device. Their owner is unknown, so they are not uploaded.";
+    showRefresh();
+  }
+  function clearOwnerView() {
+    if (cancelDuplicate) cancelDuplicate();
+    clearTimeout(wakeTimer); wakeTimer = null; clearTimeout(qT); clearTimeout(treeT); clearTimeout(toastT);
+    pulling = false; lastRefresh = 0; refreshMessage = ""; retryAt = 0; retryId = ""; failures = 0; activeId = "";
+    sel = { folder: "", file: "" }; openF = {}; NC = {}; q = ""; ver = -1; src = []; pend = []; rendered = 0; renderTok++;
+    showFind = showHist = showMore = false; SHARES = {}; SHARES_ST = "unknown"; clearFind(); closePop();
+    ["wfcAddMenu", "wfcUploads"].forEach(function (id) { var el = $(id); if (el && el.open) el.close(); });
+    ["wfcUploadBody", "wfcModal", "wfcToast"].forEach(function (id) { var el = $(id); if (el) { el.innerHTML = ""; el.classList.remove("on"); el.onclick = el.onchange = null; } });
+    var input = $("wfcQ"); if (input) input.value = "";
+    var drop = $("wfcDrop"); if (drop) { drop.textContent = ""; drop.hidden = true; }
+    var selection = window.getSelection && window.getSelection(); if (selection) selection.removeAllRanges();
+  }
+  function activateOwner(session) {
+    var owner = session && session.user && session.user.id || "";
+    if (currentScope && currentScope.owner === owner) {
+      if (ownerReady) setTimeout(function () { scheduleUpload(); pull(); }, 0);
+      return;
+    }
+    ownerEpoch++; if (ownerAbort) ownerAbort.abort(); ownerAbort = new AbortController(); ownerReady = false;
+    if (owner && !owners.has(owner)) owners.set(owner, { owner: owner, items: Object.create(null), queue: new Set(), deviceState: new Map(), loaded: false });
+    currentScope = owner ? owners.get(owner) : null;
+    items = currentScope ? currentScope.items : Object.create(null);
+    queue = currentScope ? currentScope.queue : new Set(); deviceState = currentScope ? currentScope.deviceState : new Map();
+    clearOwnerView(); paintOwner(); paintTree(); paintViewer();
+    if (!currentScope) return;
+    var state = currentScope, epoch = ownerEpoch, client = authClient;
+    // Do not await Supabase operations inside onAuthStateChange's callback.
+    Promise.resolve().then(async function () {
+      await storageReady;
+      if (!state.loaded) {
+        if (!state.loading) state.loading = getAll(state.owner).then(function (records) {
+          (records || []).forEach(function (r) {
+            if (r.owner !== state.owner) return;
+            var local = state.items[r.id];
+            if (!local || (local.synced && (r.u || 0) > (local.u || 0))) state.items[r.id] = norm(r);
+          });
+          state.loaded = true;
+        }).catch(function () { state.loadError = true; }).finally(function () { state.loading = null; });
+        await state.loading;
+      }
+      if (currentScope !== state || ownerEpoch !== epoch || authClient !== client || sb() !== client) return;
+      if (!state.loaded) { syncErr = "Could not open saved Code files. Reload to retry; your files are kept."; paintOwner(); return; }
+      ownerReady = true;
+      try { sel = Object.assign(sel, JSON.parse(lsGet(ownerKey("wfc_sel", owner)) || "{}")); openF = JSON.parse(lsGet(ownerKey("wfc_openf", owner)) || "{}") || {}; } catch (e) {}
+      if (!folderOk(sel.folder)) sel.folder = ""; if (!cur() || mobile()) sel.file = "";
+      Object.keys(items).forEach(function (id) { enqueue(id, state); });
+      paintOwner(); paintTree(); paintViewer(); pull();
+    });
+  }
+  function watchAuth() {
+    var client = sb(); if (client === authClient) return;
+    if (authSubscription) { authSubscription.unsubscribe(); authSubscription = null; }
+    authClient = client; authRevision++; activateOwner(null);
+    if (!client) return;
+    var sub = client.auth.onAuthStateChange(function (event, session) {
+      if (authClient !== client || sb() !== client) return;
+      authRevision++;
+      if (event === "SIGNED_OUT") { explicitlySignedOut = true; activateOwner(null); }
+      else { if (session && session.user) explicitlySignedOut = false; activateOwner(ownerSession(session)); }
+    });
+    authSubscription = sub && sub.data && sub.data.subscription;
+    var revision = authRevision;
+    client.auth.getSession().then(function (r) {
+      if (client === authClient && sb() === client && revision === authRevision) activateOwner(ownerSession(r && r.data && r.data.session));
+    }).catch(function () { if (client === authClient && sb() === client && revision === authRevision) { activateOwner(ownerSession(null)); paintOwner(); } });
+  }
+  async function exportLegacy() {
+    if (!legacyCount || !confirm("Download the earlier Code files on this device, including saved history and unsent changes? Use this recovery backup only for files you own or have permission to recover.")) return;
+    try {
+      var records = await tx("readonly", function (st) { return st.getAll(); }, STORE);
+      var backup = { format: "weekly-focus-code-legacy-recovery", version: 1, exportedAt: new Date().toISOString(),
+        records: records, navigation: { selection: lsGet("wfc_sel"), expanded: lsGet("wfc_openf") } };
+      var url = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: "application/json" })), a = document.createElement("a");
+      a.href = url; a.download = "weekly-focus-code-recovery.json"; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+    } catch (e) { toast("Could not read the recovery backup. The original files are still kept on this device."); }
   }
 
   /* ---------- cloud ---------- */
@@ -154,23 +313,24 @@
     if (!label) return;
     label.textContent = [navigator.onLine === false ? "Offline" : refreshMessage,
       lastRefresh ? "Last refreshed " + new Date(lastRefresh).toLocaleString() : ""].filter(Boolean).join(" · ");
-    $("wfcRefresh").disabled = pulling || navigator.onLine === false;
+    $("wfcRefresh").disabled = !ownerReady || !!pulling || navigator.onLine === false;
   }
   async function pull() {
-    var c = sb();
-    if (!readyToRefresh || !c || pulling || navigator.onLine === false) return;
-    pulling = true;
+    var ctx = captureScope();
+    if (!readyToRefresh || !isCurrent(ctx) || pulling || navigator.onLine === false) return;
+    pulling = ctx;
     var changed = false, openChanged = false;
     try {
-      var u = await user();
-      if (!u) { refreshMessage = "Sign in to refresh"; return; }
+      var request = await connection(ctx);
+      if (!request) { if (isCurrent(ctx)) refreshMessage = "Sign in to refresh"; return; }
       refreshMessage = "Checking for changes"; showRefresh();
       var after = "", downloaded = 0;
       for (;;) {
-        var query = c.from("weekly_focus_entries").select("item_key,updated_at")
-          .eq("user_id", u.id).eq("board_id", BOARD).order("item_key").limit(100);
+        var query = ctx.client.from("weekly_focus_entries").select("item_key,updated_at")
+          .eq("user_id", ctx.state.owner).eq("board_id", BOARD).order("item_key").limit(100);
         if (after) query = query.gt("item_key", after);
-        var page = await query;
+        var page = await authorized(query, request);
+        if (!isCurrent(ctx)) return;
         if (page.error) throw page.error;
         if (!page.data.length) break;
         for (var meta of page.data) {
@@ -179,16 +339,18 @@
           if (local && (!local.synced || local.remoteStamp === meta.updated_at ||
               (!local.remoteStamp && Date.parse(meta.updated_at) === local.u))) continue;
           // Each payload can be several MB. Fetch only one at a time.
-          var detail = await c.from("weekly_focus_entries").select("payload,updated_at")
-            .eq("user_id", u.id).eq("board_id", BOARD).eq("item_key", key).maybeSingle();
+          var detail = await authorized(ctx.client.from("weekly_focus_entries").select("payload,updated_at")
+            .eq("user_id", ctx.state.owner).eq("board_id", BOARD).eq("item_key", key).maybeSingle(), request);
+          if (!isCurrent(ctx)) return;
           if (detail.error) throw detail.error;
           if (!detail.data) continue;
           local = items[id];
           var row = detail.data, payload = row.payload;
           if (local && (!local.synced || (payload.u || 0) < local.u)) continue;
-          var record = norm(Object.assign({}, payload, { id: id, kind: key.startsWith("fold:") ? "folder" : "file",
+          var record = norm(Object.assign({}, payload, { id: id, owner: ctx.state.owner, kind: key.startsWith("fold:") ? "folder" : "file",
             synced: true, remoteStamp: row.updated_at }));
           await put(record);
+          if (!isCurrent(ctx)) return;
           // A local edit during this transaction queued its own, newer device write.
           if (items[id] !== local || (local && !local.synced)) continue;
           items[id] = record; changed = true;
@@ -200,56 +362,69 @@
       }
       lastRefresh = Date.now(); refreshMessage = "";
     } catch (e) {
-      refreshMessage = "Refresh incomplete · retry available";
+      if (isCurrent(ctx)) {
+        if (e.staleAuth) setTimeout(pull, 0);
+        else refreshMessage = "Refresh incomplete · retry available";
+      }
     } finally {
-      pulling = false; showRefresh();
-      if (changed) paintTree();
-      if (openChanged && ver < 0) paintViewer();
-      paintFoot();
+      if (pulling === ctx) {
+        pulling = false; showRefresh();
+        if (changed) paintTree();
+        if (openChanged && ver < 0) paintViewer();
+        paintFoot();
+      }
     }
-    loadShares();
+    if (isCurrent(ctx)) loadShares(ctx);
   }
 
   /* ---------- adding files ---------- */
-  function newFolder(name, parent) { var t = Date.now(), r = { id: uid(), kind: "folder", name: name, parent: parent || "", c: t, u: t, del: false, synced: false }; save(r); return r; }
-  function ensurePath(base, dirs) {
+  function newFolder(name, parent, state) { var t = Date.now(), r = { id: uid(), kind: "folder", name: name, parent: parent || "", c: t, u: t, del: false, synced: false }; return save(r, state) ? r : null; }
+  function ensurePath(base, dirs, state) {
     var fid = base;
-    dirs.forEach(function (d) { var ex = kids(fid).filter(function (f) { return f.name.toLowerCase() === d.toLowerCase(); })[0]; fid = (ex || newFolder(d, fid)).id; openF[fid] = 1; });
+    dirs.forEach(function (d) { var ex = kids(fid, state).filter(function (f) { return f.name.toLowerCase() === d.toLowerCase(); })[0]; fid = (ex || newFolder(d, fid, state)).id; if (stateVisible(state)) openF[fid] = 1; });
     return fid;
   }
-  function newFile(name, code, fid) { var t = Date.now(), r = { id: uid(), kind: "file", name: name, folder: fid, lang: langOf(name, code), code: code, vers: [], c: t, u: t, del: false, synced: false }; save(r); return r; }
+  function newFile(name, code, fid, state) { var t = Date.now(), r = { id: uid(), kind: "file", name: name, folder: fid, lang: langOf(name, code), code: code, vers: [], c: t, u: t, del: false, synced: false }; return save(r, state) ? r : null; }
   function askDup(name, where, left) {
     return new Promise(function (res) {
       var m = $("wfcModal");
       m.innerHTML = '<div class="wfc-mbox"><div><b>' + esc(name) + '</b> is already in <b>' + esc(where) + '</b>.</div><div class="wfc-mbtns"><button class="tbtn primary" type="button" data-dup="replace">Replace</button><button class="tbtn" type="button" data-dup="both">Keep both</button><button class="tbtn" type="button" data-dup="skip">Skip</button></div>' +
         (left > 0 ? '<label class="wfc-all"><input type="checkbox" id="wfcDupAll"> Do the same for the next ' + left + ' file' + (left > 1 ? "s" : "") + '</label>' : "") + '<p class="wfc-mnote">Replace keeps the old copy in History.</p></div>';
       m.classList.add("on");
-      m.onclick = function (e) { var b = e.target.closest("[data-dup]"); if (!b) return; var a = $("wfcDupAll"); m.classList.remove("on"); m.innerHTML = ""; m.onclick = null; res({ a: b.getAttribute("data-dup"), all: !!(a && a.checked) }); };
+      function finish(result) { m.classList.remove("on"); m.innerHTML = ""; m.onclick = null; cancelDuplicate = null; res(result); }
+      cancelDuplicate = function () { finish({ a: "both", all: false }); };
+      m.onclick = function (e) { var b = e.target.closest("[data-dup]"); if (!b) return; var a = $("wfcDupAll"); finish({ a: b.getAttribute("data-dup"), all: !!(a && a.checked) }); };
     });
   }
   /* list: [{name, size, read: () => Promise<string>, dirs: []}] */
-  async function importList(list, target) {
+  async function importList(list, target, ctx) {
+    ctx = ctx || captureScope();
+    if (!ctx) { toast("Sign in before adding Code files."); return false; }
+    var state = ctx.state;
     if (!list.length) return;
     if (list.length > 300 && !confirm("Add " + list.length + " files?")) return;
     var res = { add: 0, rep: 0, skip: 0, bad: 0 }, remember = null, lastId = "";
-    toast("Adding " + list.length + " file" + (list.length > 1 ? "s" : "") + "…");
+    if (isCurrent(ctx)) toast("Adding " + list.length + " file" + (list.length > 1 ? "s" : "") + "…");
     for (var i = 0; i < list.length; i++) {
       var it = list[i], text;
       if (it.size > MAX_FILE) { res.bad++; continue; }
       try { text = await it.read(); } catch (e) { res.bad++; continue; }
       if (text.slice(0, 8000).indexOf("\u0000") >= 0) { res.bad++; continue; }
       text = text.replace(/\r\n?/g, "\n");
-      var fid = ensurePath(target, it.dirs || []), name = it.name;
-      var ex = filesIn(fid).filter(function (x) { return x.name.toLowerCase() === name.toLowerCase(); })[0];
+      var fid = ensurePath(target, it.dirs || [], state), name = it.name;
+      var ex = filesIn(fid, state).filter(function (x) { return x.name.toLowerCase() === name.toLowerCase(); })[0];
       if (ex) {
         if (ex.code === text) { res.skip++; lastId = ex.id; continue; }
-        var act = remember || await askDup(name, pathLabel(fid), list.length - i - 1); if (act.all) remember = act;
+        var act = isCurrent(ctx) ? (remember || await askDup(name, pathLabel(fid, state), list.length - i - 1)) : { a: "both" };
+        if (!isCurrent(ctx)) act = { a: "both" };
+        if (act.all) remember = act;
         if (act.a === "skip") { res.skip++; continue; }
-        if (act.a === "replace") { ex.vers.unshift({ code: ex.code, u: ex.u, lang: ex.lang }); ex.vers = ex.vers.slice(0, MAX_VERS); ex.code = text; save(ex); res.rep++; lastId = ex.id; continue; }
-        name = uniqueName(name, fid);
+        if (act.a === "replace") { ex.vers.unshift({ code: ex.code, u: ex.u, lang: ex.lang }); ex.vers = ex.vers.slice(0, MAX_VERS); ex.code = text; save(ex, state); res.rep++; lastId = ex.id; continue; }
+        name = uniqueName(name, fid, null, state);
       }
-      lastId = newFile(name, text, fid).id; res.add++;
+      lastId = newFile(name, text, fid, state).id; res.add++;
     }
+    if (!isCurrent(ctx)) { if (stateVisible(state)) { paintTree(); paintFoot(); } return; }
     if (target) openF[target] = 1;
     var msg = []; if (res.add) msg.push(res.add + " added"); if (res.rep) msg.push(res.rep + " replaced"); if (res.skip) msg.push(res.skip + " unchanged/skipped"); if (res.bad) msg.push(res.bad + " not text or too big");
     toast(msg.join(" · ") || "Nothing added");
@@ -273,11 +448,12 @@
     return out;
   }
   function pasteText(txt) {
+    var ctx = captureScope(); if (!ctx) { toast("Sign in before adding Code files."); return; }
     txt = (txt || "").replace(/\r\n?/g, "\n"); if (!txt.trim()) return;
     var lang = guess(txt), d = new Date(), def = "pasted-" + String(d.getHours()).padStart(2, "0") + String(d.getMinutes()).padStart(2, "0") + "." + EXT[lang];
     var name = prompt("Name for this code (saves to " + pathLabel(sel.folder) + ")", def); if (name === null) return;
     name = name.trim() || def; if (!/\.\w+$/.test(name)) name += "." + EXT[lang];
-    importList([{ name: name, size: txt.length, read: function () { return Promise.resolve(txt); }, dirs: [] }], sel.folder);
+    importList([{ name: name, size: txt.length, read: function () { return Promise.resolve(txt); }, dirs: [] }], sel.folder, ctx);
   }
 
   /* ---------- UI ---------- */
@@ -347,7 +523,8 @@
     var old = $("wfcCss"); if (old) old.remove();
     var st = document.createElement("style"); st.id = "wfcCss"; st.textContent = WFC_CSS; document.head.appendChild(st);
     var sec = document.createElement("section"); sec.className = "screen"; sec.id = "scrCode"; sec.setAttribute("data-screen-label", "Code");
-    sec.innerHTML = '<div class="wfc"><div class="wfc-head"><h2>Code</h2><button class="tbtn primary" type="button" id="wfcAdd">+ Add</button><input class="wfc-search" id="wfcQ" placeholder="Search files and code" aria-label="Search files and code"></div>' +
+    sec.innerHTML = '<div class="wfc"><div class="wfc-head"><h2>Code</h2><button class="tbtn primary" type="button" id="wfcAdd" disabled>+ Add</button><input class="wfc-search" id="wfcQ" placeholder="Search files and code" aria-label="Search files and code"></div>' +
+      '<p id="wfcOwnerStatus" role="status">Opening Code…</p><details id="wfcRecovery" hidden><summary>Earlier Code files on this device</summary><p id="wfcLegacyCount"></p><p>A recovery backup keeps the original files, history and unsent changes. It does not assign them to an account.</p><button class="tbtn" type="button" id="wfcExportLegacy">Download recovery backup</button></details>' +
       '<dialog id="wfcAddMenu"><form method="dialog"><button class="wfc-dismiss" aria-label="Close">×</button></form><strong id="wfcDestination"></strong><button id="wfcPick">Add files</button><button id="wfcAddDir">Import folder</button><button id="wfcNewF">New folder</button><button id="wfcPaste">Paste code</button></dialog>' +
       '<div class="wfc-grid"><div class="wfc-side"><div class="wfc-drop" id="wfcDrop" hidden contenteditable="true" spellcheck="false" aria-label="Paste code"></div><div class="wfc-tree" id="wfcTree"></div><button id="wfcProgress" hidden></button><div class="wfc-refresh"><small id="wfcRefreshStatus" role="status"></small><button class="tbtn" id="wfcRefresh" type="button">Refresh</button></div></div><div class="wfc-ed" id="wfcEd"></div></div></div>' +
       '<dialog id="wfcUploads"><form method="dialog"><button class="wfc-dismiss" aria-label="Close uploads">×</button></form><h2>Uploads</h2><div id="wfcUploadBody"></div></dialog>' +
@@ -367,6 +544,7 @@
   function paintTreeSoon() { clearTimeout(treeT); treeT = setTimeout(paintTree, 150); }
   function paintTree() {
     var box = $("wfcTree"); if (!box) return;
+    if (!ownerReady) { box.innerHTML = '<div class="wfc-hint">' + (currentScope ? 'Opening this account’s files…' : 'Sign in to view your files. Saved work stays with its original account.') + '</div>'; paintUploads(); return; }
     var ql = q.trim().toLowerCase(), h = "";
     var match = ql ? function (f) { return f.name.toLowerCase().indexOf(ql) >= 0 || f.code.toLowerCase().indexOf(ql) >= 0; } : null;
     function has(fid) { return filesIn(fid).some(match) || kids(fid).some(function (k) { return has(k.id); }); }
@@ -505,8 +683,9 @@
   /* ---------- actions ---------- */
   function open(id) { sel.file = id; ver = -1; showHist = false; showMore = false; showFind = false; var r = items[id]; if (r && folderOk(r.folder)) { var f = r.folder; while (f) { openF[f] = 1; f = items[f] && folderOk(items[f].parent) ? items[f].parent : ""; } } saveSel(); paintTree(); paintViewer(); if (mobile()) window.scrollTo({ top: 0 }); }
   function copyText(t, btn) {
-    function done() { if (btn) { btn.textContent = "Copied ✓"; setTimeout(function () { btn.textContent = "Copy"; }, 1400); } toast("Copied " + lines(t).toLocaleString() + " lines"); }
-    function fallback() { var ta = document.createElement("textarea"); ta.value = t; ta.style.cssText = "position:fixed;top:-1000px;opacity:0"; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); done(); } catch (e) { toast("Couldn't copy. Select the text and copy instead."); } ta.remove(); }
+    var ctx = captureScope();
+    function done() { if (!isCurrent(ctx)) return; if (btn) { btn.textContent = "Copied ✓"; setTimeout(function () { btn.textContent = "Copy"; }, 1400); } toast("Copied " + lines(t).toLocaleString() + " lines"); }
+    function fallback() { if (!isCurrent(ctx)) return; var ta = document.createElement("textarea"); ta.value = t; ta.style.cssText = "position:fixed;top:-1000px;opacity:0"; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); done(); } catch (e) { toast("Couldn't copy. Select the text and copy instead."); } ta.remove(); }
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(done, fallback); else fallback();
   }
   function delFolder(fid) {
@@ -539,14 +718,16 @@
   /* ---- v121: share a folder (or All code) by link. Anyone with the link reads it live, read-only, via share.html.
      Links live in wf_code_shares (owner-only RLS); the public reads go through wf_code_shared_list / _file. ---- */
   var SHARES = {}, SHARES_ST = "unknown";   // folder_id ('' = All code) → { token, enabled }
-  async function loadShares() {
-    var c = sb(), u = await user(); if (!c || !u) return;
+  async function loadShares(ctx) {
+    ctx = ctx || captureScope();
     try {
-      var r = await c.from("wf_code_shares").select("folder_id,token,enabled");
+      var request = await connection(ctx); if (!request) return;
+      var r = await authorized(ctx.client.from("wf_code_shares").select("folder_id,token,enabled").eq("user_id", ctx.state.owner), request);
+      if (!isCurrent(ctx)) return;
       if (r.error) { SHARES_ST = /does not exist|could not find|PGRST205|42P01/i.test((r.error.code || "") + " " + (r.error.message || "")) ? "missing" : "error"; return; }
       SHARES = {}; (r.data || []).forEach(function (x) { SHARES[x.folder_id || ""] = { token: x.token, enabled: !!x.enabled }; });
       SHARES_ST = "ok"; paintTree();
-    } catch (e) { SHARES_ST = "error"; }
+    } catch (e) { if (isCurrent(ctx)) SHARES_ST = "error"; }
   }
   function isShared(fid) { var x = SHARES[fid || ""]; return !!(x && x.enabled); }
   function newToken() { var a = new Uint8Array(24); crypto.getRandomValues(a); return btoa(String.fromCharCode.apply(null, a)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
@@ -554,17 +735,20 @@
     var base = (window.WF_CONFIG && window.WF_CONFIG.shareBase) || "";
     return base ? base.replace(/#.*$/, "") + "#" + tok : new URL("share.html#" + tok, location.href).href;
   }
-  async function shareWrite(fid, patch) {
-    var c = sb(), u = await user(); if (!c || !u) throw new Error("Sign in first.");
-    var cur = SHARES[fid], row = { user_id: u.id, folder_id: fid, token: (cur && cur.token) || newToken(), enabled: cur ? cur.enabled : true, updated_at: new Date().toISOString() };
+  async function shareWrite(fid, patch, ctx) {
+    var request = await connection(ctx); if (!request) throw new Error("Sign in first.");
+    var cur = SHARES[fid], row = { user_id: ctx.state.owner, folder_id: fid, token: (cur && cur.token) || newToken(), enabled: cur ? cur.enabled : true, updated_at: new Date().toISOString() };
     Object.keys(patch).forEach(function (k) { row[k] = patch[k]; });
-    var r = await c.from("wf_code_shares").upsert(row, { onConflict: "user_id,folder_id" });
+    var r = await authorized(ctx.client.from("wf_code_shares").upsert(row, { onConflict: "user_id,folder_id" }), request);
+    if (!isCurrent(ctx)) return;
     if (r.error) throw new Error(/does not exist|could not find/i.test(r.error.message || "") ? "Sharing needs the database update (migration 20261029_01) first." : r.error.message);
     SHARES[fid] = { token: row.token, enabled: row.enabled }; SHARES_ST = "ok"; paintTree();
   }
   function openShare(fid) {
+    var ctx = captureScope(); if (!isCurrent(ctx)) return;
     var m = $("wfcModal"), f = fid ? items[fid] : null, label = fid ? (f ? f.name : "Folder") : "All code";
     function paint(msg, err) {
+      if (!isCurrent(ctx)) return;
       var x = SHARES[fid], on = !!(x && x.enabled), url = x ? shareUrl(x.token) : "";
       m.innerHTML = '<div class="wfc-mbox wfc-share" data-sh="stay"><div class="wfc-sh-h"><b>Share \u201c' + esc(label) + '\u201d</b><button type="button" class="wfc-sh-x" data-sh="close" aria-label="Close">\u00d7</button></div>' +
         '<div class="wfc-sh-t">Anyone with the link sees ' + (fid ? 'this folder and everything inside it' : 'every file in your Code tab') + ', read-only, without signing in. They always see the current files.</div>' +
@@ -581,9 +765,9 @@
       var a = e.target.closest("[data-sh]"), k = a && a.getAttribute("data-sh");
       if (e.target === m || k === "close") { m.classList.remove("on"); m.onclick = null; m.onchange = null; return; }
       if (k === "copy") { var i = $("wfcShUrl"); if (i) { navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(i.value).then(function () { paint("Link copied. Send it to your friend."); }, function () { i.select(); }) : i.select(); } }
-      else if (k === "new") { if (confirm("Make a new link? The old one stops working right away.")) run(function () { return shareWrite(fid, { token: newToken(), enabled: true }); }, "New link made. The old one no longer works."); }
+      else if (k === "new") { if (confirm("Make a new link? The old one stops working right away.")) run(function () { return shareWrite(fid, { token: newToken(), enabled: true }, ctx); }, "New link made. The old one no longer works."); }
     };
-    m.onchange = function (e) { if (e.target.id === "wfcShOn") { var v = e.target.checked; run(function () { return shareWrite(fid, { enabled: v }); }, v ? "Link is on. Copy it and send it." : "Link is off. Nobody can open it now."); } };
+    m.onchange = function (e) { if (e.target.id === "wfcShOn") { var v = e.target.checked; run(function () { return shareWrite(fid, { enabled: v }, ctx); }, v ? "Link is on. Copy it and send it." : "Link is off. Nobody can open it now."); } };
     paint(SHARES_ST === "missing" ? "Sharing needs the database update (migration 20261029_01) first." : "", SHARES_ST === "missing");
   }
   function rootMenu(btn) {
@@ -624,6 +808,7 @@
   function wire() {
     var root = $("scrCode");
     root.addEventListener("click", function (e) {
+      if (!ownerReady) return;
       if (e.target.closest("[data-parent]")) {
         sel.folder = items[sel.folder].parent || ""; saveSel(); paintTree(); return;
       }
@@ -652,6 +837,7 @@
       else if (k === "del") { if (confirm("Delete “" + r.name + "”? This removes it from every device.")) { r.del = true; r.code = ""; r.vers = []; save(r); sel.file = ""; saveSel(); paintTree(); paintViewer(); } }
     });
     root.addEventListener("input", function (e) {
+      if (!ownerReady) return;
       var t = e.target, r = cur();
       if (t.id === "wfcQ") { q = t.value; clearTimeout(qT); qT = setTimeout(paintTree, 180); return; }
       if (t.id === "wfcFindQ") { findQ = t.value; clearTimeout(qT); qT = setTimeout(runFind, 160); return; }
@@ -659,10 +845,17 @@
     });
     root.addEventListener("change", function (e) {
       var t = e.target, r = cur();
+      if (t.id === "wfcFiles" || t.id === "wfcDir") {
+        var task = pickerTasks[t.id] || { context: captureScope(), target: sel.folder };
+        delete pickerTasks[t.id];
+        var list = fromInput(t.files); t.value = "";
+        if (task.context) importList(list, task.target, task.context);
+        return;
+      }
+      if (!ownerReady) return;
       if (t.id === "wfcName" && r) { var nn = uniqueName(t.value.trim() || r.name, folderOk(r.folder) ? r.folder : "", r.id); if (nn !== t.value) { t.value = nn; toast("That name was taken here, so it's “" + nn + "”."); } r.name = nn; r.lang = langOf(nn, r.code); save(r); paintTree(); paintViewer(); }
       else if (t.id === "wfcLang" && r) { r.lang = t.value; save(r); paintTree(); var km = showMore; paintViewer(); showMore = km; paintTop(); }
       else if (t.id === "wfcMove" && r) moveFile(r.id, t.value);
-      else if (t.id === "wfcFiles" || t.id === "wfcDir") { var list = fromInput(t.files); t.value = ""; importList(list, sel.folder); }
     });
     root.addEventListener("keydown", function (e) {
       var t = e.target;
@@ -696,7 +889,7 @@
     /* drag: external files/folders in, or move a file between folders */
     function zone(e) { return e.target.closest && e.target.closest(".wfc-fold,.wfc-root"); }
     function clearHot() { Array.prototype.forEach.call(root.querySelectorAll(".hot"), function (x) { x.classList.remove("hot"); }); }
-    root.addEventListener("dragstart", function (e) { var f = e.target.closest && e.target.closest(".wfc-file"); if (!f) return; e.dataTransfer.setData("application/x-wfc", f.getAttribute("data-id")); e.dataTransfer.effectAllowed = "move"; });
+    root.addEventListener("dragstart", function (e) { var f = e.target.closest && e.target.closest(".wfc-file"), ctx = captureScope(); if (!f || !ctx) return; e.dataTransfer.setData("application/x-wfc", JSON.stringify({ id: f.getAttribute("data-id"), owner: ctx.state.owner, epoch: ctx.epoch })); e.dataTransfer.effectAllowed = "move"; });
     root.addEventListener("dragover", function (e) {
       var types = Array.prototype.slice.call(e.dataTransfer.types || []), internal = types.indexOf("application/x-wfc") >= 0, ext = types.indexOf("Files") >= 0;
       if (!internal && !ext) return; e.preventDefault(); clearHot();
@@ -706,16 +899,19 @@
     root.addEventListener("drop", async function (e) {
       var types = Array.prototype.slice.call(e.dataTransfer.types || []); if (types.indexOf("application/x-wfc") < 0 && types.indexOf("Files") < 0) return;
       e.preventDefault(); clearHot(); var z = zone(e), fid = z ? (z.getAttribute("data-fid") || "") : sel.folder;
-      var id = e.dataTransfer.getData("application/x-wfc"); if (id) { moveFile(id, fid); return; }
-      var list = await fromDrop(e.dataTransfer); importList(list, fid);
+      var ctx = captureScope(); if (!ctx) return;
+      var id = e.dataTransfer.getData("application/x-wfc");
+      if (id) { try { var dragged = JSON.parse(id); if (dragged.owner === ctx.state.owner && dragged.epoch === ctx.epoch) moveFile(dragged.id, fid); } catch (err) {} return; }
+      var list = await fromDrop(e.dataTransfer); importList(list, fid, ctx);
     });
     var addMenu = $("wfcAddMenu");
-    $("wfcAdd").onclick = function () { $("wfcDestination").textContent = "Add to " + pathLabel(sel.folder); addMenu.showModal(); };
-    $("wfcPick").onclick = function () { addMenu.close(); $("wfcFiles").click(); };
+    $("wfcAdd").onclick = function () { if (!ownerReady) return; $("wfcDestination").textContent = "Add to " + pathLabel(sel.folder); addMenu.showModal(); };
+    $("wfcPick").onclick = function () { var ctx = captureScope(); if (!ctx) return; pickerTasks.wfcFiles = { context: ctx, target: sel.folder }; addMenu.close(); $("wfcFiles").click(); };
     $("wfcPaste").onclick = function () { addMenu.close(); drop.hidden = false; drop.focus(); };
     $("wfcProgress").onclick = function () { $("wfcUploads").showModal(); paintUploads(); };
-    $("wfcAddDir").addEventListener("click", function () { addMenu.close(); $("wfcDir").click(); });
-    $("wfcNewF").addEventListener("click", function () { addMenu.close(); var nm = prompt("Name for the new folder" + (sel.folder ? " inside “" + pathLabel(sel.folder) + "”" : "")); if (nm && nm.trim()) { var f = newFolder(nm.trim(), sel.folder); if (sel.folder) openF[sel.folder] = 1; sel.folder = f.id; saveSel(); paintTree(); } });
+    $("wfcAddDir").addEventListener("click", function () { var ctx = captureScope(); if (!ctx) return; pickerTasks.wfcDir = { context: ctx, target: sel.folder }; addMenu.close(); $("wfcDir").click(); });
+    $("wfcNewF").addEventListener("click", function () { if (!ownerReady) return; addMenu.close(); var nm = prompt("Name for the new folder" + (sel.folder ? " inside “" + pathLabel(sel.folder) + "”" : "")); if (nm && nm.trim()) { var f = newFolder(nm.trim(), sel.folder); if (sel.folder) openF[sel.folder] = 1; sel.folder = f.id; saveSel(); paintTree(); } });
+    $("wfcExportLegacy").onclick = exportLegacy;
     window.addEventListener("online", function () { scheduleUpload(); pull(); paintFoot(); });
     $("wfcRefresh").onclick = pull;
     document.addEventListener("visibilitychange", function () {
@@ -729,16 +925,17 @@
   async function boot() {
     var tries = 0; while (!mount() && tries++ < 50) await new Promise(function (r) { setTimeout(r, 100); });
     if (!$("scrCode")) { console.warn("[code] couldn't mount the Code tab"); return; }
-    try { db = await openDb(); (await getAll() || []).forEach(function (r) { items[r.id] = norm(r); }); }
-    catch (e) { syncErr = "This browser blocked on-device storage. Code saves to the cloud only."; put = function () { return Promise.resolve(); }; }
+    storageReady = openDb().then(async function (opened) {
+      db = opened; syncErr = "";
+      legacyCount = await tx("readonly", function (st) { return st.count(); }, STORE);
+      paintOwner();
+    }).catch(function () { syncErr = "This browser could not open Code storage. Reload to retry; existing files are kept."; paintOwner(); });
     try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
-    try { sel = Object.assign(sel, JSON.parse(lsGet("wfc_sel") || "{}")); openF = JSON.parse(lsGet("wfc_openf") || "{}") || {}; } catch (e) {}
-    if (!folderOk(sel.folder)) sel.folder = ""; if (!cur() || mobile()) sel.file = "";
-    Object.keys(items).filter(function (id) { return !items[id].synced; }).forEach(enqueue);
     paintTree(); paintViewer();
-    readyToRefresh = true; showRefresh();
-    var n = 0, iv = setInterval(function () { if (sb() || ++n > 100) { clearInterval(iv); if (sb()) { pull(); sb().auth.onAuthStateChange(function (ev) { if (ev === "SIGNED_IN" || ev === "TOKEN_REFRESHED") pull(); }); } } }, 150);
+    readyToRefresh = true; paintOwner(); window.addEventListener("wf-client-change", watchAuth); watchAuth();
+    setInterval(watchAuth, 150);
     window.__wfCode = { zipBlob: zipBlob, files: function () { return all("file").length; }, folders: function () { return all("folder").length; }, pull: pull,
+      owner: function () { return ownerReady && currentScope ? currentScope.owner : ""; },
       add: function (name, text, dirs) { return importList([{ name: name, size: text.length, read: function () { return Promise.resolve(text); }, dirs: dirs || [] }], sel.folder); } };
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();

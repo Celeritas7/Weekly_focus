@@ -13,11 +13,16 @@ test("batch writes wait for local commits, serialize, back off and preserve an i
     navigator:{onLine:true}, window:{}, Blob, Date:class extends Date {static now(){return now;}},
     setTimeout(fn,delay){timers.push({fn,delay});return timers.length;}, clearTimeout(){}
   };
-  c.window.__wfSb = {auth:{getSession:async()=>({data:{session:{user:{id:"fixture"}}}})},
-    from(){return {upsert(row){return new Promise(resolve=>requests.push({row,resolve}));}};}};
+  c.window.__wfSb = {auth:{getSession:async()=>({data:{session:{user:{id:"fixture"},access_token:"fixture-token"}}})},
+    from(){return {upsert(row){return {
+      setHeader(name,value){assert.equal(name,"Authorization");assert.equal(value,"Bearer fixture-token");return this;},
+      then(resolve){requests.push({row,resolve});}
+    };}};}};
   const source = fs.readFileSync("js/wf-code.js","utf8").replace("  if (document.readyState",`
     put = r => new Promise(resolve => commits.push(resolve));
     db = {}; paintTreeSoon = function () {};
+    authClient = window.__wfSb; ownerReady = true;
+    currentScope = {owner:"fixture",items,queue,deviceState};
     globalThis.fixture = {save,items,deviceState};
     if (document.readyState`);
   c.commits = commits;

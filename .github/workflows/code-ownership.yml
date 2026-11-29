@@ -1,0 +1,39 @@
+name: Code ownership
+on:
+  pull_request:
+    paths:
+      - 'js/wf-code.js'
+      - 'js/wf-code-hl.js'
+      - 'js/wf-zip.js'
+      - 'tests/code-*.cjs'
+      - '.github/workflows/code-ownership.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'js/wf-code.js'
+      - 'js/wf-code-hl.js'
+      - 'js/wf-zip.js'
+      - 'tests/code-*.cjs'
+      - '.github/workflows/code-ownership.yml'
+permissions:
+  contents: read
+jobs:
+  owner-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --check js/wf-code.js
+      - run: node --test tests/code-upload-queue.cjs tests/code-refresh.cjs tests/code-sdk-auth.cjs
+      - run: npm install --no-save --package-lock=false --ignore-scripts playwright@1.62.1
+      - run: npx playwright install --with-deps chromium
+      - run: node tests/code-ownership-browser.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: code-ownership-screenshots
+          path: test-results/code-ownership-*.png
+          if-no-files-found: ignore
