@@ -17,21 +17,31 @@ const { chromium } = require("playwright");
     await page.addInitScript(() => {
       window.writes = []; window.busy = 0; window.peak = 0;
       window.__wfSb = {
-        auth:{getSession: async () => ({data:{session:{user:{id:"fixture"}}}}),onAuthStateChange(){}},
+        auth:{getSession: async () => ({data:{session:{user:{id:"fixture"},access_token:"token-fixture"}}}),onAuthStateChange(){}},
         from() {return {
-          select(){return {eq(){return this},order(){return this},limit:async()=>({data:[]}),data:[]}},
-          async upsert(row) {
-            window.peak = Math.max(++window.busy,window.peak);
-            window.writes.push([row.item_key,Date.now()]);
-            await new Promise(resolve=>setTimeout(resolve,90));
-            window.busy--;
-            return window.writes.length === 1 ? {error:{message:"Synthetic timeout"}} : {};
+          select(){return {eq(){return this},order(){return this},limit(){return this},
+            setHeader(k,v){this.authorization=v;return this},abortSignal(){return this},
+            then(resolve,reject){if(this.authorization!=="Bearer token-fixture")return Promise.reject(new Error("Unpinned synthetic read")).then(resolve,reject);return Promise.resolve({data:[]}).then(resolve,reject);}}},
+          upsert(row) {
+            let sent;
+            return {setHeader(k,v){this.authorization=v;return this},abortSignal(){return this},
+              then(resolve,reject){
+                if(this.authorization!=="Bearer token-fixture"||row.user_id!=="fixture")return Promise.reject(new Error("Unpinned synthetic write")).then(resolve,reject);
+                if(!sent)sent=(async()=>{
+                  window.peak = Math.max(++window.busy,window.peak);
+                  window.writes.push([row.item_key,Date.now()]);
+                  await new Promise(resolve=>setTimeout(resolve,90));
+                  window.busy--;
+                  return window.writes.length === 1 ? {error:{message:"Synthetic timeout"}} : {};
+                })();
+                return sent.then(resolve,reject);
+              }};
           }
         };}
       };
     });
     await page.goto("http://fixture.test");
-    await page.waitForFunction(()=>window.__wfCode);
+    await page.waitForFunction(()=>window.__wfCode && window.__wfCode.owner()==="fixture");
     await page.click("#wfcAdd");
     await page.click("#wfcPick");
     await page.setInputFiles("#wfcFiles",["one","two","three"].map(name=>({name:name+".js",mimeType:"text/plain",buffer:Buffer.from(name)})));
@@ -45,7 +55,7 @@ const { chromium } = require("playwright");
     await page.evaluate(()=>window.__wfCode.add("nested.txt","offline text",["example"]));
     await page.waitForFunction(()=>document.querySelector("#wfcProgress").textContent.includes("4 saved on this device"));
     await page.reload();
-    await page.waitForFunction(()=>window.__wfCode);
+    await page.waitForFunction(()=>window.__wfCode && window.__wfCode.owner()==="fixture");
     await page.click("[data-parent]");
     await page.click(".wfc-fold");
     await page.click(".wfc-file");
