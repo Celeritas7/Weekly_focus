@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v187", BUILD_N = 187;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v188", BUILD_N = 188;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -4601,10 +4601,13 @@
     rmAssertScope(ctx);
     return query.setHeader("Authorization","Bearer " + ctx.token);
   }
-  async function rmRead(ctx,key) {
+  async function rmRead(ctx,key,confirmedTask) {
     var result = await rmQuery(ctx,ctx.client.from("weekly_focus_entries").select("payload,updated_at").match(rmAddress(ctx,key)).maybeSingle());
     rmAssertScope(ctx);
-    if (result.error) throw new Error("Roadmap read failed");
+    if (!result || result.error) throw new Error("Roadmap read failed");
+    if (confirmedTask && (!Object.prototype.hasOwnProperty.call(result,"data") ||
+        result.data!==null && (!taskObject(result.data) || !taskObject(result.data.payload))))
+      throw new Error("Roadmap task confirmation returned an invalid snapshot.");
     return result.data || null;
   }
   function rmKey(intent,type) { return RM_JOURNAL + intent.seq + ":" + type; }
@@ -4997,13 +5000,76 @@
     var markers = payload && payload[RM_MARKERS];
     return markers && Object.prototype.hasOwnProperty.call(markers,seq) ? markers[seq] : null;
   }
+  /* R3B: the immutable receipt proves the original outcome, not the
+     current state of its task. Read the current authoritative row before
+     acknowledging an applied/already receipt, including old receipt replay.
+     Never replay the original completion over a later reopen or deletion. */
+  async function rmConfirmIncoming(ctx,intent,receipt) {
+    rmAssertScope(ctx);
+    if (receipt.reply.status!=="applied" && receipt.reply.status!=="already") return {reply:receipt.reply};
+    var key=intent.item, fence=entryReadApplied;
+    function ready() {
+      rmAssertScope(ctx);
+      if (STALE || previewSync || fence!==entryReadApplied || (flushing && rmPending(key)))
+        throw new Error("Task state changed during Roadmap checkpoint confirmation; retry.");
+    }
+    ready();
+    var current=await rmRead(ctx,key,true);
+    ready();
+    var payload=current===null ? null : current.payload;
+    var rows=taskReadConfirmed(), prior=rows[key];
+    var durable=taskQueuePair(taskReadStoredQueue(),key), memory=taskQueuePair(outbox,key);
+    if (!taskValidPair(durable,key) || !taskValidPair(memory,key))
+      throw new Error("Roadmap checkpoint queue scope mismatch; recovery retained.");
+    var before=durable, after=memory;
+    if (prior &&
+        (rmSame(durable,prior.before) || rmSame(durable,prior.after)) &&
+        (rmSame(memory,prior.before) || rmSame(memory,prior.after))) {
+      // Preserve an earlier ordinary acknowledgment's failed-dequeue proof.
+      // It is not a new user edit merely because the durable queue still
+      // contains its old bytes.
+      before=prior.before; after=prior.after;
+    } else if (!rmSame(durable,memory) && !memory.entry && !memory.del) {
+      // Never consume an unmatched durable intent merely because memory
+      // lacks it. The originating queue needs to be restored first.
+      throw new Error("Unmatched durable task edit; Roadmap confirmation held.");
+    }
+    var record={payload:deep(payload),before:deep(before),after:deep(after)};
+    if (!rmSame(prior,record)) {
+      rows[key]=record;
+      taskStoreConfirmed(rows); // synchronous, before changing view/queue or acknowledging
+    }
+    taskFencePulls();
+    var repaired=!rmSame(memory,after);
+    if (repaired) {
+      ["entry","del"].forEach(function(slot) {
+        if (after[slot]===null) delete outbox[slot+":"+key];
+        else outbox[slot+":"+key]=deep(after[slot]);
+      });
+    }
+    if (!rmSame(durable,after)) saveOutbox(); // confirmation retains the exact transition on failure
+    // Existing pending edits keep their displayed value and original rebase
+    // baseline. Restore a known repaired transition using the same R2B rule.
+    // A newer unsupported remote format is raw/read-only even with pending work.
+    var previous=entries[key];
+    if (TaskData.writeIssue(payload) || !rmPending(key) || repaired) {
+      if (payload===null) delete entries[key]; else entries[key]=deep(payload);
+      if (repaired && !TaskData.writeIssue(payload)) {
+        if (after.entry) entries[key]=deep(after.entry.row.payload);
+        if (after.del) delete entries[key];
+      }
+    }
+    saveCache();
+    if (!rmSame(previous,entries[key])) { akRender(); rmSoon(); }
+    return {reply:receipt.reply};
+  }
   async function rmFinish(ctx,intent,claim) {
     var reply = rmReply(claim), key = rmKey(intent,"receipt");
     var row = await rmStore(ctx,key,{format:1,type:"receipt",intent:intent,reply:reply});
     var receipt = rmJournal(row,intent,"receipt");
     if (!rmValidReceipt(receipt) || !rmSame(receipt.reply,reply)) throw new Error("Roadmap reply identity mismatch");
     rmAssertScope(ctx);
-    return {reply:receipt.reply};
+    return await rmConfirmIncoming(ctx,intent,receipt);
   }
   async function rmApply(r,field) {
     var wait = akNotReady();
@@ -5020,7 +5086,7 @@
       if (receiptRow) {
         var receipt = rmJournal(receiptRow,intent,"receipt");
         if (!rmValidReceipt(receipt)) return rmDefer("Invalid stored Roadmap receipt");
-        return {reply:receipt.reply};
+        return await rmConfirmIncoming(ctx,intent,receipt);
       }
       var claimRow = await rmRead(ctx,rmKey(intent,"intent")), claim;
       if (claimRow) claim = rmJournal(claimRow,intent,"intent");
@@ -5059,7 +5125,7 @@
         var late = await rmRead(ctx,rmKey(intent,"receipt"));
         if (late) {
           var known = rmJournal(late,intent,"receipt");
-          if (rmValidReceipt(known)) return {reply:known.reply};
+          if (rmValidReceipt(known)) return await rmConfirmIncoming(ctx,intent,known);
         }
         return rmDefer("Original Roadmap task snapshot changed; review required");
       }
@@ -5084,16 +5150,9 @@
         return rmDefer("Roadmap task commit not confirmed; retry will check durable evidence");
       }
       taskFencePulls(); // reject pulls started before the confirmed conditional write
+      // The receipt path now confirms the current authoritative task,
+      // not this potentially superseded conditional-write response.
       var answer = await rmFinish(ctx,intent,claim);
-      // Only refresh the UI from the committed response if no local edit or
-      // newer pull intervened. Existing pending work stays untouched.
-      if (rmCurrent(ctx) && !rmPending(key) && entries[key]) {
-        var current = Object.assign({},entries[key],{subtasks:normSubs(entries[key].subtasks)});
-        var before = Object.assign({},remote.payload,{subtasks:normSubs(remote.payload.subtasks)});
-        if (rmSame(current,before)) {
-          entries[key] = committed.payload; saveCache(); akRender(); rmSoon();
-        }
-      }
       akLog("seq " + intent.seq + " confirmed in storage");
       return answer;
     } catch (e) {
