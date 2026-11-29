@@ -12,7 +12,7 @@ from permissions import request
 
 
 def snapshot(conn):
-    tables = ["actors", "entries", "receipts", "batch_receipts", "closed_boards"]
+    tables = ["actors", "entries", "receipts", "batch_receipts", "closed_boards", "roadmap_entries"]
     return {table: conn.execute(sql.SQL(
         "select to_jsonb(t) from wf_demo.{} t order by to_jsonb(t)"
     ).format(sql.Identifier(table))).fetchall() for table in tables}

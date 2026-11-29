@@ -164,15 +164,18 @@ test('each completion handler uses only the revision-aware preview adapter with 
     c.STALE=false;c.previewSync.supportsCompletion=()=>false;handler(c,start,end,'b');assert.equal(calls.length,2);
   }
 });
-test('Roadmap does not acknowledge a blocked completion, and accepts an eligible one',()=>{
+test('Roadmap validates blocked and eligible parent completion before a storage attempt',()=>{
   const {c,writes}=appContext(tree());
-  const i=source.indexOf('  function rmApply('),j=source.indexOf('  function pendingCount(',i);
-  vm.runInContext(source.slice(i,j),c);
-  const r={src_addr:{board_id:'test',item_key:c.k,sub_id:'root'}};
-  assert(c.rmApply(r,'done').defer);assert.equal(writes.length,0);
+  const i=source.indexOf('  function rmPlan('),j=source.indexOf('  function rmReply(',i);
+  const d=source.indexOf('  function rmDefer('),e=source.indexOf('  function rmIdentity(',d);
+  vm.runInContext(source.slice(d,e)+source.slice(i,j),c);
+  const intent={kind:'task.done',sub:'root',createdAt:'2026-11-15T00:00:00Z',requestedAt:'2026-11-15T00:00:00Z'};
+  assert(c.rmPlan(c.entries[c.k],intent,intent.createdAt).defer);assert.equal(writes.length,0);
   c.entries[c.k].subtasks=tree().map(n=>({...n,done:n.id!=='root'}));
-  assert.equal(c.rmApply(r,'done').reply.status,'applied');assert.equal(writes.length,1);
-  assert.equal(c.rmApply(r,'done').reply.status,'already');
+  const plan=c.rmPlan(c.entries[c.k],intent,intent.createdAt);
+  assert.equal(plan.outcome,'apply');assert.equal(by(plan.payload.subtasks,'root').done,true);
+  assert.equal(by(c.entries[c.k].subtasks,'root').done,false);assert.equal(writes.length,0);
+  assert.equal(c.rmPlan(plan.payload,intent,intent.createdAt).outcome,'already');
 });
 test('production keeps hierarchy read-only; ordinary flat tasks and weekly completion remain usable',()=>{
   const {c,writes}=appContext([task('a',null)],false);

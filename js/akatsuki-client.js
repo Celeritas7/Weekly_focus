@@ -68,20 +68,39 @@
       /** Read everything addressed to me past my cursor and hand each row to a handler by kind.
        *  Handler may return { addr } (the id it created, to record the pair) and/or { reply }. */
       async consume(handlers, limit = 100) {
-        const rows = await rpc('akatsuki_consume', { p_app: app, p_limit: limit });
+        // WF supplies a generation and credential for this consumption cycle.
+        // Never acknowledge a response fetched under a different owner/board,
+        // even if an async handler or token refresh has completed meanwhile.
+        const ctx = opts.consumeContext ? opts.consumeContext() : null;
+        const current = () => !opts.consumeContext || (!!ctx && opts.consumeCurrent(ctx));
+        if (!current()) return 0;
+        async function consumeRpc(fn,args) {
+          if (!current()) throw new Error('Consume scope changed');
+          if (!ctx) return rpc(fn,args);
+          const {data,error} = await supabase.rpc(fn,args).setHeader('Authorization','Bearer '+ctx.token);
+          if (!current()) throw new Error('Consume scope changed');
+          if (error) throw Object.assign(new Error(error.message),{code:error.code});
+          return data;
+        }
+        const ack = (seq,{addr,reply,status='delivered'}={}) => consumeRpc('akatsuki_ack',{
+          p_app:app,p_seq:seq,p_b_addr:addr ?? null,p_reply:reply ?? null,p_status:status
+        });
+        const rows = await consumeRpc('akatsuki_consume', { p_app: app, p_limit: limit });
         let n = 0;
         for (const r of rows || []) {
+          if (!current()) break;
           const h = handlers[r.kind];
-          if (!h) { await hub.ack(r.seq, { status: 'skipped' }); continue; }
+          if (!h) { await ack(r.seq, { status: 'skipped' }); continue; }
           let res;
           try { res = (await h(r)) || {}; }
-          catch (e) { await hub.ack(r.seq, { status: 'rejected' }); log('rejected', r.seq, e.message); continue; }
+          catch (e) { if (!current()) break; await ack(r.seq, { status: 'rejected' }); log('rejected', r.seq, e.message); continue; }
+          if (!current()) break;
           if (res.defer) {   // row stays pending; a failed defer call must not reject it
-            try { await rpc('akatsuki_defer', { p_app: app, p_seq: r.seq, p_reason: String(res.defer) }); log('deferred', r.seq, res.defer); }
+            try { await consumeRpc('akatsuki_defer', { p_app: app, p_seq: r.seq, p_reason: String(res.defer) }); log('deferred', r.seq, res.defer); }
             catch (e) { log('defer failed (pre-R017?)', r.seq, e.message); }
             continue;
           }
-          await hub.ack(r.seq, { addr: res.addr, reply: res.reply }); n++;
+          await ack(r.seq, { addr: res.addr, reply: res.reply }); n++;
         }
         return n;
       },

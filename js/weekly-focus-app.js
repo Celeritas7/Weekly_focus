@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v174", BUILD_N = 174;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v175", BUILD_N = 175;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -3383,7 +3383,12 @@
       if (rows.length) SEEN.ent = true;   // v106
       if (!rows.length && boardKnown("ent")) { emptyWarn("board"); updateCloudStatus(); return; }   // v106: was "seed the cloud from this device" \u2014 that re-uploaded every row over the cloud
       var map = {}, remoteSubsBy = {}; TASK_LOCKS = {};
-      rows.forEach(function (row) { var p = row.payload || {}; map[row.item_key] = p; TASK_LOCKS[row.item_key] = TaskData.writeIssue(p); remoteSubsBy[row.item_key] = normSubs(p.subtasks); });
+      rows.forEach(function (row) {
+        // C6 journal rows are immutable server evidence, not editable board
+        // entries or part of the task merge/outbox/export lifecycle.
+        if (row.item_key.startsWith(RM_JOURNAL)) return;
+        var p = row.payload || {}; map[row.item_key] = p; TASK_LOCKS[row.item_key] = TaskData.writeIssue(p); remoteSubsBy[row.item_key] = normSubs(p.subtasks);
+      });
       overlayRecentWeeks(map);
       var REM = {}; REM[TL_ITEM] = map[TL_ITEM] ? deep(map[TL_ITEM]) : null; REM[IB_ITEM] = map[IB_ITEM] ? deep(map[IB_ITEM]) : null;   // v105: the cloud copy, before local overlays
       Object.keys(outbox).forEach(function (qk) {                 // pending local writes win (scalars); subtasks merged below
@@ -3599,8 +3604,8 @@
   }
   /* Malformed rows (explicit throw) reject; anything else unexpected defers to the next poll. */
   function akSafe(fn) {
-    return function (r) {
-      try { return fn(r); }
+    return async function (r) {
+      try { return await fn(r); }
       catch (e) {
         if (/without src_addr/.test(e.message)) throw e;
         console.error("[ak] handler error \u2014 seq " + (r && r.seq) + " left pending", e);
@@ -3739,7 +3744,7 @@
   function akStart() {
     if (akStop || typeof window.Akatsuki !== "function" || !sb) return;
     akPurgeOutbox();
-    akHub = window.Akatsuki(sb, "wf", { log: akLog });
+    akHub = window.Akatsuki(sb, "wf", { log: akLog, consumeContext: rmScope, consumeCurrent: rmCurrent });
     window.wf = window.wf || {}; window.wf.hub = akHub;
     if (typeof window.WfPurchases === "function") window.wf.purchases = window.WfPurchases(sb, window.wf.hub);
     else console.warn("[ak] wf-purchase-adapter.js not loaded \u2014 Wishlist shows WF items only");
@@ -3835,21 +3840,225 @@
       if (n) console.info("[rm] published " + n + " task.upsert" + (jobs.length > 50 ? " (" + (jobs.length - 50) + " left for the next tick)" : ""));
     } finally { rmBusy = false; }
   }
-  /* Roadmap asks, WF applies and replies in place (vocab enum wf_apply_status). The reason is not kept. */
-  function rmApply(r, field) {
-    var wait = akNotReady(); if (wait) return { defer: wait };
-    var a = r.src_addr || {}; if (typeof a === "string") { try { a = JSON.parse(a); } catch (e) { a = {}; } }
-    if (a.board_id && a.board_id !== (cloud.board || "my-week")) return { defer: "board " + a.board_id + " not open" };
-    var at = nowISO(), k = a.item_key, hit = null, list = rmItemKey(k) ? normSubs((entries[k] || {}).subtasks) : [];
-    var issue = taskWriteIssue(k); if (STALE || issue) return { defer: issue || "Weekly Focus needs an update" };
-    list.forEach(function (s) { if (a.sub_id != null && String(s.id) === String(a.sub_id)) hit = s; });
-    if (!hit) return { reply: { status: "unknown", at: at } };
-    if (hit.del) return { reply: { status: "stale", at: at } };
-    if (field === "done" ? hit.done : hit.lat) return { reply: { status: "already", at: at } };
-    var t = Date.now(), up = field === "done" ? { done: true, u: t } : { lat: true, latAt: t, u: t };
-    if (!patch(k, { subtasks: list.map(function (x) { return x.id === hit.id ? Object.assign({}, x, up) : x; }) })) return { defer: "Weekly Focus could not apply the task change" };
-    akLog("seq " + r.seq + " " + r.kind + " applied to " + k + " / " + hit.id); akRender();
-    return { reply: { status: "applied", at: at } };
+  /* C6: a hub reply is a durable outcome, never a local optimistic patch.
+     The existing flat-task writer remains in use. Journal rows use the
+     existing owner/board/item PK; no new RPC, schema or pilot activation. */
+  var RM_JOURNAL = "__rm_request:", RM_MARKERS = "wfRoadmapCommits";
+  function rmScope() {
+    return signedIn() && sb && session.access_token && cloud && cloud.board ?
+      {generation:boardScope,owner:session.user.id,board:cloud.board,client:sb,token:session.access_token} : null;
+  }
+  function rmCurrent(ctx) {
+    return !!(ctx && signedIn() && ctx.generation === boardScope && ctx.owner === session.user.id &&
+      ctx.board === cloud.board && ctx.client === sb);
+  }
+  function rmAssertScope(ctx) {
+    if (!rmCurrent(ctx)) throw new Error("Account or board changed");
+  }
+  function rmDefer(message) { return {defer:message}; }
+  function rmIdentity(r,field,ctx) {
+    var a = r && r.src_addr;
+    if (typeof a === "string") { try { a=JSON.parse(a); } catch (e) { return null; } }
+    var seq = r && r.seq;
+    if (typeof seq === "number" && !Number.isSafeInteger(seq)) return null;
+    seq = String(seq == null ? "" : seq);
+    if (!/^[1-9]\d{0,18}$/.test(seq) || r.from_app !== "rm" || r.to_app !== "wf" ||
+      r.kind !== (field === "done" ? "task.done" : "task.skipped") || (field !== "done" && field !== "lat") ||
+      !a || typeof a.board_id !== "string" || !a.board_id || !rmItemKey(a.item_key) ||
+      (typeof a.sub_id !== "string" && typeof a.sub_id !== "number") || !String(a.sub_id)) return null;
+    var created = Date.parse(r.created_at), requested = Date.parse(r.payload && r.payload.at);
+    if (!Number.isFinite(created) || !Number.isFinite(requested)) return null;
+    return {seq:seq,kind:r.kind,board:a.board_id,item:a.item_key,sub:String(a.sub_id),
+      createdAt:new Date(created).toISOString(),requestedAt:new Date(requested).toISOString()};
+  }
+  function rmSame(a,b) { return TaskData.canonical(a) === TaskData.canonical(b); }
+  function rmAddress(ctx,key) { return {user_id:ctx.owner,board_id:ctx.board,item_key:key}; }
+  function rmQuery(ctx,query) {
+    rmAssertScope(ctx);
+    return query.setHeader("Authorization","Bearer " + ctx.token);
+  }
+  async function rmRead(ctx,key) {
+    var result = await rmQuery(ctx,ctx.client.from("weekly_focus_entries").select("payload,updated_at").match(rmAddress(ctx,key)).maybeSingle());
+    rmAssertScope(ctx);
+    if (result.error) throw new Error("Roadmap read failed");
+    return result.data || null;
+  }
+  function rmKey(intent,type) { return RM_JOURNAL + intent.seq + ":" + type; }
+  function rmJournal(row,intent,type) {
+    var p = row && row.payload;
+    if (!p || p.format !== 1 || p.type !== type || !rmSame(p.intent,intent)) throw new Error("Roadmap journal identity mismatch");
+    return p;
+  }
+  async function rmStore(ctx,key,payload) {
+    // Do not update a prior claim or reply even after a lost response.
+    var result = await rmQuery(ctx,ctx.client.from("weekly_focus_entries").upsert(
+      Object.assign(rmAddress(ctx,key),{payload:payload,updated_at:nowISO()}),
+      {onConflict:"user_id,board_id,item_key",ignoreDuplicates:true}));
+    rmAssertScope(ctx);
+    if (result.error) throw new Error("Roadmap journal write failed");
+    var row = await rmRead(ctx,key);
+    if (!row) throw new Error("Roadmap journal was not confirmed");
+    return row;
+  }
+  async function rmHash(payload) {
+    var bytes = new TextEncoder().encode(TaskData.canonical(payload));
+    var digest = await crypto.subtle.digest("SHA-256",bytes);
+    return Array.from(new Uint8Array(digest),function (b) { return b.toString(16).padStart(2,"0"); }).join("");
+  }
+  function rmPending(key) { return !!(outbox["entry:"+key] || outbox["del:"+key]); }
+  function rmPlan(payload,intent,at) {
+    if (!payload) return {outcome:"unknown"};
+    var issue = TaskData.writeIssue(payload);
+    if (issue) return rmDefer(issue);
+    var list = normSubs(payload.subtasks), hit = list.find(function (s) { return String(s.id) === intent.sub; });
+    if (!hit) return {outcome:"unknown"};
+    if (hit.del) return {outcome:"stale"};
+    var field = intent.kind === "task.done" ? "done" : "lat";
+    if (hit[field]) return {outcome:"already"};
+    // The live sender has no observed revision. A task changed since the
+    // original request cannot be safely rebased; keep the request pending.
+    if (Number(hit.u || 0) > Math.min(Date.parse(intent.createdAt),Date.parse(intent.requestedAt))) {
+      return rmDefer("Task changed after the Roadmap request; review required");
+    }
+    var graph = TaskEngine.analyze(list);
+    if (graph.issues.length || !graph.active.has(String(hit.id))) return rmDefer("Task is not editable");
+    var up = field === "done" ? {done:true} : {lat:true,latAt:Date.parse(at)};
+    var result = TaskEngine.transition(list,list.map(function (s) {
+      return String(s.id) === intent.sub ? Object.assign({},s,up) : s;
+    }),{now:Date.parse(at)});
+    if (!result.ok || result.changedIds.some(function (id) { return String(id) !== intent.sub; })) {
+      return rmDefer(result.reason || "Roadmap cannot change other tasks");
+    }
+    var changed = result.items.find(function (s) { return String(s.id) === intent.sub; });
+    if (!changed || changed[field] !== true) return rmDefer("Task change was not validated");
+    // Preserve all unrelated raw records and extensions, including notes and
+    // history. Normalize only the addressed legacy identity if necessary.
+    var next = Object.assign({},payload,{subtasks:payload.subtasks.map(function (s) {
+      return String(s.id || TaskData.legacyId(s.t)) === intent.sub ?
+        Object.assign({},s,up,{id:changed.id,u:changed.u}) : s;
+    })});
+    return {outcome:"apply",payload:next};
+  }
+  function rmReply(claim) {
+    return {status:claim.outcome === "apply" ? "applied" : claim.outcome,at:claim.at};
+  }
+  function rmValidClaim(claim) {
+    return ["apply","already","unknown","stale"].includes(claim.outcome) &&
+      Number.isFinite(Date.parse(claim.at)) &&
+      (claim.outcome !== "apply" || (typeof claim.baseAt === "string" && Number.isFinite(Date.parse(claim.baseAt)) &&
+        /^[a-f0-9]{64}$/.test(claim.baseHash)));
+  }
+  function rmValidReceipt(receipt) {
+    return receipt.reply && ["applied","already","unknown","stale"].includes(receipt.reply.status) &&
+      Number.isFinite(Date.parse(receipt.reply.at));
+  }
+  function rmMarker(payload,seq) {
+    var markers = payload && payload[RM_MARKERS];
+    return markers && Object.prototype.hasOwnProperty.call(markers,seq) ? markers[seq] : null;
+  }
+  async function rmFinish(ctx,intent,claim) {
+    var reply = rmReply(claim), key = rmKey(intent,"receipt");
+    var row = await rmStore(ctx,key,{format:1,type:"receipt",intent:intent,reply:reply});
+    var receipt = rmJournal(row,intent,"receipt");
+    if (!rmValidReceipt(receipt) || !rmSame(receipt.reply,reply)) throw new Error("Roadmap reply identity mismatch");
+    rmAssertScope(ctx);
+    return {reply:receipt.reply};
+  }
+  async function rmApply(r,field) {
+    var wait = akNotReady();
+    if (wait) return rmDefer(wait);
+    if (STALE || previewSync) return rmDefer("This writer is not enabled");
+    var ctx = rmScope(), intent = ctx && rmIdentity(r,field,ctx);
+    if (!intent) return rmDefer("Roadmap request identity or timestamp missing");
+    if (intent.board !== ctx.board) return rmDefer("Requested board is not open");
+    var key = intent.item;
+    try {
+      // Receipt is checked before the current task state. A later reopen,
+      // deletion or unrelated edit must not turn a replay into a new command.
+      var receiptRow = await rmRead(ctx,rmKey(intent,"receipt"));
+      if (receiptRow) {
+        var receipt = rmJournal(receiptRow,intent,"receipt");
+        if (!rmValidReceipt(receipt)) return rmDefer("Invalid stored Roadmap receipt");
+        return {reply:receipt.reply};
+      }
+      var claimRow = await rmRead(ctx,rmKey(intent,"intent")), claim;
+      if (claimRow) claim = rmJournal(claimRow,intent,"intent");
+      else {
+        if (rmPending(key)) return rmDefer("Task has unsent local edits");
+        var first = await rmRead(ctx,key);
+        if (rmPending(key)) return rmDefer("Task has unsent local edits");
+        var at = nowISO(), plan = rmPlan(first && first.payload,intent,at);
+        if (plan.defer) return plan;
+        var proposed = {format:1,type:"intent",intent:intent,outcome:plan.outcome,at:at};
+        if (plan.outcome === "apply") {
+          if (taskWriteIssue(key) || !first.updated_at) return rmDefer("Task writer is not ready");
+          proposed.baseAt = first.updated_at;
+          proposed.baseHash = await rmHash(first.payload);
+        }
+        rmAssertScope(ctx);
+        if (STALE || rmPending(key)) return rmDefer("Task has unsent changes or needs an update");
+        claimRow = await rmStore(ctx,rmKey(intent,"intent"),proposed);
+        claim = rmJournal(claimRow,intent,"intent");
+      }
+      if (!rmValidClaim(claim)) return rmDefer("Invalid stored Roadmap intent");
+      // A non-mutating answer reflects the durable claim's observation.
+      if (claim.outcome !== "apply") return await rmFinish(ctx,intent,claim);
+
+      var remote = await rmRead(ctx,key);
+      var marker = rmMarker(remote && remote.payload,intent.seq);
+      var expected = {intent:intent,baseHash:claim.baseHash,reply:rmReply(claim)};
+      if (marker) {
+        if (!rmSame(marker,expected)) return rmDefer("Roadmap commit marker mismatch");
+        return await rmFinish(ctx,intent,claim);
+      }
+      // If an earlier commit is no longer visible, never recreate it from a
+      // newer snapshot. A lost response is resolved by evidence, not guessing.
+      if (!remote || remote.updated_at !== claim.baseAt || await rmHash(remote.payload) !== claim.baseHash) {
+        // Another delivery may have finalized while this read was in flight.
+        var late = await rmRead(ctx,rmKey(intent,"receipt"));
+        if (late) {
+          var known = rmJournal(late,intent,"receipt");
+          if (rmValidReceipt(known)) return {reply:known.reply};
+        }
+        return rmDefer("Original Roadmap task snapshot changed; review required");
+      }
+      rmAssertScope(ctx);
+      if (STALE || rmPending(key) || taskWriteIssue(key)) return rmDefer("Task has unsent changes or is not editable");
+      var next = rmPlan(remote.payload,intent,claim.at);
+      if (next.outcome !== "apply") return rmDefer(next.defer || "Original task change is no longer valid");
+      var existing = remote.payload[RM_MARKERS];
+      if (existing != null && (typeof existing !== "object" || Array.isArray(existing))) return rmDefer("Unrecognized Roadmap commit metadata");
+      next.payload[RM_MARKERS] = Object.assign({},existing || {},{[intent.seq]:expected});
+      // Compare both the timestamp and exact JSONB baseline. A concurrent
+      // writer or deleted row yields no rows; never upsert/recreate the task.
+      var result = await rmQuery(ctx,ctx.client.from("weekly_focus_entries")
+        .update({payload:next.payload,updated_at:nowISO()})
+        .match(rmAddress(ctx,key)).eq("updated_at",remote.updated_at)
+        .eq("payload",JSON.stringify(remote.payload)).select("payload,updated_at").maybeSingle());
+      rmAssertScope(ctx);
+      if (result.error) return rmDefer("Roadmap task write failed; retry will check the original intent");
+      var committed = result.data;
+      if (!committed || !rmSame(rmMarker(committed.payload,intent.seq),expected)) {
+        // A competing delivery may have won the conditional update.
+        return rmDefer("Roadmap task commit not confirmed; retry will check durable evidence");
+      }
+      var answer = await rmFinish(ctx,intent,claim);
+      // Only refresh the UI from the committed response if no local edit or
+      // newer pull intervened. Existing pending work stays untouched.
+      if (rmCurrent(ctx) && !rmPending(key) && entries[key]) {
+        var current = Object.assign({},entries[key],{subtasks:normSubs(entries[key].subtasks)});
+        var before = Object.assign({},remote.payload,{subtasks:normSubs(remote.payload.subtasks)});
+        if (rmSame(current,before)) {
+          entries[key] = committed.payload; saveCache(); akRender(); rmSoon();
+        }
+      }
+      akLog("seq " + intent.seq + " confirmed in storage");
+      return answer;
+    } catch (e) {
+      // The hub must retain the request, including when a response was lost,
+      // an account changed, or a journal write could not be confirmed.
+      return rmDefer("Roadmap confirmation pending");
+    }
   }
   function pendingCount() { return Object.keys(outbox).length + heldPending(); }   // v105: held whole-document edits count too
   function updateCloudStatus() {
