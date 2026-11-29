@@ -94,12 +94,15 @@ async function fixture(browser, { owner = 'A', holdInitial = false, legacy = [],
     return route.fulfill({ contentType: url.pathname.endsWith('.css') ? 'text/css' : 'text/javascript', body: fs.readFileSync(path.join(ROOT, url.pathname)) });
   });
   await context.addInitScript(({ owner, holdInitial }) => {
+    window.__fixtureAuthDiagnostics = { onlineAtInit: navigator.onLine, checks: [], events: [] };
     const stored = localStorage.getItem('fixture:owner');
     let current = stored === null ? owner : JSON.parse(stored), callbacks = [], firstSession = true, heldNextSession = null;
     const session = id => id ? { user: { id, email: id + '@example.invalid' }, access_token: 'token-' + id,
       refresh_token: 'synthetic-' + id, expires_at: Math.floor(Date.now() / 1000) + 3600 } : null;
     window.__fixtureAuth = {
       switch(id, event) {
+        window.__fixtureAuthDiagnostics.events.push({ event: event || (id ? 'SIGNED_IN' : 'SIGNED_OUT'), owner: id, online: navigator.onLine });
+        window.__fixtureAuthDiagnostics.events = window.__fixtureAuthDiagnostics.events.slice(-10);
         current = id; localStorage.setItem('fixture:owner', JSON.stringify(id));
         for (const cb of callbacks) cb(event || (id ? 'SIGNED_IN' : 'SIGNED_OUT'), session(id));
       },
@@ -142,6 +145,8 @@ async function fixture(browser, { owner = 'A', holdInitial = false, legacy = [],
         onAuthStateChange(cb) { callbacks.push(cb); return { data: { subscription: { unsubscribe() { callbacks = callbacks.filter(x => x !== cb); } } } }; },
         getSession() {
           const mode = localStorage.getItem('fixture:sdk-mode');
+          window.__fixtureAuthDiagnostics.checks.push({ mode, owner: current, online: navigator.onLine, initial: firstSession });
+          window.__fixtureAuthDiagnostics.checks = window.__fixtureAuthDiagnostics.checks.slice(-10);
           const captured = mode === 'null' ? null : session(current);
           if (heldNextSession) {
             const held = session(heldNextSession.owner); heldNextSession = null;
@@ -207,7 +212,43 @@ async function fixture(browser, { owner = 'A', holdInitial = false, legacy = [],
   if (offline) await context.setOffline(true);
   await page.goto(ORIGIN + '/');
   await page.waitForFunction(() => window.__wfCode && typeof window.__wfCode.owner === 'function');
-  async function ready(id) { await page.waitForFunction(id => window.__wfCode.owner() === (id || ''), id); }
+  async function ready(id) {
+    try { await page.waitForFunction(id => window.__wfCode.owner() === (id || ''), id); }
+    catch (error) {
+      const diagnostics = await bounded(page.evaluate(async () => {
+        let saved, savedError;
+        const raw = localStorage.getItem('wf2_sb_auth');
+        try { saved = JSON.parse(raw || 'null'); } catch (error) { savedError = error.message; }
+        const state = {
+          online: navigator.onLine, owner: window.__wfCode?.owner(), files: window.__wfCode?.files(),
+          status: document.getElementById('wfcOwnerStatus')?.textContent,
+          savedSession: { present: raw !== null, owner: saved?.user?.id || '', refreshPresent: !!saved?.refresh_token,
+            expiresAt: saved?.expires_at, parseError: savedError },
+          sdkMode: localStorage.getItem('fixture:sdk-mode'), auth: window.__fixtureAuthDiagnostics,
+          rememberedOwner: localStorage.getItem('wf2_last_uid'), stores: []
+        };
+        const databases = await indexedDB.databases();
+        const existing = databases.find(db => db.name === 'wf-code');
+        if (!existing) { state.databaseMissing = true; return state; }
+        const db = await new Promise((resolve, reject) => {
+          const req = indexedDB.open('wf-code'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error);
+        });
+        try {
+          state.databaseVersion = db.version;
+          for (const name of db.objectStoreNames) {
+            const store = db.transaction(name).objectStore(name);
+            const summary = { name, keyPath: store.keyPath, indexes: [...store.indexNames] };
+            summary.count = await new Promise((resolve, reject) => { const req = store.count(); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
+            state.stores.push(summary);
+          }
+        } finally { db.close(); }
+        return state;
+      }), 'Owner readiness diagnostics exceeded 2 seconds', 2000).catch(error => ({ diagnosticError: error.message }));
+      console.error('C1 owner readiness diagnostics ' + JSON.stringify({ expected: id || '', configuredOffline: offline,
+        browserVersion: browser.version(), ...diagnostics, pageErrors: errors.slice(-10), cloudRequests: cloud.requests.length }));
+      throw error;
+    }
+  }
   async function change(id, event) { await page.evaluate(({ id, event }) => window.__fixtureAuth.switch(id, event), { id, event }); await ready(id); }
   async function read(store = 'owned-snips') {
     return page.evaluate(store => new Promise((resolve, reject) => {
