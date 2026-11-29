@@ -43,6 +43,7 @@ function context(storage=new Map()) {
     ["  var FGS = ","  function fgsApps()"],
     ["  function closeFgSheet()","  function paintFgSheet()"],
     ["  var FG_PEEK = ","  function fgAuto("],
+    ["  var RM_JOURNAL =","  function pendingCount("],
     ["  async function flushOutbox()","  function boardSig()"],
     ["  function fgPushGroup(g)","  // Preserve in-progress typing"],
     ["  function resetBoardState()","  var lastUid ="]

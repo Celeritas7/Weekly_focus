@@ -26,14 +26,16 @@ function database() {
     from(table){assert.equal(table,"weekly_focus_entries");
       const q={method:"read",filters:{},header:""};
       const b={select(){return b;},match(x){Object.assign(q.filters,x);return b;},eq(k,v){q.filters[k]=v;return b;},maybeSingle(){return b;},
+        order(k){assert.equal(k,"item_key");return b;},range(from,to){q.range=[from,to];return b;},
         setHeader(k,v){assert.equal(k,"Authorization");q.header=v;return b;},
         update(p){q.method="update";q.payload=copy(p);return b;},
         upsert(row,options){q.method="insert";q.row=copy(row);q.options=options;return b;},
         delete(){q.method="delete";return b;},
         then(resolve,reject){return Promise.resolve().then(async()=>{
           const a=q.row||q.filters;
-          assert.equal(q.header,"Bearer token-"+a.user_id);
-          const stage=q.method==="update"?"task-update":q.method==="delete"?"task-delete":q.method==="insert"?(a.item_key.endsWith(":intent")?"intent-insert":a.item_key.endsWith(":receipt")?"receipt-insert":"task-insert"):"read";
+          if(q.range){assert.equal(q.method,"read");assert.equal(a.board_id,board);assert.equal(q.header,"");}
+          else assert.equal(q.header,"Bearer token-"+a.user_id);
+          const stage=q.range?"pull":q.method==="update"?"task-update":q.method==="delete"?"task-delete":q.method==="insert"?(a.item_key.endsWith(":intent")?"intent-insert":a.item_key.endsWith(":receipt")?"receipt-insert":"task-insert"):"read";
           const snapshot=copy(q);requests.push(snapshot);
           const f=fault&&fault.stage===stage?fault:null;if(f)fault=null;
           if(f&&f.mode==="reject")return {error:{message:"denied"},data:null};
@@ -41,6 +43,10 @@ function database() {
           const k=id(a),old=rows.get(k);
           let result={error:null,data:null};
           if(q.method==="read")result.data=old?copy(old):null;
+          // Board pulls use the fixture's signed-in A session; point writes
+          // continue to require the explicitly captured Authorization header.
+          if(q.range)result.data=Array.from(rows.values()).filter(r=>r.user_id===owner&&r.board_id===a.board_id)
+            .sort((a,b)=>a.item_key.localeCompare(b.item_key)).slice(q.range[0],q.range[1]+1).map(copy);
           if(q.method==="insert"){
             assert.equal(q.options.ignoreDuplicates,true);assert.equal(q.options.onConflict,"user_id,board_id,item_key");
             if(!old){rows.set(k,copy(q.row));events.push(stage);}
@@ -226,9 +232,10 @@ test("lost commit marker before receipt finalization never causes a second task 
    synthetic atomic table, not an independently implemented writer. */
 function localContext(db,storage=new Map()){
   const c=context(db);
-  c.storage=storage;c.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)};
+  c.storage=storage;c.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
   Object.assign(c,{flushing:false,boardPulled:true,invPulled:true,BOARD_ITEM:"__board",TL_ITEM:"__tl",IB_ITEM:"__ib",
-    OB_ERR:null,recMigrating:false,syncReady:()=>true,saveOutbox:()=>true,updateCloudStatus(){},deep:copy,obUid:()=>c.session.user.id});
+    OB_ERR:null,recMigrating:false,syncReady:()=>true,updateCloudStatus(){},deep:copy});
+  vm.runInContext(source.slice(source.indexOf("  var OB_ERR ="),source.indexOf("  var HELD =")),c);
   vm.runInContext(source.slice(source.indexOf("  async function flushOutbox()"),source.indexOf("  function boardSig()")),c);
   c.enqueue=(payload,base=c.entries[key],auto=false)=>{
     const op={table:"weekly_focus_entries",onConflict:"user_id,board_id,item_key",row:{board_id:board,item_key:key,payload:copy(payload),updated_at:NOW}};
@@ -326,10 +333,12 @@ test("R1D explicit deletion waits for durable Roadmap receipt",async()=>{
    its displayed view. Reuse the shipped outbox/conditional writer, not a
    second implementation of the merge algorithm. */
 const recoveryKey=(owner="A",b=board,k=key)=>"wf_task_auto_recovery:"+JSON.stringify([owner,b,k]);
+const recoveryKeys=storage=>Array.from(storage.keys()).filter(k=>k.startsWith("wf_task_auto_recovery:"));
 function autoProposal(local) {
   const p=entry();p.subtasks[0].t="cached title";p.subtasks[0].u=999;
   return local.enqueue(p,entry(),true);
 }
+
 test("R2A explicit edits survive stale automatic convergence and keep the original proposal",async()=>{
   const {db,c}=fixture(),local=localContext(db);
   const auto=autoProposal(local),original=copy(auto);
@@ -373,17 +382,19 @@ test("R2A automatic proposal committed in flight cannot consume its newer explic
   db.seed(addr(),remote,NOW);
   await local.flushOutbox();
   assert.equal(db.get().payload.notes,"typed while sending");assert.equal(db.get().payload.subtasks[0].done,true);
-  assert.equal(Object.keys(local.outbox).length,0);assert.equal(local.storage.size,0);
+  assert.equal(Object.keys(local.outbox).length,0);assert.deepEqual(recoveryKeys(local.storage),[]);
 });
 test("R2A archive write failure retains both intents before any mutation; replay archives once",async()=>{
   const {db,c}=fixture(),local=localContext(db),auto=autoProposal(local);
   await c.rmApply(intent(),"done");
   const pending=local.enqueue({...copy(local.entries[key]),notes:"explicit edit"});
-  const put=local.localStorage.setItem;local.localStorage.setItem=()=>{throw Error("quota");};
+  const put=local.localStorage.setItem;local.localStorage.setItem=(k,v)=>{
+    if(k.startsWith("wf_task_auto_recovery:"))throw Error("quota");return put(k,v);
+  };
   await local.flushOutbox();assert.equal(local.outbox["entry:"+key],pending);
   assert.deepEqual(copy(pending.taskCarry),copy(auto));
   assert.equal(db.get().payload.notes,"keep notes");assert.equal(db.get().payload.subtasks[0].done,true);
-  assert.equal(local.storage.size,0);
+  assert.deepEqual(recoveryKeys(local.storage),[]);
   local.localStorage.setItem=put;db.fail("task-update","lost");await local.flushOutbox();
   assert.equal(local.outbox["entry:"+key],pending);assert.equal(db.get().payload.notes,"explicit edit");
   await local.flushOutbox();assert.equal(Object.keys(local.outbox).length,0);
@@ -393,10 +404,10 @@ test("R2A recovery storage is owner/board scoped and mismatched carries fail clo
   const {db}=fixture(),local=localContext(db);autoProposal(local);
   const op=local.enqueue({...copy(local.entries[key]),notes:"user edit"});
   op.taskCarry.taskOwner="B";
-  await local.flushOutbox();assert.equal(local.outbox["entry:"+key],op);assert.equal(local.storage.size,0);
+  await local.flushOutbox();assert.equal(local.outbox["entry:"+key],op);assert.deepEqual(recoveryKeys(local.storage),[]);
   assert.equal(db.get().payload.notes,"keep notes");
   op.taskCarry.taskOwner="A";op.taskCarry.row.board_id="other";
-  await local.flushOutbox();assert.equal(local.storage.size,0);assert.equal(db.get().payload.notes,"keep notes");
+  await local.flushOutbox();assert.deepEqual(recoveryKeys(local.storage),[]);assert.equal(db.get().payload.notes,"keep notes");
   op.taskCarry.row.board_id=board;
   await local.flushOutbox();assert(local.storage.has(recoveryKey()));assert(!local.storage.has(recoveryKey("B")));
   assert(!local.storage.has(recoveryKey("A","other")));
@@ -456,4 +467,420 @@ test("R2A title edits retain legacy identity and fail closed when a clock cannot
   const q=copy(local.entries[key]);q.subtasks[0].t="not safe to stamp";q.subtasks[0].u=50;
   const op=local.enqueue(q);await local.flushOutbox();assert.equal(local.outbox["entry:"+key],op);
   assert.deepEqual(db.get().payload,newer);
+});
+
+/* R2B: execute the shipped storage, offline reload and flush paths with
+   timers deliberately paused. A process can stop before the 800 ms cache
+   debounce or either lifecycle callback gets a chance to run. */
+function durableLocalContext(db,storage=new Map(),scope={owner,board}) {
+  const c=localContext(db,storage);
+  Object.assign(c,{
+    session:{user:{id:scope.owner},access_token:"token-"+scope.owner},cloud:{board:scope.board},
+    state:{apps:[{id:"fixture",name:"Fixture"}],study:[],office:[]},meta:{},targetOrder:[],
+    SNAP:{meta:{},t:[]},REC_SIG:{},TRASH:{},SEEN:{},TASK_LOCKS:{},APP_BUILD:182,invTs:"",WEEK_PREFIX:"__week:",
+    weekConfirmed:new Map(),fgLoadLocal:()=>false,weekLoadSync(){},overlayRecentWeeks(){},
+    recKey:k=>k.startsWith("__v:")||k.startsWith("__c:"),rebuildIndex(){},
+    setTimeout:()=>1,clearTimeout(){},console:{...console,info(){}},
+    weekAcceptRemote(){},recoverLegacyWeekIntent:()=>true,boardKnown:()=>false,emptyWarn(){},
+    recApply(){c.meta.cvault=[];c.meta.cchats=[];},recSync(){},$:()=>null,paintTrash(){},
+    mergeSubs:TaskData.merge,subsDiffer:(a,b)=>TaskData.signature(a)!==TaskData.signature(b),
+    save(){},autoExport(){},boardDirty:false,firstPull:false,lastCloudSig:"",syncRender(){},
+    cloudPushEntry(){assert.fail("A confirmed snapshot must not be republished as an automatic task edit");}
+  });
+  c.localStorage.removeItem=k=>storage.delete(k);
+  vm.runInContext(source.slice(source.indexOf("  function taskWriteIssue("),source.indexOf("  var previewSync =")),c);
+  vm.runInContext(source.slice(source.indexOf("  var OB_ERR ="),source.indexOf("  /* v105: old-build guard.")),c);
+  vm.runInContext(source.slice(source.indexOf("  async function cloudPullEntries()"),source.indexOf("  async function cloudPullInventory(")),c);
+  vm.runInContext(source.slice(source.indexOf("  function boardSig()"),source.indexOf("  function fgPushGroup(")),c);
+  const enqueue=c.enqueue;
+  c.enqueue=(...args)=>{const op=enqueue(...args);op.row.board_id=scope.board;c.saveOutbox();return op;};
+  c.enqueueDelete=(base=c.entries[key])=>{
+    const op={method:"delete",table:"weekly_focus_entries",match:{board_id:scope.board,item_key:key}};
+    c.taskQueueIntent(op,key,base,false);delete c.outbox["entry:"+key];delete c.entries[key];
+    c.outbox["del:"+key]=op;c.saveOutbox();return op;
+  };
+  c.reopen=(nextScope=scope)=>{
+    const next=durableLocalContext(db,storage,nextScope);
+    next.entries={};next.loadOutbox();next.loadLocal();return next;
+  };
+  return c;
+}
+
+test("R2B immediate offline reopen retains confirmed task state and Roadmap marker before cache debounce",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();
+  local.enqueue({...entry(),notes:"confirmed offline note"});
+  await c.rmApply(intent(),"done");
+  const marker=copy(db.get().payload.wfRoadmapCommits);
+  let durableBeforeDequeue=false;
+  const removeItem=local.localStorage.removeItem;
+  const containsConfirmed=value=>value&&typeof value==="object"&&(
+    (value.notes==="confirmed offline note"&&value.subtasks?.[0]?.done===true&&canon(value.wfRoadmapCommits)===canon(marker))||
+    Object.values(value).some(containsConfirmed));
+  local.localStorage.removeItem=k=>{
+    if(k===local.obKey())durableBeforeDequeue=Array.from(local.storage.values()).some(raw=>containsConfirmed(JSON.parse(raw)));
+    return removeItem(k);
+  };
+  await local.flushOutbox();
+  assert.equal(Object.keys(local.outbox).length,0);
+  assert.equal(local.entries[key].subtasks[0].done,true);
+  assert.equal(durableBeforeDequeue,true,"the durable snapshot must precede durable outbox removal");
+  const reopened=local.reopen();
+  assert.equal(reopened.entries[key].subtasks[0].done,true);
+  assert.equal(reopened.entries[key].notes,"confirmed offline note");
+  assert.deepEqual(copy(reopened.entries[key].wfRoadmapCommits),marker);
+});
+
+test("R2B confirmation storage failure keeps the durable operation for an idempotent retry",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();
+  const op=local.enqueue({...entry(),notes:"retained while storage is full"});
+  await c.rmApply(intent(),"done");
+  const hold=db.hold("task-update"),sending=local.flushOutbox();await hold.hit;
+  const setItem=local.localStorage.setItem;
+  local.localStorage.setItem=()=>{throw Error("quota");};
+  hold.release();await sending;
+  assert.equal(local.outbox["entry:"+key],op);
+  assert.equal(db.get().payload.notes,"retained while storage is full");
+  assert.match(local.OB_ERR,/stor|preserv|local|confirm/i);
+  const afterWrite=copy(db.get()),writes=db.events.filter(e=>e==="task-update").length;
+  const reopened=local.reopen();
+  assert(reopened.outbox["entry:"+key]);
+  assert.equal(reopened.outbox["entry:"+key].row.payload.notes,"retained while storage is full");
+  local.localStorage.setItem=setItem;
+  await reopened.flushOutbox();
+  assert.equal(Object.keys(reopened.outbox).length,0);
+  assert.deepEqual(db.get(),afterWrite);
+  assert.equal(db.events.filter(e=>e==="task-update").length,writes);
+  const offline=reopened.reopen();
+  assert.equal(offline.entries[key].subtasks[0].done,true);
+  assert.deepEqual(copy(offline.entries[key].wfRoadmapCommits),afterWrite.payload.wfRoadmapCommits);
+});
+
+test("R2B confirmed tasks reopen without a board cache while the first inventory pull is unfinished",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.invPulled=false;
+  local.enqueue({...entry(),notes:"confirmed before inventory"});
+  await c.rmApply(intent(),"done");await local.flushOutbox();
+  assert(!local.storage.has(local.cacheKey()));
+  const reopened=local.reopen();
+  assert.equal(reopened.entries[key].notes,"confirmed before inventory");
+  assert.equal(reopened.entries[key].subtasks[0].done,true);
+  assert.deepEqual(copy(reopened.entries[key].wfRoadmapCommits),db.get().payload.wfRoadmapCommits);
+});
+
+test("R2B failed durable dequeue cannot overlay the old submitted snapshot on the confirmed state",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();local.enqueue({...entry(),notes:"already confirmed"});
+  await c.rmApply(intent(),"done");
+  const removeItem=local.localStorage.removeItem;
+  local.localStorage.removeItem=k=>{if(k===local.obKey())throw Error("dequeue unavailable");return removeItem(k);};
+  await local.flushOutbox();
+  const confirmed=copy(db.get()),writes=db.events.filter(e=>e==="task-update").length;
+  const reopened=local.reopen();
+  assert.equal(reopened.entries[key].subtasks[0].done,true);
+  assert.equal(reopened.entries[key].notes,"already confirmed");
+  assert.deepEqual(copy(reopened.entries[key].wfRoadmapCommits),confirmed.payload.wfRoadmapCommits);
+  await reopened.flushOutbox();
+  assert.deepEqual(db.get(),confirmed);
+  assert.equal(db.events.filter(e=>e==="task-update").length,writes);
+});
+
+test("R2B newer in-flight intent and its advanced baseline survive an immediate offline reopen",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();await c.rmApply(intent(),"done");
+  const first={...entry(),notes:"first"};local.enqueue(first);
+  const hold=db.hold("task-update"),sending=local.flushOutbox();await hold.hit;
+  const second={...copy(first),notes:"second",objective:"typed while sending"};
+  const pending=local.enqueue(second);
+  hold.release();await sending;
+  assert.equal(local.outbox["entry:"+key],pending);
+  const reopened=local.reopen(),queued=reopened.outbox["entry:"+key];
+  assert(queued);assert.deepEqual(copy(queued.row.payload),second);
+  assert.deepEqual(copy(queued.taskBase),first);
+  assert.equal(reopened.entries[key].notes,"second");
+  assert.equal(reopened.entries[key].objective,"typed while sending");
+  await reopened.flushOutbox();
+  const offline=reopened.reopen();
+  assert.equal(offline.entries[key].notes,"second");
+  assert.equal(offline.entries[key].objective,"typed while sending");
+  assert.equal(offline.entries[key].subtasks[0].done,true);
+  assert.deepEqual(copy(offline.entries[key].wfRoadmapCommits),db.get().payload.wfRoadmapCommits);
+});
+
+test("R2B lost task response survives cold reopen and confirms without another mutation",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();local.enqueue({...entry(),notes:"response can be lost"});
+  await c.rmApply(intent(),"done");db.fail("task-update","lost");await local.flushOutbox();
+  const accepted=copy(db.get()),writes=db.events.filter(e=>e==="task-update").length;
+  const reopened=local.reopen();assert(reopened.outbox["entry:"+key]);
+  assert.equal(reopened.entries[key].notes,"response can be lost");
+  await reopened.flushOutbox();
+  assert.equal(Object.keys(reopened.outbox).length,0);
+  assert.deepEqual(db.get(),accepted);assert.equal(db.events.filter(e=>e==="task-update").length,writes);
+  assert.deepEqual(copy(reopened.reopen().entries[key]),accepted.payload);
+});
+
+test("R2B a delayed pre-confirmation refresh cannot undo durable state; a later fresh refresh still advances it",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();
+  const hold=db.hold("pull"),pulling=local.cloudPullEntries();await hold.hit;
+  local.enqueue({...entry(),notes:"confirmed after pull began"});
+  await c.rmApply(intent(),"done");await local.flushOutbox();
+  const accepted=copy(db.get().payload);
+  hold.release();await pulling;local.saveCacheNow();
+  assert.deepEqual(copy(local.reopen().entries[key]),accepted);
+  const newer=copy(accepted);newer.notes="newer remote edit";newer.subtasks[0].done=false;newer.subtasks[0].u++;
+  db.seed(addr(),newer,"2026-11-29T00:00:01.000Z");
+  await local.cloudPullEntries();
+  assert.deepEqual(copy(local.entries[key]),newer);
+  local.saveCacheNow();assert.deepEqual(copy(local.reopen().entries[key]),newer);
+});
+
+test("R2B confirmed deletion is durable across lost responses, delayed refreshes and failed dequeue",async()=>{
+  for(const fault of ["none","lost","dequeue"]){
+    const {db,c}=fixture(),local=durableLocalContext(db);
+    await c.rmApply(intent(),"done");local.entries[key]=copy(db.get().payload);local.saveCacheNow();
+    const hold=db.hold("pull"),pulling=local.cloudPullEntries();await hold.hit;
+    local.enqueueDelete();
+    if(fault==="lost")db.fail("task-delete","lost");
+    if(fault==="dequeue"){
+      const remove=local.localStorage.removeItem;
+      local.localStorage.removeItem=k=>{if(k===local.obKey())throw Error("dequeue unavailable");return remove(k);};
+    }
+    await local.flushOutbox();hold.release();await pulling;
+    const reopened=local.reopen();assert(!reopened.entries[key],fault+" must not resurrect a deleted task offline");
+    await reopened.flushOutbox();assert(!db.get());assert(!reopened.reopen().entries[key]);
+    assert.equal(db.events.filter(e=>e==="task-delete").length,1);
+    assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");
+  }
+});
+
+test("R2B confirmations and late responses stay with their original owner and board",async()=>{
+  const {db}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();local.enqueue({...entry(),notes:"belongs to A"});
+  const hold=db.hold("task-update"),sending=local.flushOutbox();await hold.hit;
+  local.boardScope++;local.session={user:{id:"B"},access_token:"token-B"};local.cloud={board:"other"};
+  local.entries={[key]:{notes:"B board"}};local.outbox={};
+  hold.release();await sending;
+  assert.equal(local.entries[key].notes,"B board");
+  assert(!Array.from(local.storage.keys()).some(k=>k.includes("B")||k.includes("other")));
+  const original=local.reopen({owner,board});assert(original.outbox["entry:"+key]);
+  await original.flushOutbox();assert.equal(original.reopen().entries[key].notes,"belongs to A");
+  for(const scope of [{owner:"B",board},{owner,board:"other"}]){
+    const other=original.reopen(scope);
+    assert(!other.entries[key]);assert.equal(Object.keys(other.outbox).length,0);
+  }
+  assert.equal(db.events.filter(e=>e==="task-update").length,1);
+});
+
+test("R2B a checkpoint retains a newer in-flight intent even when that intent could not enter the durable outbox",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();await c.rmApply(intent(),"done");
+  const first={...entry(),notes:"first saved"};local.enqueue(first);
+  const hold=db.hold("task-update"),sending=local.flushOutbox();await hold.hit;
+  const setItem=local.localStorage.setItem;
+  local.localStorage.setItem=(k,v)=>{if(k===local.obKey())throw Error("outbox storage unavailable");return setItem(k,v);};
+  const second={...copy(first),notes:"newer unsaved edit",objective:"keep all typing"};
+  local.enqueue(second);
+  assert.equal(JSON.parse(local.storage.get(local.obKey()))["entry:"+key].row.payload.notes,"first saved");
+  hold.release();await sending;
+  const reopened=local.reopen(),pending=reopened.outbox["entry:"+key];
+  assert(pending);assert.deepEqual(copy(pending.row.payload),second);
+  assert.deepEqual(copy(pending.taskBase),first);
+  assert.equal(reopened.entries[key].notes,"newer unsaved edit");
+  await reopened.flushOutbox();
+  assert.equal(db.get().payload.notes,"newer unsaved edit");
+  assert.equal(db.get().payload.objective,"keep all typing");
+  assert.equal(db.get().payload.subtasks[0].done,true);
+  assert.deepEqual(copy(reopened.reopen().entries[key]),db.get().payload);
+});
+
+test("R2B successive confirmations survive repeated durable dequeue failures without restoring an older operation",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();await c.rmApply(intent(),"done");
+  const removeItem=local.localStorage.removeItem;
+  local.localStorage.removeItem=k=>{if(k===local.obKey())throw Error("dequeue unavailable");return removeItem(k);};
+  for(const notes of ["first confirmation","second confirmation"]){
+    local.enqueue({...copy(local.entries[key]),notes});await local.flushOutbox();
+    assert.equal(db.get().payload.notes,notes);
+  }
+  const accepted=copy(db.get()),writes=db.events.filter(e=>e==="task-update").length;
+  const reopened=local.reopen();
+  assert.equal(reopened.entries[key].notes,"second confirmation");
+  assert.equal(reopened.entries[key].subtasks[0].done,true);
+  await reopened.flushOutbox();
+  assert.deepEqual(db.get(),accepted);assert.equal(db.events.filter(e=>e==="task-update").length,writes);
+});
+
+test("R2B a fresh identical delete after recreation cannot be mistaken for an earlier confirmed deletion",async()=>{
+  const {db}=fixture(),local=durableLocalContext(db);
+  await local.cloudPullEntries();local.saveCacheNow();
+  const first=copy(local.enqueueDelete());await local.flushOutbox();assert(!db.get());
+  // Another device recreates exactly the same visible task record. The
+  // subsequent complete read is authoritative, but the old queue proof can
+  // still be present until all its local persistence steps have caught up.
+  db.seed(addr(),first.taskBase,"2026-11-29T00:00:01.000Z");await local.cloudPullEntries();
+  assert(local.entries[key]);
+  const second=local.enqueueDelete();
+  assert.deepEqual(copy(second.taskBase),first.taskBase);assert.deepEqual(copy(second.match),first.match);
+  const reopened=local.reopen();assert(reopened.outbox["del:"+key],"fresh delete must remain pending");
+  await reopened.flushOutbox();
+  assert(!db.get());assert(!reopened.reopen().entries[key]);
+  assert.equal(db.events.filter(e=>e==="task-delete").length,2);
+});
+
+test("R2B malformed or mismatched checkpoint evidence is retained verbatim and prevents replay",async()=>{
+  const corruptions=[
+    ()=>"{interrupted",
+    saved=>({...saved,owner:"B"}),
+    saved=>({...saved,board:"other"}),
+    saved=>{saved.rows[key].payload=[];return saved;},
+    saved=>{saved.rows[key].before.entry.taskOwner="B";return saved;},
+    saved=>{saved.rows[key].before.entry.row.board_id="other";return saved;},
+    saved=>{delete saved.rows[key].after.del;return saved;}
+  ];
+  for(const corrupt of corruptions){
+    const {db}=fixture(),local=durableLocalContext(db);
+    local.saveCacheNow();local.enqueue({...entry(),notes:"first confirmed"});await local.flushOutbox();
+    const checkpointKey=local.taskConfirmedKey();
+    const altered=corrupt(JSON.parse(local.storage.get(checkpointKey)));
+    const bytes=typeof altered==="string"?altered:JSON.stringify(altered);
+    local.enqueue({...copy(local.entries[key]),notes:"pending must remain"});
+    local.storage.set(checkpointKey,bytes);
+    const queueBytes=local.storage.get(local.obKey()),requests=db.requests.length;
+    const reopened=local.reopen();
+    assert.equal(reopened.entries[key].notes,"pending must remain");
+    assert(reopened.outbox["entry:"+key]);
+    await reopened.flushOutbox();
+    assert.equal(db.requests.length,requests);
+    assert.equal(local.storage.get(checkpointKey),bytes);
+    assert.equal(local.storage.get(local.obKey()),queueBytes);
+    assert.match(reopened.OB_ERR,/recovery|confirm/i);
+  }
+});
+
+test("R2B failed storage during a fresh raw read preserves the prior checkpoint and pending intent",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();await c.rmApply(intent(),"done");
+  local.enqueue({...entry(),notes:"first confirmed"});await local.flushOutbox();
+  const checkpointKey=local.taskConfirmedKey(),previous=local.storage.get(checkpointKey);
+  const pending=local.enqueue({...copy(local.entries[key]),notes:"pending local note"});
+  const newer=copy(db.get().payload);newer.objective="fresh remote goal";db.seed(addr(),newer,NOW);
+  const setItem=local.localStorage.setItem;
+  local.localStorage.setItem=(k,v)=>{if(k===checkpointKey)throw Error("checkpoint storage unavailable");return setItem(k,v);};
+  await local.cloudPullEntries();
+  assert.equal(local.storage.get(checkpointKey),previous);
+  assert.equal(local.outbox["entry:"+key],pending);
+  assert.equal(local.entries[key].notes,"pending local note");assert(!local.entries[key].objective);
+  assert.match(local.OB_ERR,/stor|offline|confirm/i);
+  const reopened=local.reopen();
+  assert.equal(reopened.entries[key].notes,"pending local note");assert(!reopened.entries[key].objective);
+  await reopened.cloudPullEntries();
+  assert.equal(reopened.outbox["entry:"+key].row.payload.notes,"pending local note");
+  assert.equal(JSON.parse(local.storage.get(checkpointKey)).rows[key].payload.objective,"fresh remote goal");
+  await reopened.flushOutbox();
+  assert.equal(db.get().payload.notes,"pending local note");assert.equal(db.get().payload.objective,"fresh remote goal");
+  assert.deepEqual(copy(reopened.reopen().entries[key]),db.get().payload);
+});
+
+test("R2B later remote deletion replaces the earlier local confirmation without resurrection",async()=>{
+  const {db}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();local.enqueue({...entry(),notes:"confirmed before deletion"});await local.flushOutbox();
+  db.rows.delete(id(addr()));
+  db.seed(addr(owner,board,"app:other"),{notes:"another task remains",subtasks:[]});
+  await local.cloudPullEntries();
+  assert(!local.entries[key]);assert(!local.reopen().entries[key]);
+  assert.equal(Object.keys(local.outbox).length,0);
+  assert.equal(db.events.filter(e=>e==="task-insert").length,0);
+});
+
+test("R2B fresh unsupported task formats remain raw and read-only after offline reopening",async()=>{
+  for(const slot of ["entry","del"]){
+    const {db}=fixture(),local=durableLocalContext(db);
+    local.saveCacheNow();local.enqueue({...entry(),notes:"confirmed old format"});await local.flushOutbox();
+    const pending=slot==="entry"?local.enqueue({...copy(local.entries[key]),notes:"stale pending edit"}):local.enqueueDelete();
+    const newer={...entry(),taskSchemaVersion:99,notes:"newer schema",future:{keep:[1,{raw:true}]},
+      subtasks:[{id:"root",t:"New format",extension:{unknown:"preserve"}}]};
+    db.seed(addr(),newer,NOW);
+    await local.cloudPullEntries();
+    assert.deepEqual(copy(local.entries[key]),newer);assert.equal(local.outbox[slot+":"+key],pending);
+    const reopened=local.reopen();
+    assert.deepEqual(copy(reopened.entries[key]),newer);
+    assert(reopened.taskWriteIssue(key));
+    const requests=db.requests.length;
+    await reopened.flushOutbox();
+    assert.equal(db.requests.length,requests);
+    assert.deepEqual(copy(reopened.outbox[slot+":"+key]),copy(pending));
+    assert.deepEqual(db.get().payload,newer);
+  }
+});
+
+test("R2B failed queue preflight cannot replace an earlier checkpoint or dispatch a new operation",async()=>{
+  const {db}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();local.enqueue({...entry(),notes:"first confirmed"});await local.flushOutbox();
+  const checkpointKey=local.taskConfirmedKey(),previous=local.storage.get(checkpointKey),accepted=copy(db.get());
+  const setItem=local.localStorage.setItem;
+  local.localStorage.setItem=(k,v)=>{if(k===local.obKey())throw Error("outbox unavailable");return setItem(k,v);};
+  const pending=local.enqueue({...copy(local.entries[key]),notes:"new intent remains in memory"});
+  const requests=db.requests.length;
+  await local.flushOutbox();
+  assert.equal(db.requests.length,requests);assert.deepEqual(db.get(),accepted);
+  assert.equal(local.storage.get(checkpointKey),previous);
+  assert.equal(local.outbox["entry:"+key],pending);assert.match(local.OB_ERR,/stor|unsent/i);
+  assert.equal(local.reopen().entries[key].notes,"first confirmed");
+  local.localStorage.setItem=setItem;await local.flushOutbox();
+  assert.equal(local.reopen().entries[key].notes,"new intent remains in memory");
+});
+
+test("R2B an unmarked confirmed task accepts a later raw subtask removal without automatic resurrection",async()=>{
+  const {db}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();local.enqueue({...entry(),notes:"ordinary confirmation"});await local.flushOutbox();
+  const newer=copy(db.get().payload);newer.subtasks.pop();db.seed(addr(),newer,NOW);
+  const writes=db.events.filter(e=>e==="task-update").length;
+  await local.cloudPullEntries();
+  assert.deepEqual(copy(local.entries[key]),newer);
+  assert.equal(Object.keys(local.outbox).length,0);
+  assert.deepEqual(copy(local.reopen().entries[key]),newer);
+  assert.equal(db.events.filter(e=>e==="task-update").length,writes);
+});
+
+test("R2B unreadable stored outbox bytes are preserved before any new task can dispatch",async()=>{
+  for(const bytes of ["","{interrupted queue","[]","null"]){
+    const {db}=fixture(),local=durableLocalContext(db);
+    local.saveCacheNow();local.storage.set(local.obKey(),bytes);
+    local.loadOutbox();assert.equal(local.storage.get(local.obKey()),bytes);
+    const pending=local.enqueue({...entry(),notes:"new intent kept in memory"});
+    await local.flushOutbox();
+    assert.equal(local.storage.get(local.obKey()),bytes);
+    assert.equal(local.outbox["entry:"+key],pending);
+    assert.equal(db.requests.length,0);
+    assert.equal(db.get().payload.notes,"keep notes");
+    assert.match(local.OB_ERR,/recover|read|stor/i);
+  }
+});
+
+test("R2B total storage outage during an in-flight acknowledgment preserves newer intent for reconciliation",async()=>{
+  const {db,c}=fixture(),local=durableLocalContext(db);
+  local.saveCacheNow();
+  const first={...entry(),notes:"first accepted edit"};local.enqueue(first);
+  await c.rmApply(intent(),"done");
+  const hold=db.hold("task-update"),sending=local.flushOutbox();await hold.hit;
+  const second={...copy(first),notes:"second pending edit",objective:"do not lose newer typing",extension:{keep:[1,2,3]}};
+  local.enqueue(second); // durable before storage becomes unavailable
+  local.localStorage.setItem=()=>{throw Error("all storage writes unavailable");};
+  hold.release();await sending;
+  const accepted=copy(db.get()),writes=db.events.filter(e=>e==="task-update").length;
+  assert.equal(accepted.payload.notes,"first accepted edit");assert(accepted.payload.subtasks[0].done);
+  assert.deepEqual(copy(local.outbox["entry:"+key].row.payload),second);
+  const reopened=local.reopen(),pending=reopened.outbox["entry:"+key];
+  assert.deepEqual(copy(pending.row.payload),second);
+  assert.equal(pending.taskBase.notes,"keep notes");
+  assert.deepEqual(copy(reopened.entries[key]),second);
+  await reopened.flushOutbox();
+  assert.equal(reopened.outbox["entry:"+key],pending);
+  assert.match(reopened.OB_ERR,/changed in cloud|review/i);
+  assert.deepEqual(db.get(),accepted);
+  assert.equal(db.events.filter(e=>e==="task-update").length,writes);
+  assert.deepEqual(copy(reopened.reopen().outbox["entry:"+key].row.payload),second);
 });

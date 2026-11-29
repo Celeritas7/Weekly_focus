@@ -11,13 +11,14 @@ function context(storage=new Map()) {
   const c = {TaskData,crypto:webcrypto,TextEncoder,Map,Set,entries:{},outbox:{},console:{warn(){}},
     window:{},session:{user:{id:"owner"}},cloud:{board:"board"},boardScope:0,meta:{},HELD:{},
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))},storage,saveHeld(){},toast(){},
-    signedIn:()=>true,offlineKnown:()=>false,storedUid:()=>null,
+    signedIn:()=>true,offlineKnown:()=>false,storedUid:()=>null,obUid:()=>c.session.user.id,
     syncReady:()=>true,flushing:false,STALE:false,boardPulled:true,invPulled:true,
     BOARD_ITEM:"__board",TL_ITEM:"__timeline",IB_ITEM:"__inbox",CONF:{},recMigrating:false,
     taskWriteIssue:()=>"",navigator:{onLine:true},saveOutbox:()=>true,saveCache(){},updateCloudStatus(){},
     heldClear(){},deep:plain,nowISO:()=>new Date().toISOString()};
   vm.createContext(c);
   vm.runInContext(part('  var WEEK_PREFIX = "__week_review:";','  function historyCount(items)'),c);
+  vm.runInContext(part('  var RM_JOURNAL =','  function pendingCount('),c);
   vm.runInContext(part('  async function flushOutbox()','  function boardSig()'),c);
   return c;
 }
