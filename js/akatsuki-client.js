@@ -31,11 +31,66 @@
     const readBox = () => { try { return JSON.parse(localStorage.getItem(OUTBOX) || '[]'); } catch { return []; } };
     const writeBox = (rows) => localStorage.setItem(OUTBOX, JSON.stringify(rows));
     const log = opts.log || (() => {});
+    // WF must never consume the old ownerless queue. Other applications retain
+    // the original contract unless they explicitly opt into scoped transport.
+    const scoped = app === 'wf' || !!opts.outboundContext;
+    const capture = () => opts.outboundContext && opts.outboundContext();
+    const valid = ctx => !!(ctx && ctx.owner && ctx.board && ctx.token && opts.outboundCurrent && opts.outboundCurrent(ctx));
+    const scopeError = () => Object.assign(new Error('Outbound account or board changed'), { code:'AK304', refused:true });
+    const keyFor = ctx => OUTBOX + ':scope:' + JSON.stringify([ctx.owner,ctx.board]);
+    const ownedBox = ctx => {
+      const raw = localStorage.getItem(keyFor(ctx));
+      const rows = raw == null ? [] : JSON.parse(raw);
+      if (!Array.isArray(rows)) throw new Error('Invalid owned Akatsuki queue; preserved for recovery');
+      return rows;
+    };
+    const writeOwned = (ctx, rows) => localStorage.setItem(keyFor(ctx), JSON.stringify(rows));
+    const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+    function enqueue(ctx,p) {
+      if (!valid(ctx)) throw scopeError();
+      const row = { owner:ctx.owner,board:ctx.board,p };
+      const rows = ownedBox(ctx).filter(x => !(x && x.owner===ctx.owner && x.board===ctx.board && x.p && x.p.idempotency_key===p.idempotency_key));
+      writeOwned(ctx,[...rows,row]); return row;
+    }
+    function removeOwned(ctx,row) {
+      // Read the originating queue again; do not replace a newer enqueue or
+      // write into the account which happens to be signed in at completion.
+      if (!valid(ctx)) return;
+      writeOwned(ctx,ownedBox(ctx).filter(x=>!same(x,row)));
+    }
+    const inFlight = new Set();
+    async function ownedSend(ctx,row) {
+      if (!valid(ctx)) throw scopeError();
+      const address = keyFor(ctx)+':'+row.p.idempotency_key;
+      if (inFlight.has(address)) return {status:'queued',code:'AK302'};
+      inFlight.add(address);
+      try {
+        const rows = await rpc('akatsuki_publish',{p:row.p},ctx);
+        const result = Array.isArray(rows) ? rows[0] : rows;
+        if (!result || result.status==='queued') return {status:'queued',code:'AK302'};
+        removeOwned(ctx,row);
+        return result;
+      } finally { inFlight.delete(address); }
+    }
 
-    async function rpc(fn, args) {
-      const { data, error } = await supabase.rpc(fn, args);
+    async function rpc(fn, args, origin) {
+      const ctx = scoped ? (origin || capture()) : null;
+      if (scoped && !valid(ctx)) throw scopeError();
+      let q = supabase.rpc(fn,args);
+      if (ctx) q = q.setHeader('Authorization','Bearer '+ctx.token);
+      const { data, error } = await q;
+      if (ctx && !valid(ctx)) throw scopeError();
       if (error) throw Object.assign(new Error(error.message), { code: error.code, hint: error.hint, fn, contract: isContract(error) });
       return data;
+    }
+    async function scopedQuery(make) {
+      const ctx = scoped ? capture() : null;
+      if (scoped && !valid(ctx)) throw scopeError();
+      let q=make(ctx);
+      if (ctx) q=q.setHeader('Authorization','Bearer '+ctx.token);
+      const result=await q;
+      if (ctx && !valid(ctx)) throw scopeError();
+      return result;
     }
 
     const hub = {
@@ -45,6 +100,24 @@
       async publish({ to, kind, addr, payload, clock, key }) {
         const p = { from_app: app, to_app: to, kind, src_addr: addr, src_clock: clock == null ? null : String(clock), payload,
                     idempotency_key: key || `${app}:${hash(stable(addr))}:${hash(stable(payload))}` };
+        if (scoped) {
+          const ctx=capture();
+          if (!valid(ctx)) throw scopeError();
+          if (p.src_addr && p.src_addr.board_id != null && p.src_addr.board_id !== ctx.board) throw scopeError();
+          const row=enqueue(ctx,p); // durable before attempting transport
+          if (!navigator.onLine) return {status:'queued',code:'AK301'};
+          try { return await ownedSend(ctx,row); }
+          catch(e) {
+            if (isContract(e)) {
+              // Definitive refusal; preserve the original caller's contract
+              // handling. Never clear an unconfirmed request after a switch.
+              removeOwned(ctx,row);
+              throw Object.assign(e,{contract:true});
+            }
+            if (e.refused || isRefused(e)) throw Object.assign(e,{refused:true});
+            return {status:'queued',code:'AK302',error:e.message,retry:true};
+          }
+        }
         if (!navigator.onLine) { writeBox([...readBox(), p]); log('queued', p.idempotency_key); return { status: 'queued', code: 'AK301' }; }
         try {
           const rows = await rpc('akatsuki_publish', { p });
@@ -59,6 +132,18 @@
 
       /** Flush the offline outbox. Called automatically on 'online'. */
       async flush() {
+        if (scoped) {
+          const ctx=capture(); if (!valid(ctx) || !navigator.onLine) return 0;
+          let sent=0;
+          for (const row of ownedBox(ctx)) {
+            if (!valid(ctx)) break;
+            if (!row || row.owner!==ctx.owner || row.board!==ctx.board || !row.p ||
+                (row.p.src_addr && row.p.src_addr.board_id != null && row.p.src_addr.board_id!==ctx.board)) continue;
+            try { const result=await ownedSend(ctx,row); if (result.status!=='queued') sent++; }
+            catch(e) { if (!valid(ctx)) break; log('owned publish held',e.code,e.message); }
+          }
+          return sent;
+        }
         const box = readBox(); if (!box.length) return 0;
         const left = [];
         for (const p of box) { try { await rpc('akatsuki_publish', { p }); } catch (e) { if (!isContract(e) && !isRefused(e)) left.push(p); else console.warn('[ak] dropped', e.code, e.message); } }
@@ -128,11 +213,11 @@
       /** Document pattern — write only paths this app owns. The trigger rejects anything else. */
       async put(doc, path, itemKey, value) {
         const row = { doc, path, item_key: itemKey ?? '', owner_app: app, updated_by: app, value, deleted_at: null };
-        const { error } = await supabase.from('akatsuki_state').upsert(row, { onConflict: 'user_id,doc,path,item_key' });
+        const { error } = await scopedQuery(ctx => supabase.from('akatsuki_state').upsert(ctx ? {...row,user_id:ctx.owner} : row, { onConflict: 'user_id,doc,path,item_key' }));
         if (error) throw new Error(error.message);
       },
       async remove(doc, path, itemKey) {
-        const { error } = await supabase.from('akatsuki_state').update({ deleted_at: new Date().toISOString(), updated_by: app }).match({ doc, path, item_key: itemKey ?? '' });
+        const { error } = await scopedQuery(ctx => supabase.from('akatsuki_state').update({ deleted_at: new Date().toISOString(), updated_by: app }).match({ ...(ctx?{user_id:ctx.owner}:{}),doc, path, item_key: itemKey ?? '' }));
         if (error) throw new Error(error.message);
       },
       /* ── Places (R023).  The hub owns the list; every app reads it and writes only through these. ── */
@@ -160,7 +245,7 @@
 
       /** Read a whole doc re-grouped by path: { cycles: [...], away: [...], show: true } */
       async doc(doc) {
-        const { data, error } = await supabase.from('akatsuki_docs').select('path,owner_app,items,scalar,seq').eq('doc', doc);
+        const { data, error } = await scopedQuery(() => supabase.from('akatsuki_docs').select('path,owner_app,items,scalar,seq').eq('doc', doc));
         if (error) throw new Error(error.message);
         const out = {}, owners = {};
         for (const r of data) {
@@ -196,7 +281,7 @@
       }
     };
 
-    window.addEventListener('online', () => hub.flush().catch(() => {}));
+    if (!scoped) window.addEventListener('online', () => hub.flush().catch(() => {})); // scoped listener is removed by listen().stop()
     return hub;
   }
 

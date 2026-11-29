@@ -25,8 +25,9 @@
 (function () {
   function AkatsukiBanner(supabase, app, opts = {}) {
     if (!supabase || !app) throw new Error('AkatsukiBanner(supabase, appId)');
-    const hub = window.Akatsuki(supabase, app, { log: opts.log });
-    const KEY = 'akatsuki_banner_' + app, roadmapUrl = opts.roadmapUrl || null;
+    const hub = opts.hub || window.Akatsuki(supabase, app, { log: opts.log });
+    const KEY = opts.storageKey || 'akatsuki_banner_' + app, roadmapUrl = opts.roadmapUrl || null;
+    const active = () => !opts.current || opts.current();
     const answered = () => { try { return JSON.parse(localStorage.getItem(KEY) || '{}'); } catch { return {}; } };
     const markAnswered = (id, action) => localStorage.setItem(KEY, JSON.stringify({ ...answered(), [id]: { action, at: Date.now() } }));
     let el = null, timer = null, current = null, padBase = null;
@@ -51,7 +52,8 @@
       b.onclick = onClick; return b;
     }
     async function answer(action, reason) {
-      if (!current) return;
+      if (!current || !active()) return;
+      const suggestionId=current.id;
       const payload = { suggestion_id: current.id, action, at: new Date().toISOString(), app };
       if (reason) payload.reason = reason;
       if (app === 'rm') {                       // Roadmap answers itself: no hub row, no rm → rm route
@@ -59,23 +61,24 @@
         markAnswered(current.id, action); render(); return;
       }
       try { await hub.publish({ to: 'rm', kind: 'suggestion.answered', addr: { suggestion_id: current.id }, key: `${app}:ans:${current.id}`, payload }); }
-      catch (e) { console.warn('[ak banner]', e.code, e.message); if (e.contract) return; }
-      markAnswered(current.id, action); render();
+      catch (e) { console.warn('[ak banner]', e.code, e.message); if (e.contract || e.refused || opts.current) return; }
+      if (!active() || !current || current.id!==suggestionId) return;
+      markAnswered(suggestionId, action); render();
     }
     function render() {
       const box = mount(); box.replaceChildren(); box.style.display = 'none'; reserve(false);
-      if (!current) return;
+      if (!current || !active()) return;
       const expired = current.until && Date.parse(current.until) < Date.now();
       if (answered()[current.id]) return;
       box.style.display = 'flex';
-      requestAnimationFrame(() => reserve(box.style.display !== 'none'));
+      requestAnimationFrame(() => { if (active()) reserve(box.style.display !== 'none'); });
       box.appendChild(node('span', 'font-size:18px;flex:none', '🌑'));
       const text = node('div', 'flex:1;min-width:0;display:flex;flex-direction:column;gap:2px');
       if (expired) {
         text.appendChild(node('div', 'color:#bfb4aa', 'Roadmap has nothing current. It only decides while it is open.'));
         if (roadmapUrl) { const a = node('a', 'color:#e8a0a0;font-weight:600', 'Open Roadmap ↗'); a.href = roadmapUrl; text.appendChild(a); }
         box.appendChild(text);
-        box.appendChild(button('✕', 'transparent', '#bfb4aa', () => { markAnswered(current.id, 'seen'); render(); }));
+        box.appendChild(button('✕', 'transparent', '#bfb4aa', () => { if (active() && current) { markAnswered(current.id, 'seen'); render(); } }));
         return;
       }
       const head = current.say || current.title;
@@ -94,11 +97,13 @@
       box.appendChild(actions);
     }
     async function read() {
+      if (!active()) return;
       try {
         const { value } = await hub.doc('roadmap_now');
+        if (!active()) return;
         current = value && value.suggestion ? value.suggestion : null;
       } catch (e) { console.warn('[ak banner] read failed', e.message); }
-      render();
+      if (active()) render();
     }
     let stopFns = [];
     return {
