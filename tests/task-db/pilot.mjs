@@ -1,8 +1,40 @@
 import {openTaskOutbox} from "/js/wf-revision-outbox.mjs";
 const item = "app:pilot", board = "pilot", owner = document.body.dataset.pilot;
-let display, sheet, revision, shown, draft, busy = false;
+let display, sheet, revision, shown, pending, draft, busy = false, ready = false, syncAgain = false;
 const status = document.querySelector("#pilot-status");
 const controls = document.querySelector("#pilot-review");
+const inputStatus = document.querySelector("#pilot-input-status");
+
+// Only this single-item synthetic preview is mounted. Use native disabled
+// controls, preserving the application's own hierarchy/permission disables.
+// Reapply the lock to new controls when the existing app rerenders its views.
+function editBlocked() {
+  if (busy) return "Synchronizing… editing is temporarily unavailable.";
+  if (!ready) return "Load the saved checklist before editing.";
+  if (draft) return "Review the pending conflict before making another edit.";
+  if (pending) return "An edit is saved on this device. Sync it before editing again.";
+  return "";
+}
+function paintInputState() {
+  const reason = editBlocked();
+  if (inputStatus.textContent !== reason) inputStatus.textContent = reason;
+  document.querySelectorAll('[data-act="subtoggle"],[data-archive-id]').forEach(button => {
+    if (reason && !button.disabled) {
+      button.dataset.pilotInputLock = "1";
+      button.disabled = true;
+    } else if (!reason && button.dataset.pilotInputLock === "1") {
+      delete button.dataset.pilotInputLock;
+      button.disabled = false;
+    }
+  });
+  const progress = shown && WFTaskEngine.progress(shown.subtasks);
+  document.querySelector("#pilot-next").disabled = !!reason || !shown?.repeatChecklist ||
+    progress?.kind !== "checklist" || progress.blockerIds.length > 0;
+  document.querySelector("#pilot-weekly").disabled = !!reason || !shown?.repeatChecklist;
+  document.querySelector("#pilot-refresh").disabled = busy;
+  document.querySelector("#pilot-offline").disabled = busy;
+  controls.querySelectorAll("button").forEach(button => { button.disabled = busy || !ready || !draft; });
+}
 async function api(path, op) {
   const response = await fetch("/pilot/" + path, op ? {method:"POST",
     headers:{"Content-Type":"application/json"},body:JSON.stringify(op)} : {});
@@ -13,10 +45,13 @@ const queue = openTaskOutbox(owner,board,op=>api("commit",op));
 async function paint() {
   const state = await queue.inspect();
   const snapshot = state.snapshots.find(row=>row.item===item);
-  if (!snapshot) {status.textContent="Connect once to load the sample task.";return;}
+  if (!snapshot) {
+    ready = false; shown = pending = draft = undefined; controls.hidden = true;
+    status.textContent="Connect once to load the sample task.";return;
+  }
   revision = snapshot.revision;
   shown = structuredClone(snapshot.payload);
-  const pending = state.operations.find(row=>row.status==="pending");
+  pending = state.operations.find(row=>row.status==="pending");
   draft = state.operations.find(row=>row.status==="review");
   if (pending && ["done","archived"].includes(pending.intent.field)) {
     const intent = pending.intent;
@@ -25,17 +60,14 @@ async function paint() {
     if (edit.ok) shown.subtasks = edit.items;
   }
   display(item, shown);
+  ready = true;
   controls.hidden = !draft;
   const runs = shown.checklistRuns || [];
   const last = runs.at(-1);
   const count = last?.completedTasks.length;
   document.querySelector("#pilot-history").textContent = last ?
     runs.length + " finished run" + (runs.length === 1 ? "" : "s") + " · last run " + count + " of " + count + " complete" : "";
-  const progress = WFTaskEngine.progress(shown.subtasks);
-  document.querySelector("#pilot-next").disabled = !!(pending || draft) || !shown.repeatChecklist ||
-    progress.kind !== "checklist" || progress.blockerIds.length > 0;
   const weekly = document.querySelector("#pilot-weekly");
-  weekly.disabled = !!(pending || draft) || !shown.repeatChecklist;
   weekly.checked = pending?.intent.field === "weeklySchedule" ? pending.intent.value : !!shown.nextWeeklyRun;
   document.querySelector("#pilot-due").textContent = shown.nextWeeklyRun ? "Next scheduled date: " +
     new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Tokyo",dateStyle:"medium"}).format(shown.nextWeeklyRun) : "";
@@ -80,11 +112,42 @@ async function sync() {
   await pull();
 }
 async function run(action) {
-  if (busy) return;
+  if (busy) {
+    // Reconnect, visibility and timer checks can arrive during a held sync.
+    // Coalesce them into one more pass instead of dropping the wake-up.
+    if (!action) syncAgain = true;
+    paintInputState();
+    return;
+  }
   busy = true;
-  try { if (action) await action(); await sync(); await paint(); }
-  catch (error) { await paint(); status.append(" · " + error.message); }
-  finally {busy=false;}
+  paintInputState(); // Synchronous: before the first await or a second tap.
+  try {
+    if (action) await action();
+    do {
+      syncAgain = false;
+      await sync();
+      await paint();
+    } while (syncAgain);
+  } catch (error) {
+    try { await paint(); status.append(" · " + error.message); }
+    catch (readError) {
+      ready = false;
+      status.textContent = "Could not open saved preview state. Sync now to retry. · " + readError.message;
+    }
+  } finally {
+    busy = false;
+    paintInputState();
+    if (syncAgain) { syncAgain = false; run(); }
+  }
+}
+function submit(intent) {
+  if (editBlocked()) { paintInputState(); return; }
+  // Capture exactly the revision and intent the user saw, before any await.
+  const base = revision;
+  return run(async () => {
+    if ((await queue.inspect()).operations.length) throw Error("Resolve the pending edit first");
+    await queue.enqueue(item,base,intent);
+  });
 }
 window.__WF_SEED = {apps:[{id:item,name:"Sync practice",group:"General"}],targets:[item],
   entries:{[item]:{active:true}},meta:{},previewSync:{
@@ -93,46 +156,31 @@ window.__WF_SEED = {apps:[{id:item,name:"Sync practice",group:"General"}],target
       document.querySelector("#pilot-open").onclick=()=>sheet(item,true);
       document.querySelector("#pilot-refresh").onclick=()=>run();
       document.querySelector("#pilot-offline").onchange=()=>run();
-      document.querySelector("#pilot-next").onclick=()=>run(async()=>{
-        const state=await queue.inspect();
-        if (state.operations.length) throw Error("Resolve the pending edit first");
-        await queue.enqueue(item,revision,{field:"nextRun",sub:null,value:true});
-      });
-      document.querySelector("#pilot-weekly").onchange=e=>{
-        const value=e.target.checked;
-        run(async()=>{
-          if ((await queue.inspect()).operations.length) throw Error("Resolve the pending edit first");
-          await queue.enqueue(item,revision,{field:"weeklySchedule",sub:null,value});
-        });
-      };
+      document.querySelector("#pilot-next").onclick=()=>submit({field:"nextRun",sub:null,value:true});
+      document.querySelector("#pilot-weekly").onchange=e=>submit({field:"weeklySchedule",sub:null,value:e.target.checked});
       const checkSchedule=()=>{ if (!document.hidden && shown?.nextWeeklyRun) run(); };
       document.addEventListener("visibilitychange",checkSchedule);
       setInterval(checkSchedule,60000);
       controls.onclick=e=>{
         const action=e.target.dataset.choice;
-        if (action && draft) run(()=>queue.resolveReview(draft.id,revision,action==="retry"));
+        if (!action || !draft || busy || !ready) { paintInputState(); return; }
+        const id = draft.id, base = revision;
+        run(()=>queue.resolveReview(id,base,action==="retry"));
       };
       window.addEventListener("online",()=>run());
+      new MutationObserver(paintInputState).observe(document.body,{childList:true,subtree:true});
       run();
     },
     archive(key,sub,value) {
-      if (key!==item || !shown || draft) return;
-      run(async()=>{
-        const state=await queue.inspect();
-        if (state.operations.some(op=>op.status==="pending")) throw Error("Sync your pending edit first");
-        await queue.enqueue(item,revision,{field:"archived",sub,value});
-      });
+      if (key!==item) return;
+      submit({field:"archived",sub,value});
     },
     supportsRepeat(key) { return key===item && shown?.repeatChecklist === true; },
     toggle(key,sub) {
       const task = shown?.subtasks.find(task=>task.id===sub);
-      if (key!==item || !task || draft) return;
+      if (key!==item || !task || editBlocked()) { paintInputState(); return; }
       if (!WFTaskEngine.command(shown.subtasks,{type:"done",id:sub,done:!task.done}).ok) return;
-      run(async()=>{
-        const state=await queue.inspect();
-        if (state.operations.some(op=>op.status==="pending")) throw Error("Sync your pending edit first");
-        await queue.enqueue(item,revision,{field:"done",sub,value:!task.done});
-      });
+      submit({field:"done",sub,value:!task.done});
     }
   }};
 window.__wfSb={auth:{onAuthStateChange(){},getSession:async()=>({data:{session:{
