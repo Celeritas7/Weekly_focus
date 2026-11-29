@@ -7,10 +7,10 @@ const TaskData = require("../js/wf-task-data.js");
 const source = fs.readFileSync("js/weekly-focus-app.js","utf8");
 const part = (start,end) => source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)+start.length));
 const plain = value => JSON.parse(JSON.stringify(value));
-function context() {
+function context(storage=new Map()) {
   const c = {TaskData,crypto:webcrypto,TextEncoder,Map,Set,entries:{},outbox:{},console:{warn(){}},
     window:{},session:{user:{id:"owner"}},cloud:{board:"board"},boardScope:0,meta:{},HELD:{},
-    localStorage:{getItem:()=>null,setItem(){}},saveHeld(){},toast(){},
+    localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))},storage,saveHeld(){},toast(){},
     signedIn:()=>true,offlineKnown:()=>false,storedUid:()=>null,
     syncReady:()=>true,flushing:false,STALE:false,boardPulled:true,invPulled:true,
     BOARD_ITEM:"__board",TL_ITEM:"__timeline",IB_ITEM:"__inbox",CONF:{},recMigrating:false,
@@ -82,7 +82,7 @@ test("two devices, identical capture and lost response: one row, first timestamp
   assert.equal(a.entries[key].savedAt,one.savedAt);assert.equal(b.entries[key].savedAt,one.savedAt);
   // A different account or board cannot collide, even with the same digest.
   enqueue(a,one);a.session.user.id="other";await a.flushOutbox();
-  enqueue(b,one);b.outbox["entry:"+key].row.board_id="other-board";await b.flushOutbox();
+  enqueue(b,one);b.cloud.board="other-board";b.outbox["entry:"+key].row.board_id="other-board";await b.flushOutbox();
   assert.equal(db.rows.size,3);
 });
 test("conflicting content creates distinct immutable rows in the same logical week",async()=>{
@@ -135,4 +135,104 @@ test("unassigned legacy draft stays recoverable and failed storage never discard
   assert.equal(recovered.week,null);assert.equal(recovered.legacyWeek,"week around New Year");
   assert.equal(recovered.notes,"keep unassigned");assert(!c.outbox["entry:__board"]);
   assert.equal(remote.__board.meta.eowNotes,"remote original");
+});
+
+const draftKey="__week_review:draft:2026-11-23:editor";
+const draft=(revision,notes)=>({format:1,type:"weekly-draft",week:"2026-11-23",revision,notes,savedAt:"2026-11-29T00:00:00Z",wins:"",carry:""});
+const weekOp=(key,payload,method="week-draft")=>({table:"weekly_focus_entries",method,onConflict:"user_id,board_id,item_key",row:{board_id:"board",item_key:key,payload}});
+test("confirmed draft remains monotonic after recent protection retires, including omission and reload",()=>{
+  const c=context(), newer=draft(3,"revision three"), older=draft(2,"revision two");
+  c.weekRecent.set(draftKey,newer);
+  let map={[draftKey]:newer};c.weekAcceptRemote(map);c.overlayRecentWeeks(map);c.entries=map;
+  assert.equal(c.weekRecent.size,0);
+  map={[draftKey]:older};c.weekAcceptRemote(map);c.overlayRecentWeeks(map);
+  assert.equal(map[draftKey].notes,"revision three");
+  const reopened=context(c.storage);reopened.weekLoadSync();map={};reopened.overlayRecentWeeks(map);
+  assert.equal(map[draftKey].revision,3);assert.equal(map[draftKey].notes,"revision three");
+});
+test("immutable confirmed review survives omission and preserves first confirmed provenance",()=>{
+  const c=context(),key="__week_review:v2:2026-11-23:test",first=review("2026-11-23","kept"),later={...first,savedAt:"2026-11-29T00:00:00Z"};
+  c.weekAcceptRemote({[key]:first});c.weekRecent.set(key,first);
+  let map={[key]:later};c.weekAcceptRemote(map);c.overlayRecentWeeks(map);
+  assert.equal(map[key].savedAt,first.savedAt);assert.equal(c.weekRecent.size,0);
+  const reopened=context(c.storage);reopened.weekLoadSync();map={};reopened.overlayRecentWeeks(map);
+  assert.deepEqual(plain(map[key]),first);
+});
+test("draft and review acknowledgments persist before dequeue without waiting for board cache",async()=>{
+  const c=context(),db=backend();c.sb=db;
+  const p=draft(4,"confirmed text"),v=review("2026-11-23","confirmed review"),k=await c.weekReviewKey(v);
+  c.outbox["entry:"+draftKey]=weekOp(draftKey,p);
+  c.outbox["entry:"+k]=weekOp(k,v,"week-insert");
+  await c.flushOutbox();assert.deepEqual(Object.keys(c.outbox),[]);
+  const reopened=context(c.storage);reopened.weekLoadSync();const map={};reopened.overlayRecentWeeks(map);
+  assert.equal(map[draftKey].notes,"confirmed text");assert.equal(map[k].notes,"confirmed review");
+});
+test("storage failure after acknowledgment keeps queue; successful retry confirms it",async()=>{
+  const c=context(),db=backend();c.sb=db;
+  const p=draft(2,"retain original"),k=await c.weekReviewKey(review("2026-11-23","retain review"));
+  c.outbox["entry:"+draftKey]=weekOp(draftKey,p);
+  c.outbox["entry:"+k]=weekOp(k,review("2026-11-23","retain review"),"week-insert");
+  const put=c.localStorage.setItem;c.localStorage.setItem=(k,v)=>{if(k.startsWith("wf_week_confirmed:"))throw Error("quota");put(k,v)};
+  await c.flushOutbox();assert.equal(Object.keys(c.outbox).length,2);assert.equal(db.rows.size,2);
+  c.localStorage.setItem=put;await c.flushOutbox();assert.deepEqual(Object.keys(c.outbox),[]);assert.equal(db.rows.size,2);
+});
+test("newer pending edit remains visible and queued when earlier draft acknowledgment arrives",async()=>{
+  const c=context(),db=backend();c.sb=db;
+  const first=draft(1,"first"),second=draft(2,"second");
+  c.entries[draftKey]=first;c.outbox["entry:"+draftKey]=weekOp(draftKey,first);
+  const release=db.holdNext(),pending=c.flushOutbox();
+  c.entries[draftKey]=second;c.outbox["entry:"+draftKey]=weekOp(draftKey,second);c.weekRecent.set(draftKey,second);
+  release();await pending;assert.equal(c.entries[draftKey].notes,"second");assert.equal(c.outbox["entry:"+draftKey].row.payload.revision,2);
+  const map={[draftKey]:first};c.weekAcceptRemote(map);c.overlayRecentWeeks(map);
+  assert.equal(map[draftKey].revision,2);await c.flushOutbox();assert.deepEqual(Object.keys(c.outbox),[]);
+});
+test("known newer revision blocks stale replay without discarding original queued text",async()=>{
+  const c=context(),db=backend();c.sb=db;c.weekAcceptRemote({[draftKey]:draft(4,"confirmed newer")});
+  const op=weekOp(draftKey,draft(3,"unresolved local text"));c.outbox["entry:"+draftKey]=op;
+  await c.flushOutbox();assert.equal(db.rows.size,0);assert.equal(c.outbox["entry:"+draftKey],op);
+  assert.equal(c.weekPendingValue(draftKey,draft(4,"confirmed newer"),op).revision,4);
+});
+test("explicit per-week selection and blank choice survive reopen and isolate owner and board",()=>{
+  const c=context(),other="__week_review:draft:2026-11-30:other";
+  c.weekRememberDraft("2026-11-23",draftKey);c.weekRememberDraft("2026-11-30",other);c.weekRememberDraft("2026-12-07","@blank");
+  const reopened=context(c.storage);reopened.weekLoadSync();
+  assert.equal(reopened.weekDraftSelections.get("2026-11-23"),draftKey);
+  assert.equal(reopened.weekDraftSelections.get("2026-11-30"),other);
+  assert.equal(reopened.weekDraftSelections.get("2026-12-07"),"@blank");
+  assert.equal(reopened.weekOwnedDrafts.size,0,"reload must not reuse an editor writer key");
+  const b=context(c.storage);b.session.user.id="different";b.weekLoadSync();assert.equal(b.weekDraftSelections.size,0);
+  const board=context(c.storage);board.cloud.board="other";board.weekLoadSync();assert.equal(board.weekDraftSelections.size,0);
+});
+test("unavailable explicit draft stays pinned until arrival; read-only rather than substituting text",()=>{
+  const c=context(),week="2026-11-23",other=draftKey+":other",els={};
+  c.esc=x=>String(x);c.$=id=>els[id]||(els[id]={value:"",innerHTML:"",textContent:"",disabled:false,readOnly:false});
+  c.weekRememberDraft(week,draftKey);c.rememberWeek(week);
+  c.entries[other]=draft(1,"unrelated");c.renderWeekDraft();
+  assert.equal(els.weekDraftChoice.value,draftKey);assert.equal(els.eowNotes.value,"");assert.equal(els.eowNotes.readOnly,true);
+  c.entries[draftKey]=draft(2,"selected text");c.renderWeekDraft();
+  assert.equal(els.weekDraftChoice.value,draftKey);assert.equal(els.eowNotes.value,"selected text");assert.equal(els.eowNotes.readOnly,false);
+});
+function pullContext(){
+  const c=context();Object.assign(c,{TASK_LOCKS:{},RM_JOURNAL:"__rm_request:",SEEN:{},SNAP:{},firstPull:false,boardU:0,
+    TRASH:{},REC_SIG:{},boardDirty:false,OB_ERR:null,boardKnown:()=>false,emptyWarn(){},recKey:()=>false,
+    normSubs:()=>[],mergeSubs:()=>[],subsDiffer:()=>false,recApply(){},recSync(){},save(){},heldClear(){},blobField:()=>"",
+    autoExport(){},setTimeout(){},$:()=>null,syncRender(){},boardSig:()=>"sig",lastCloudSig:"sig"});
+  vm.runInContext(part("  async function cloudPullEntries()","  async function cloudPullInventory("),c);
+  return c;
+}
+test("real paged pull ignores delayed older response after newer refresh applies",async()=>{
+  const c=pullContext();let release,started,call=0;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
+  const older={item_key:draftKey,payload:draft(2,"old response")},newer={item_key:draftKey,payload:draft(3,"new response")};
+  c.sb={from(){return {select(){return this},eq(){return this},order(){return this},range(){if(++call===1){started();return gate;}return Promise.resolve({data:[newer],error:null})}}}};
+  const delayed=c.cloudPullEntries();await hit;await c.cloudPullEntries();
+  assert.equal(c.entries[draftKey].revision,3);assert.equal(c.entryReadApplied,2);
+  release({data:[older],error:null});await delayed;
+  assert.equal(c.entries[draftKey].revision,3);assert.equal(c.entryReadApplied,2);
+});
+test("real pull leaves earlier completed result usable when newer read fails",async()=>{
+  const c=pullContext();let release,started,call=0;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
+  c.sb={from(){return {select(){return this},eq(){return this},order(){return this},range(){if(++call===1){started();return gate;}return Promise.resolve({error:Error("offline")})}}}};
+  const delayed=c.cloudPullEntries();await hit;await c.cloudPullEntries();
+  release({data:[{item_key:draftKey,payload:draft(2,"valid")}],error:null});await delayed;
+  assert.equal(c.entries[draftKey].notes,"valid");assert.equal(c.entryReadApplied,1);
 });
