@@ -1,15 +1,6 @@
 name: Task revision prototypes
 on:
   pull_request:
-    paths:
-      - 'js/wf-revision-*.mjs'
-      - 'js/weekly-focus-app.js'
-      - 'js/wf-task-engine.js'
-      - 'js/wf-task-data.js'
-      - 'tests/task-db/**'
-      - 'tests/task-outbox.cjs'
-      - 'tests/task-writers.cjs'
-      - '.github/workflows/task-revisions.yml'
 permissions:
   contents: read
 jobs:
