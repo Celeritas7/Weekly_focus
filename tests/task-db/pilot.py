@@ -335,9 +335,8 @@ def check_completion_views(connect, browser):
             def close_detail():
                 page.locator('#buildSheet [data-hact="bclose"]').click()
             def flow():
-                go("scrSphere")
-                page.locator('[data-sphere-view="scrWeek"]').evaluate("b=>b.click()")
-                page.locator("#spViewFlow").evaluate("b=>b.click()")
+                go("scrLife")
+                page.locator("#spViewFlow").click()
                 return lambda sid:page.locator(f'#specialHost .fl-step[data-sid="{sid}"] [data-act="subtoggle"]')
             def home(screen):
                 go(screen)
