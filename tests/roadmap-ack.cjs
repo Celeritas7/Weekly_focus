@@ -846,7 +846,7 @@ test("R2B an unmarked confirmed task accepts a later raw subtask removal without
 });
 
 test("R2B unreadable stored outbox bytes are preserved before any new task can dispatch",async()=>{
-  for(const bytes of ["{interrupted queue","[]","null"]){
+  for(const bytes of ["","{interrupted queue","[]","null"]){
     const {db}=fixture(),local=durableLocalContext(db);
     local.saveCacheNow();local.storage.set(local.obKey(),bytes);
     local.loadOutbox();assert.equal(local.storage.get(local.obKey()),bytes);

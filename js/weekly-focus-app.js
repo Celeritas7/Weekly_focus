@@ -3018,7 +3018,7 @@
     try {
       // Do not replace unreadable recovery evidence with an empty or partial
       // in-memory queue after loadOutbox refused it.
-      var stored=JSON.parse(localStorage.getItem(k) || "{}");
+      var raw=localStorage.getItem(k), stored=JSON.parse(raw===null ? "{}" : raw);
       if (!stored || typeof stored !== "object" || Array.isArray(stored)) throw new Error("Invalid stored queue");
       if (Object.keys(keep).length) localStorage.setItem(k, JSON.stringify(keep)); else localStorage.removeItem(k);
       return true;
@@ -3028,7 +3028,7 @@
   function loadOutbox() {
     var k = obKey(); if (!k) return;
     try {
-      var s = JSON.parse(localStorage.getItem(k) || "{}"), n = 0;
+      var raw = localStorage.getItem(k), s = JSON.parse(raw===null ? "{}" : raw), n = 0;
       if (!s || typeof s !== "object" || Array.isArray(s)) throw new Error("Invalid stored queue");
       Object.keys(s).forEach(function (q) { if (!(q in outbox) && obKeep(q)) { outbox[q] = s[q]; n++; } });   // anything queued in memory this session is newer
       if (n) console.info("[wf] v104: restored " + n + " unsent change" + (n > 1 ? "s" : "") + " from this device");
@@ -4285,7 +4285,7 @@
   }
   function taskReadStoredQueue() {
     var key=obKey(); if (!key) throw new Error("Task queue scope is unavailable");
-    var queue=JSON.parse(localStorage.getItem(key) || "{}");
+    var raw=localStorage.getItem(key), queue=JSON.parse(raw===null ? "{}" : raw);
     if (!taskObject(queue)) throw new Error("Invalid stored task queue");
     return queue;
   }
