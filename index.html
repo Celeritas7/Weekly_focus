@@ -82,10 +82,10 @@
 <link rel="icon" href="icons/icon-192.png">
 <link rel="stylesheet" href="css/weekly-focus.css">
 <link rel="stylesheet" href="css/home-screens.css?v=153">
-<link rel="stylesheet" href="css/wf-code-browser.css?v=173">
-<link rel="stylesheet" href="css/wf-login.css?v=173">
-<link rel="stylesheet" href="css/wf-sphere-draft.css?v=173">
-<link rel="stylesheet" href="css/wf-detail-ui.css?v=173">
+<link rel="stylesheet" href="css/wf-code-browser.css?v=174">
+<link rel="stylesheet" href="css/wf-login.css?v=174">
+<link rel="stylesheet" href="css/wf-sphere-draft.css?v=174">
+<link rel="stylesheet" href="css/wf-detail-ui.css?v=174">
 <script defer src="js/vendor/supabase-2.119.0.js"></script>
 </head>
 <body data-mode="personal">
@@ -96,7 +96,7 @@
     <p id="wfStartupDetail">Loading app files</p>
     <button type="button" data-wf-boot="retry">Try again</button>
     <button type="button" data-wf-boot="update">Update app files</button>
-    <small>Your saved work and sign-in are kept. · v173</small>
+    <small>Your saved work and sign-in are kept. · v174</small>
     <noscript><p>Enable JavaScript in your browser to open Weekly Focus.</p></noscript>
   </div>
 </section>
@@ -289,7 +289,7 @@
 
     <div class="weekbar">
       <label class="weekfield">Week of
-        <input id="weekInput" type="text" placeholder="2026-06-08" data-act="week">
+        <input id="weekInput" type="text" placeholder="YYYY-MM-DD" data-act="week" aria-describedby="weekDraftStatus">
       </label>
       <div class="tagfilter" id="tagFilter" title="Filter tasks by tag"><button type="button" data-tf="" class="on">All</button><button type="button" data-tf="ca">Claude AI</button><button type="button" data-tf="cd">Claude Design</button><button type="button" data-tf="cw">Cowork</button><button type="button" data-tf="td">3D Model</button></div>
       <div class="ctxbar" id="ctxBarWeek"></div>
@@ -380,6 +380,7 @@
         <span class="k">End of Week</span>
         <span class="sub">close the loop before you re-curate</span>
       </div>
+      <div><label>Weekly draft <select id="weekDraftChoice"></select></label><p id="weekDraftStatus" role="status"></p></div>
       <div class="eow-grid">
         <div class="eow-field">
           <label>What got done</label>
@@ -398,6 +399,7 @@
         <button type="button" class="tbtn" id="saveWeekProgress">Save weekly review</button>
         <details id="weekHistory"><summary>Saved weeks <span id="weekHistoryCount"></span></summary>
           <label>Weekly review <select id="weekHistoryChoice"></select></label>
+          <label hidden>Preserved version <select id="weekHistoryVersion"></select></label>
           <div id="weekHistoryBody"></div>
         </details>
       </div>
@@ -761,16 +763,16 @@
 <script async src="https://celeritas7.github.io/Akatsuki/js/akatsuki-broadcast.js"></script>
 <script async src="https://celeritas7.github.io/Akatsuki/js/akatsuki-broadcast-panel.js?v=R074"></script>
 <script defer src="js/wf-detail-ui.js?v=156"></script>
-<script defer src="js/wf-task-data.js?v=173"></script>
-<script defer src="js/wf-task-engine.js?v=173"></script>
-<script defer src="js/weekly-focus-app.js?v=173"></script>
+<script defer src="js/wf-task-data.js?v=174"></script>
+<script defer src="js/wf-task-engine.js?v=174"></script>
+<script defer src="js/weekly-focus-app.js?v=174"></script>
 <script defer src="js/wf-logos.js"></script>
-<script defer src="js/wf-sphere-draft.js?v=173"></script>
-<script defer src="js/wf-cc-bridge-v2.js?v=173"></script>
-<script defer src="js/wf-login.js?v=173"></script>
+<script defer src="js/wf-sphere-draft.js?v=174"></script>
+<script defer src="js/wf-cc-bridge-v2.js?v=174"></script>
+<script defer src="js/wf-login.js?v=174"></script>
 <script defer src="js/wf-code-hl.js"></script>
 <script defer src="js/wf-zip.js"></script>
-<script defer src="js/wf-code.js?v=173"></script>
+<script defer src="js/wf-code.js?v=174"></script>
 <script>
   // inject toolbar icons + labels (kept out of markup for clarity)
   (function () {

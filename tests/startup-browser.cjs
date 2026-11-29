@@ -162,14 +162,28 @@ async function realFixture(cached=false,expired=false){
     await page.locator('#weekInput').fill('2026-11-16');
     await page.locator('#eowCarry').fill('Continue reading');
     await save.click();
+    await history.getByText('Fixture goal · 1 of 2 complete').waitFor();
     assert.match(await history.innerText(), /Fixture goal · 1 of 2 complete/);
     assert.match(await history.innerText(), /Continue reading/);
     await save.click();
     assert.equal(await page.locator('#weekHistoryChoice option').count(),1);
+    // A different day within the same civil week is not a second week.
+    await page.locator('#weekInput').fill('2026-11-20');
+    assert.equal(await page.locator('#eowCarry').inputValue(),'Continue reading');
+    await page.locator('#eowNotes').fill('A conflicting review note');
+    await save.click();
+    await page.locator('#weekHistoryVersion option').nth(1).waitFor({state:'attached'});
+    assert.equal(await page.locator('#weekHistoryChoice option').count(),1);
+    assert.equal(await page.locator('#weekHistoryVersion option').count(),2);
+    assert.match(await history.innerText(), /A conflicting review note/);
+    await page.locator('#weekHistoryVersion').selectOption({index:0});
+    assert.doesNotMatch(await history.innerText(), /A conflicting review note/);
     await page.locator('#weekInput').fill('2026-11-23');
+    assert.equal(await page.locator('#eowCarry').inputValue(),'');
     await page.locator('#fiveGrid [data-sid="one"] [data-act="subtoggle"]').click();
     await page.locator('#eowCarry').fill('Ready to publish');
     await save.click();
+    await history.getByText('Fixture goal · 2 of 2 complete').waitFor();
     assert.match(await history.innerText(), /Fixture goal · 2 of 2 complete/);
     const previous=page.locator('#weekHistoryChoice option').filter({hasText:'2026-11-16'});
     await page.locator('#weekHistoryChoice').selectOption(await previous.getAttribute('value'));

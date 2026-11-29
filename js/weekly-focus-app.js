@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v173", BUILD_N = 173;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v174", BUILD_N = 174;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -62,6 +62,7 @@
   try { var _ab = localStorage.getItem("wf2_active_board"); if (_ab && window.WF_CONFIG) cloud.board = _ab; } catch (e) {}
   var outbox = {};                  // v104: write queue, mirrored to localStorage per user + board (saveOutbox / loadOutbox)
   var flushing = false, sb = null, session = null, authSub = null;
+  var boardScope = 0; // invalidates outstanding reads/writes on every account or board change
   var lastCloudSig = "";            // signature of the last-rendered board — skip no-op re-renders
   var boardU = 0;                   // last local board write (ms) — stale pulls must not undo a fresh star
   var firstPull = true;             // animate the entrance only on the very first cloud load
@@ -1929,42 +1930,216 @@
 
   /* ---- meta (week + eow) ---- */
   var WEEK_PREFIX = "__week_review:";
-  function savedWeekKeys() {
-    return Object.keys(entries).filter(function (key) {
-      var r = entries[key];
-      return key.startsWith(WEEK_PREFIX) && r && r.format === 1 && Array.isArray(r.goals) && Array.isArray(r.items);
-    }).sort(function (a,b) { return String(entries[b].savedAt).localeCompare(String(entries[a].savedAt)) || b.localeCompare(a); });
+  var weekSelection = null, weekDraftSelections = new Map(), weekOwnedDrafts = new Set();
+  var weekRecent = new Map(), weekSaving = false;
+
+  // A week is a Monday-based civil date, independent of device timezone.
+  // Never silently interpret ambiguous historical free-text labels.
+  function canonicalWeek(value) {
+    var s = String(value || "").trim();
+    if (!/^[1-9]\d{3}-\d{2}-\d{2}$/.test(s)) return null;
+    var d = new Date(s + "T00:00:00Z");
+    if (!Number.isFinite(d.getTime()) || d.toISOString().slice(0,10) !== s) return null;
+    d.setUTCDate(d.getUTCDate() - (d.getUTCDay() + 6) % 7);
+    return d.toISOString().slice(0,10);
   }
-  function saveWeeklyReview() {
-    var week = String(meta.weekOf || "").trim();
-    if (!week) { toast("Enter the week in Week of first."); $("weekInput").focus(); return; }
-    if (STALE) { toast("Update Weekly Focus before saving a review."); return; }
-    if (!window.__WF_SEED && !obUid()) { toast("Sign in before saving a review."); return; }
-    if (!window.__WF_SEED && !localLoaded && !(boardPulled && invPulled)) {
-      toast("Wait for this board to load before saving its review."); return;
+  function weekIdentity(value) {
+    var date = canonicalWeek(value);
+    return date ? "date:" + date : "label:" + String(value || "").trim();
+  }
+  function isWeekReview(key, r) {
+    return key.startsWith(WEEK_PREFIX) && r && r.format === 1 &&
+      Array.isArray(r.goals) && Array.isArray(r.items);
+  }
+  function isWeekDraft(key, r) {
+    return key.startsWith(WEEK_PREFIX + "draft:") && r && r.format === 1 &&
+      r.type === "weekly-draft" && canonicalWeek(r.week) === r.week &&
+      Number.isSafeInteger(r.revision) && r.revision > 0;
+  }
+  // Saved time is provenance, not content identity. Canonical JSON also survives
+  // JSONB key reordering. Arrays (goal/target/task order) retain their meaning.
+  function weekReviewSignature(r) {
+    var content = Object.assign({}, r, {week: weekIdentity(r.week)});
+    delete content.savedAt;
+    return TaskData.canonical(content);
+  }
+  async function weekReviewKey(r) {
+    var bytes = new TextEncoder().encode(weekReviewSignature(r));
+    var hash = await crypto.subtle.digest("SHA-256", bytes);
+    return WEEK_PREFIX + "v2:" + canonicalWeek(r.week) + ":" +
+      Array.from(new Uint8Array(hash), function (n) { return n.toString(16).padStart(2,"0"); }).join("");
+  }
+  function weekHistoryGroups(source) {
+    var groups = new Map();
+    Object.keys(source).sort(function (a,b) {
+      return String((source[a] || {}).savedAt || "").localeCompare(String((source[b] || {}).savedAt || "")) || a.localeCompare(b);
+    }).forEach(function (key) {
+      var r = source[key];
+      if (!isWeekReview(key,r)) return;
+      var id = weekIdentity(r.week), group = groups.get(id);
+      if (!group) {
+        group = {id:id, label:canonicalWeek(r.week) || String(r.week || "").trim() || "Unlabeled week",
+          variants:[], signatures:new Set(), newest:""};
+        groups.set(id,group);
+      }
+      group.newest = String(r.savedAt || "");
+      var sig = weekReviewSignature(r);
+      if (group.signatures.has(sig)) return; // keep the earliest identical capture, not two weeks
+      group.signatures.add(sig);
+      group.variants.push(key);
+    });
+    return Array.from(groups.values()).sort(function (a,b) {
+      return b.newest.localeCompare(a.newest) || b.id.localeCompare(a.id);
+    });
+  }
+  function currentWeekOwner() {
+    return signedIn() ? session.user.id : (offlineKnown() ? storedUid() : null);
+  }
+  function weekEditorAvailable() {
+    return !STALE && (window.__WF_SEED ||
+      (currentWeekOwner() && cloud && cloud.board &&
+        ((boardPulled && invPulled) || (localLoaded && CONF.inv != null))));
+  }
+  function selectedWeek() {
+    if (weekSelection !== null) return weekSelection;
+    if (currentWeekOwner()) {
+      try {
+        var stored = localStorage.getItem(lsKey("wf_week_selection"));
+        if (stored !== null) { weekSelection = stored; return stored; }
+      } catch (e) {}
     }
-    var saved = savedWeekKeys().find(function (key) { return entries[key].week === week; });
-    if (!saved) {
-      var ids = new Set(targetOrder);
-      sdRows().forEach(function (r) { if (r.goals.length) ids.add(r.id); });
-      var items = Array.from(ids, function (id) {
-        var progress = TaskEngine.checklistSummary(getEntry(id).subtasks);
-        return { id: id, name: labelFor(id).name, goals: goalsOf(id).map(function (g) { return g.id; }),
-          rank: targetOrder.indexOf(id) + 1, targetDone: targetDone(id), kind: progress.kind,
-          done: progress.done, total: progress.total, remaining: progress.blockers.map(function (b,i) {
-            return { id: progress.blockerIds[i], text: b.text };
-          }) };
+    return String(meta.weekOf || "");
+  }
+  function setSelectedWeek(value) {
+    weekSelection = value;
+    if (currentWeekOwner()) {
+      try { localStorage.setItem(lsKey("wf_week_selection"), value); }
+      catch (e) { toast("This device could not remember the selected week."); }
+    }
+    renderWeekDraft();
+  }
+  function legacyWeekDraft() {
+    return {wins:String(meta.eowDone || ""), carry:String(meta.eowCarry || ""), notes:String(meta.eowNotes || "")};
+  }
+  function weekDraftOptions(week) {
+    return Object.keys(entries).filter(function (key) {
+      return isWeekDraft(key,entries[key]) && entries[key].week === week;
+    }).sort(function (a,b) {
+      return String(entries[b].savedAt).localeCompare(String(entries[a].savedAt)) || b.localeCompare(a);
+    });
+  }
+  function renderWeekDraft() {
+    var raw = selectedWeek(), week = canonicalWeek(raw), keys = weekDraftOptions(week);
+    var legacy = legacyWeekDraft(), hasLegacy = !!(legacy.wins || legacy.carry || legacy.notes);
+    var choice = $("weekDraftChoice"), selected = weekDraftSelections.get(week);
+    var matchesLegacy = hasLegacy && weekIdentity(meta.weekOf) === weekIdentity(raw);
+    if (!(selected === "@blank" || (selected === "@legacy" && hasLegacy) || keys.includes(selected))) {
+      selected = keys[0] || (matchesLegacy ? "@legacy" : "@blank");
+    }
+    // Do not silently switch the selected draft if a different device syncs.
+    if (week) weekDraftSelections.set(week,selected);
+    choice.innerHTML = '<option value="@blank">New blank draft</option>' +
+      (hasLegacy ? '<option value="@legacy">' + esc("Legacy board notes · " + (meta.weekOf || "unassigned")) + '</option>' : "") +
+      keys.map(function (key,i) {
+        return '<option value="' + esc(key) + '">' + esc("Draft " + (keys.length-i) + " · " +
+          new Date(entries[key].savedAt).toLocaleString() + (weekOwnedDrafts.has(key) ? " · this editor" : "")) + '</option>';
+      }).join("");
+    choice.value = selected; choice.disabled = !week || !weekEditorAvailable();
+    var draft = selected === "@legacy" ? legacy : (entries[selected] || {});
+    // Old text-only dates remain visible for copying, but new writes require a valid date.
+    var editable = !!week && !!weekEditorAvailable();
+    [["eowDone","wins"],["eowCarry","carry"],["eowNotes","notes"]].forEach(function (pair) {
+      var el = $(pair[0]), value = String(draft[pair[1]] || "");
+      if (el.value !== value) el.value = value;
+      el.readOnly = !editable;
+    });
+    $("weekDraftStatus").textContent = !week ? "Enter a valid YYYY-MM-DD date to edit a weekly draft." :
+      "Week of " + week + ". " + (keys.length ? keys.length + " preserved draft" + (keys.length === 1 ? "" : "s") + ". " : "") +
+      "Editing another draft creates your own copy; existing versions are kept.";
+    $("saveWeekProgress").disabled = !editable;
+  }
+  function storeWeekRow(key,payload,immutable) {
+    // Use the original user/board-scoped durable queue. Never write a legacy
+    // board blob for a new weekly draft. The existing composite PK isolates
+    // identical keys on different accounts and boards.
+    entries[key] = payload;
+    if (window.__WF_SEED) return true;
+    weekRecent.set(key,payload);
+    outbox["entry:" + key] = {table:"weekly_focus_entries",
+      method:immutable ? "week-insert" : "week-draft", onConflict:"user_id,board_id,item_key",
+      row:{board_id:cloud.board,item_key:key,payload:payload,updated_at:nowISO()}};
+    var durable = saveOutbox();
+    if (durable) flushOutbox();
+    updateCloudStatus(); saveCache();
+    return durable;
+  }
+  function editWeekDraft() {
+    var week = canonicalWeek(selectedWeek());
+    if (!week || !weekEditorAvailable()) { toast("Wait for your board and enter a valid week before editing."); return; }
+    var key = weekDraftSelections.get(week);
+    if (!weekOwnedDrafts.has(key)) {
+      // Each editing session forks a selected remote/legacy draft. No other
+      // device or concurrent page is authorized to reuse this writer key.
+      if (!crypto.randomUUID) { toast("This browser cannot create a safe draft identity. Copy your text before leaving."); return; }
+      key = WEEK_PREFIX + "draft:" + week + ":" + crypto.randomUUID();
+      weekOwnedDrafts.add(key);
+      weekDraftSelections.set(week,key);
+    }
+    var old = entries[key];
+    var draft = {format:1,type:"weekly-draft",week:week,revision:old ? old.revision+1 : 1,
+      savedAt:nowISO(),wins:$("eowDone").value,carry:$("eowCarry").value,notes:$("eowNotes").value};
+    if (!storeWeekRow(key,draft,false)) toast("Draft is in this open page but could not be stored on this device. Copy it before closing.");
+    renderWeekDraft();
+  }
+  function overlayRecentWeeks(map) {
+    // A pull can begin before an insert/update is acknowledged. Keep the
+    // locally visible record until an equal or later server record is read.
+    weekRecent.forEach(function (local,key) {
+      var remote = map[key];
+      if (!remote) { map[key] = local; return; }
+      if (isWeekDraft(key,local)) {
+        if (isWeekDraft(key,remote) && remote.revision >= local.revision) weekRecent.delete(key);
+        else if (isWeekDraft(key,remote)) map[key] = local;
+      } else if (isWeekReview(key,remote) && weekReviewSignature(remote) === weekReviewSignature(local)) {
+        weekRecent.delete(key);
+      }
+    });
+  }
+  async function saveWeeklyReview() {
+    var week = canonicalWeek(selectedWeek());
+    if (!week || !weekEditorAvailable()) {
+      toast("Enter a valid week and wait for your board to load."); $("weekInput").focus(); return;
+    }
+    if (weekSaving) return;
+    var scope = boardScope;
+    var ids = new Set(targetOrder);
+    sdRows().forEach(function (r) { if (r.goals.length) ids.add(r.id); });
+    var items = Array.from(ids, function (id) {
+      var progress = TaskEngine.checklistSummary(getEntry(id).subtasks);
+      return { id: id, name: labelFor(id).name, goals: goalsOf(id).map(function (g) { return g.id; }),
+        rank: targetOrder.indexOf(id) + 1, targetDone: targetDone(id), kind: progress.kind,
+        done: progress.done, total: progress.total, remaining: progress.blockers.map(function (b,i) {
+          return { id: progress.blockerIds[i], text: b.text };
+        }) };
+    });
+    var snapshot = { format: 1, week: week, savedAt: nowISO(), goals: goalList().map(function (g) {
+      return { id: g.id, name: g.name };
+    }), items: items, wins: $("eowDone").value, carry: $("eowCarry").value, notes: $("eowNotes").value };
+    weekSaving = true;
+    try {
+      var group = weekHistoryGroups(entries).find(function (g) { return g.id === weekIdentity(week); });
+      var existing = group && group.variants.find(function (key) {
+        return weekReviewSignature(entries[key]) === weekReviewSignature(snapshot);
       });
-      var snapshot = { format: 1, week: week, savedAt: nowISO(), goals: goalList().map(function (g) {
-        return { id: g.id, name: g.name };
-      }), items: items, wins: meta.eowDone || "", carry: meta.eowCarry || "", notes: meta.eowNotes || "" };
-      saved = WEEK_PREFIX + uid();
-      entries[saved] = snapshot;
-      cloudPushEntry(saved,snapshot);
-      saveCache();
-    }
-    renderWeekHistory(saved);
-    $("weekHistory").open = true;
+      var saved = existing || await weekReviewKey(snapshot);
+      if (scope !== boardScope || !weekEditorAvailable()) return;
+      if (!existing && !entries[saved] && !storeWeekRow(saved,snapshot,true)) {
+        toast("Review is in this open page but could not be stored on this device. Keep your draft before closing.");
+      }
+      renderWeekHistory(weekIdentity(week),saved);
+      $("weekHistory").open = true;
+    } catch (e) { if (scope === boardScope) toast("Could not save this review. Your draft is kept; try again."); }
+    finally { if (scope === boardScope) weekSaving = false; }
   }
   function historyCount(items) {
     if (items.some(function (r) { return r.kind === "unresolved"; })) return "Checklist needs review";
@@ -1973,16 +2148,25 @@
     return total ? done + " of " + total + " complete" :
       items.some(function (r) { return r.kind === "empty-active"; }) ? "No active checklist items" : "No checklist";
   }
-  function renderWeekHistory(selected) {
-    var keys = savedWeekKeys(), choice = $("weekHistoryChoice"), current = selected || choice.value;
-    $("weekHistoryCount").textContent = "(" + keys.length + ")";
-    choice.parentElement.hidden = !keys.length;
-    choice.innerHTML = keys.map(function (key) {
-      var r = entries[key];
-      return '<option value="' + esc(key) + '">' + esc(r.week + " · " + new Date(r.savedAt).toLocaleString()) + '</option>';
+  function renderWeekHistory(selected, selectedVersion) {
+    var groups = weekHistoryGroups(entries), choice = $("weekHistoryChoice"), current = selected || choice.value;
+    var versions = $("weekHistoryVersion"), version = selectedVersion || versions.value;
+    $("weekHistoryCount").textContent = "(" + groups.length + ")";
+    choice.parentElement.hidden = !groups.length;
+    choice.innerHTML = groups.map(function (group) {
+      return '<option value="' + esc(group.id) + '">' + esc(group.label +
+        (group.variants.length > 1 ? " · " + group.variants.length + " versions" : "")) + '</option>';
     }).join("");
-    if (keys.includes(current)) choice.value = current;
-    var r = entries[choice.value];
+    if (groups.some(function (g) { return g.id === current; })) choice.value = current;
+    var group = groups.find(function (g) { return g.id === choice.value; });
+    var keys = group ? group.variants : [];
+    versions.parentElement.hidden = keys.length < 2;
+    versions.innerHTML = keys.map(function (key,i) {
+      return '<option value="' + esc(key) + '">' + esc("Version " + (i+1) + " · " +
+        new Date(entries[key].savedAt).toLocaleString()) + '</option>';
+    }).join("");
+    if (keys.includes(version)) versions.value = version;
+    var r = entries[versions.value];
     if (!r) { $("weekHistoryBody").textContent = "No weekly reviews saved yet."; return; }
     var items = r.items.filter(function (x) { return x && Array.isArray(x.goals) && Array.isArray(x.remaining); });
     var targets = items.filter(function (x) { return x.rank; }).sort(function (a,b) { return a.rank-b.rank; });
@@ -2002,10 +2186,9 @@
   }
   function renderMeta() {
     renderWeekHistory();
-    $("weekInput").value = meta.weekOf || "";
-    $("eowDone").value = meta.eowDone || "";
-    $("eowCarry").value = meta.eowCarry || "";
-    $("eowNotes").value = meta.eowNotes || "";
+    var value = selectedWeek();
+    if ($("weekInput").value !== value) $("weekInput").value = value;
+    renderWeekDraft();
   }
 
   /* ============================================================
@@ -2497,10 +2680,8 @@
     else if (a === "notes") { patch(key, { notes: e.target.value }); sizeNotes(e.target); }
     else if (a === "rename") renameItem(key, e.target.value);
     else if (a === "links") { var itk = itemById(key); if (itk) { itk.links = parseLinksText(e.target.value); saveInv(); renderHome(); } }
-    else if (a === "week") { meta.weekOf = e.target.value; save(); cloudPushBoard(); }
-    else if (a === "eowDone") { meta.eowDone = e.target.value; save(); cloudPushBoard(); }
-    else if (a === "eowCarry") { meta.eowCarry = e.target.value; save(); cloudPushBoard(); }
-    else if (a === "eowNotes") { meta.eowNotes = e.target.value; save(); cloudPushBoard(); }
+    else if (a === "week") setSelectedWeek(e.target.value);
+    else if (a === "eowDone" || a === "eowCarry" || a === "eowNotes") editWeekDraft();
   });
   /* group changes apply on commit (change), not each keystroke, to avoid re-render churn */
   document.addEventListener("change", function (e) {
@@ -2564,10 +2745,10 @@
   function obKey() { var u = obUid(); return u && cloud && cloud.board ? "wf_outbox:" + u + ":" + cloud.board : null; }
   function obKeep(q) { return !OB_SKIP[q] && q !== "entry:" + TL_ITEM && q !== "entry:" + IB_ITEM; }
   function saveOutbox() {
-    var k = obKey(); if (!k) return;
+    var k = obKey(); if (!k) return false;
     var keep = {}; Object.keys(outbox).forEach(function (q) { if (obKeep(q)) keep[q] = outbox[q]; });
-    try { if (Object.keys(keep).length) localStorage.setItem(k, JSON.stringify(keep)); else localStorage.removeItem(k); }
-    catch (e) { OB_ERR = "this device couldn’t store unsent changes (" + ((e && e.name) || "storage") + ")"; }
+    try { if (Object.keys(keep).length) localStorage.setItem(k, JSON.stringify(keep)); else localStorage.removeItem(k); return true; }
+    catch (e) { OB_ERR = "this device couldn’t store unsent changes (" + ((e && e.name) || "storage") + ")"; return false; }
   }
   function loadOutbox() {
     var k = obKey(); if (!k) return;
@@ -2658,7 +2839,12 @@
     try { c = JSON.parse(localStorage.getItem(k) || "null"); } catch (e) {}
     try { h = JSON.parse(localStorage.getItem(hk) || "null"); } catch (e) {}
     HELD = (h && typeof h === "object") ? h : {};
-    if (!c || c.v !== 1) { if (heldCount()) { applyHeld(); applyOutboxLocal(); return true; } return false; }
+    if (!c || c.v !== 1) {
+      if (heldCount() || Object.keys(outbox).some(function (key) { return key.startsWith("entry:" + WEEK_PREFIX); })) {
+        applyHeld(); applyOutboxLocal(); return true;
+      }
+      return false;
+    }
     var ce = c.entries || {};
     CONF.inv = deep(c.inv); CONF.tl = ce[TL_ITEM] ? deep(ce[TL_ITEM]) : null; CONF.ib = ce[IB_ITEM] ? deep(ce[IB_ITEM]) : null; CONF.meta = deep(c.meta || {}); CONF.t = deep(Array.isArray(c.t) ? c.t : []);
     state.apps = (c.inv && c.inv.apps) || []; state.study = (c.inv && c.inv.study) || []; state.office = (c.inv && c.inv.office) || []; rebuildIndex(); invTs = c.invTs || "";
@@ -2748,7 +2934,11 @@
     if (!sb || !session || !navigator.onLine) return;
     var exp = (session.expires_at || 0) * 1000;
     if (force && Date.now() - FA_T < 60000) force = false;   // a forced refresh at most once a minute
-    if (force || (exp && exp < Date.now() + 60000)) { FA_T = Date.now(); try { var r = await sb.auth.refreshSession(); if (r && r.data && r.data.session) session = r.data.session; } catch (e) {} }
+    if (force || (exp && exp < Date.now() + 60000)) {
+      FA_T = Date.now(); var scope = boardScope, owner = session.user.id;
+      try { var r = await sb.auth.refreshSession(); if (scope === boardScope && session && session.user.id === owner &&
+        r && r.data && r.data.session && r.data.session.user.id === owner) session = r.data.session; } catch (e) {}
+    }
   }
   function syncNow() { return freshAuth().then(function () { if (!syncReady()) return; flushOutbox(); cloudPullInventory(false); cloudPullEntries(); cloudPullGroups(); }); }
 
@@ -2990,8 +3180,9 @@
   async function flushOutbox() {
     if (!syncReady() || flushing) return;
     flushing = true;
-    var uidv = session.user.id, keys = Object.keys(outbox);
+    var uidv = session.user.id, keys = Object.keys(outbox), scope = boardScope;
     for (var i = 0; i < keys.length; i++) {
+      if (scope !== boardScope) return;
       var op = outbox[keys[i]];
       if (!op || (keys[i] === "entry:" + BOARD_ITEM && !boardPulled) || (keys[i] === "inv" && !invPulled)) continue;   // v104 (R1): a whole-document write never goes up before its first pull
       if (STALE) continue;   // hold every queued write until this client updates
@@ -3002,14 +3193,31 @@
       try {
         var r;
         if (op.method === "delete") r = await sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match));
-        else r = await sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), { onConflict: op.onConflict });
+        else r = await sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), {
+          onConflict: op.onConflict, ignoreDuplicates: op.method === "week-insert"
+        });
+        if (scope !== boardScope) return;
         if (r.error) throw r.error;
+        if (op.method === "week-insert") {
+          // Insert-only: even a lost response followed by replay cannot replace
+          // the first capture. Confirm the stored content before dequeuing.
+          var confirmation = await sb.from(op.table).select("payload").match({
+            user_id:uidv,board_id:op.row.board_id,item_key:op.row.item_key
+          }).maybeSingle();
+          if (scope !== boardScope) return;
+          if (confirmation.error) throw confirmation.error;
+          var stored = confirmation.data && confirmation.data.payload;
+          if (!isWeekReview(op.row.item_key,stored) || weekReviewSignature(stored) !== weekReviewSignature(op.row.payload)) {
+            throw new Error("Weekly review identity could not be confirmed; the local capture is kept.");
+          }
+          if (outbox[keys[i]] === op) { entries[op.row.item_key] = stored; weekRecent.set(op.row.item_key,stored); }
+        }
         if (outbox[keys[i]] === op) delete outbox[keys[i]];   // v104: a newer edit queued while this one was in flight stays queued
         if (keys[i] === "inv") { CONF.inv = { apps: deep(op.row.apps), study: deep(op.row.study), office: deep(op.row.office || []) }; if (!outbox.inv) heldClear("inv"); }   // v105: confirmed → it is the cloud copy now
         else if (keys[i] === "entry:" + TL_ITEM || keys[i] === "entry:" + IB_ITEM) { var hs2 = keys[i] === "entry:" + TL_ITEM ? "tl" : "ib"; CONF[hs2] = deep(op.row.payload); if (!outbox[keys[i]]) heldClear(hs2); }
         else if (keys[i] === "entry:" + BOARD_ITEM) { CONF.meta = deep((op.row.payload && op.row.payload.meta) || {}); CONF.t = deep((op.row.payload && op.row.payload.targetOrder) || []); }
         saveOutbox(); OB_ERR = null;
-      } catch (e) { if (navigator.onLine) { OB_ERR = String((e && (e.message || e.code)) || "upload failed"); console.warn("[wf] upload failed (" + keys[i] + "): " + OB_ERR); } continue; }
+      } catch (e) { if (scope !== boardScope) return; if (navigator.onLine) { OB_ERR = String((e && (e.message || e.code)) || "upload failed"); console.warn("[wf] upload failed (" + keys[i] + "): " + OB_ERR); } continue; }
     }
     flushing = false; updateCloudStatus(); saveCache();
     if (recMigrating && !Object.keys(outbox).some(function (k) { return k.indexOf("entry:__v:") === 0 || k.indexOf("entry:__c:") === 0; })) {
@@ -3029,10 +3237,13 @@
   }
   async function cloudPullGroups() {
     if (!syncReady()) return;
+    var scope = boardScope, board = cloud.board;
     try {
-      var a = await sb.from("weekly_focus_groups").select("id,name,note,hue,ord,focus,archived_at,updated_at").eq("board_id", cloud.board);
+      var a = await sb.from("weekly_focus_groups").select("id,name,note,hue,ord,focus,archived_at,updated_at").eq("board_id", board);
+      if (scope !== boardScope) return;
       if (a.error) throw a.error;
-      var b = await sb.from("weekly_focus_group_apps").select("item_key,group_id").eq("board_id", cloud.board);
+      var b = await sb.from("weekly_focus_group_apps").select("item_key,group_id").eq("board_id", board);
+      if (scope !== boardScope) return;
       if (b.error) throw b.error;
       var groups = a.data || [], map = {};
       (b.data || []).forEach(function (r) { (map[r.item_key] = map[r.item_key] || []).push(r.group_id); });
@@ -3071,12 +3282,14 @@
 
   async function cloudPullEntries() {
     if (!syncReady()) return;
+    var scope = boardScope, board = cloud.board;
     try {
       /* v100: page through — PostgREST caps a select at 1000 rows, and past that the __board row (meta: chats,
          Vault, wishlist…) could be cut off, leaving meta empty and the next edit overwriting it in the cloud. */
       var rows = [], from = 0, PAGE = 1000;
       for (;;) {
-        var r = await sb.from("weekly_focus_entries").select("item_key,payload").eq("board_id", cloud.board).order("item_key").range(from, from + PAGE - 1);
+        var r = await sb.from("weekly_focus_entries").select("item_key,payload").eq("board_id", board).order("item_key").range(from, from + PAGE - 1);
+        if (scope !== boardScope) return;
         if (r.error) throw r.error;
         var pg = r.data || []; rows = rows.concat(pg);
         if (pg.length < PAGE) break;
@@ -3087,9 +3300,15 @@
       if (!rows.length && boardKnown("ent")) { emptyWarn("board"); updateCloudStatus(); return; }   // v106: was "seed the cloud from this device" \u2014 that re-uploaded every row over the cloud
       var map = {}, remoteSubsBy = {}; TASK_LOCKS = {};
       rows.forEach(function (row) { var p = row.payload || {}; map[row.item_key] = p; TASK_LOCKS[row.item_key] = TaskData.writeIssue(p); remoteSubsBy[row.item_key] = normSubs(p.subtasks); });
+      overlayRecentWeeks(map);
       var REM = {}; REM[TL_ITEM] = map[TL_ITEM] ? deep(map[TL_ITEM]) : null; REM[IB_ITEM] = map[IB_ITEM] ? deep(map[IB_ITEM]) : null;   // v105: the cloud copy, before local overlays
       Object.keys(outbox).forEach(function (qk) {                 // pending local writes win (scalars); subtasks merged below
-        if (qk.indexOf("entry:") === 0 && !TASK_LOCKS[outbox[qk].row.item_key] && outbox[qk].row.item_key !== BOARD_ITEM) map[outbox[qk].row.item_key] = outbox[qk].row.payload;   // v104: the board row is merged per key below
+        if (qk.indexOf("entry:") === 0 && !TASK_LOCKS[outbox[qk].row.item_key] && outbox[qk].row.item_key !== BOARD_ITEM) {
+          var op = outbox[qk], key = op.row.item_key, remote = map[key];
+          // Prefer the first saved timestamp for an identical immutable capture.
+          if (!(op.method === "week-insert" && isWeekReview(key,remote) &&
+            weekReviewSignature(remote) === weekReviewSignature(op.row.payload))) map[key] = op.row.payload;
+        }   // v104: the board row is merged per key below
         if (qk.indexOf("del:") === 0 && !TASK_LOCKS[qk.slice(4)]) { delete map[qk.slice(4)]; delete remoteSubsBy[qk.slice(4)]; }
       });
       var recRows = {}, recLocal = { cvault: meta.cvault, cchats: meta.cchats }, recLegacy = {};   // v103
@@ -3152,8 +3371,10 @@
   }
   async function cloudPullInventory(force) {
     if (!syncReady()) return false;
+    var scope = boardScope, board = cloud.board;
     try {
-      var r = await sb.from("weekly_focus_inventory").select("apps,study,office,updated_at").eq("board_id", cloud.board).limit(1);
+      var r = await sb.from("weekly_focus_inventory").select("apps,study,office,updated_at").eq("board_id", board).limit(1);
+      if (scope !== boardScope) return false;
       if (r.error) throw r.error;
       if (!(r.data || []).length && boardKnown("inv")) { emptyWarn("app list"); return false; }
       if ((r.data || []).length && (((r.data[0].apps || []).length) || ((r.data[0].study || []).length))) SEEN.inv = true;   // v106   // v106: never merge unsent edits against an untrusted empty list
@@ -3906,6 +4127,8 @@
      boards AND on sign-out / account change — otherwise the old account's data (incl. meta.cvault)
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
+    boardScope++; flushing = false;
+    weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false;
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
     treeOpen.clear(); TASK_LOCKS = {}; entries = {}; targetOrder = []; meta = {}; detailOpen = {}; outbox = {}; invTs = ""; invPulled = false; firstPull = true; boardU = 0; lastCloudSig = ""; boardPulled = false; boardDirty = false; REC_SIG = {}; recMigrating = false; TRASH = {}; HELD = {}; CONF = { inv: null, tl: null, ib: null, meta: null, t: null }; localLoaded = false; STALE = false; SEEN = { ent: false, inv: false };   // v105 / v106
   }
@@ -6143,6 +6366,11 @@
     });
     $("saveWeekProgress").addEventListener("click", saveWeeklyReview);
     $("weekHistoryChoice").addEventListener("change", function () { renderWeekHistory(); });
+    $("weekHistoryVersion").addEventListener("change", function () { renderWeekHistory(); });
+    $("weekDraftChoice").addEventListener("change", function () {
+      var week = canonicalWeek(selectedWeek());
+      if (week && weekEditorAvailable()) { weekDraftSelections.set(week,this.value); renderWeekDraft(); }
+    });
     if (window.WFStartup) window.WFStartup.step("Preparing the Sphere");
     setTimeout(releaseHolds, 3000); setInterval(releaseHolds, 30000);   // 24h holds
     wireDisclosure("appsBacklogHead", "appsBacklogWrap");
