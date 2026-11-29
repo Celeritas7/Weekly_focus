@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v179", BUILD_N = 179;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v180", BUILD_N = 180;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -77,14 +77,14 @@
   var previewSync = null; // Installed only by the isolated, seeded test app.
   function patch(k, p) {
     if (previewSync) { toast("The sync preview supports checklist completion only."); return false; }
-    var next = Object.assign({}, entries[k], p), issue = taskWriteIssue(k, next);
+    var previous = entries[k] || null, next = Object.assign({}, previous, p), issue = taskWriteIssue(k, next);
     if (STALE || issue) { toast(issue || "Update Weekly Focus before editing this newer board."); return false; }
     if (Object.prototype.hasOwnProperty.call(p, "subtasks")) {
       var result = TaskEngine.transition((entries[k] || {}).subtasks || [], p.subtasks, { now: Date.now() });
       if (!result.ok) { toast(result.reason); return false; }
       next.subtasks = result.items;
     }
-    entries[k] = next; save(); cloudPushEntry(k, entries[k]); return true;
+    entries[k] = next; save(); cloudPushEntry(k, entries[k], previous); return true;
   }
 
   /* ---------------- inventory (in-app, Supabase-backed) ---------------- */
@@ -159,8 +159,9 @@
     var issue = taskWriteIssue(id); if (STALE || issue) { toast(issue || "Update Weekly Focus before deleting from this newer board."); return; }
     var arr = arrFor(kindOf(id)), i = arr.findIndex(function (x) { return x.id === id; });
     if (i >= 0) arr.splice(i, 1);
+    var previous = entries[id] || null;
     rebuildIndex(); removeTarget(id); delete entries[id]; delete detailOpen[id];
-    save(); saveInv(); cloudDeleteEntry(id); renderAll();
+    save(); saveInv(); cloudDeleteEntry(id, previous); renderAll();
   }
 
   /* ---------------- model accessors ---------------- */
@@ -3326,7 +3327,7 @@
     (local || []).forEach(function (x) { var k = x && x.id != null ? "i:" + x.id : "j:" + JSON.stringify(x); if (!seen[k]) { out.push(x); seen[k] = 1; } });
     return out;
   }
-  function cloudPushEntry(key, payload) {
+  function cloudPushEntry(key, payload, previous, automatic) {
     if (!cloudConfigured()) return;
     var taskIssue = taskWriteIssue(key, payload);
     if (taskIssue) { OB_ERR = taskIssue; return; }
@@ -3339,13 +3340,17 @@
       heldSet(hs, payload, CONF[hs]);   // v105: survives a reload until the upload is confirmed (the outbox never stores these)
     }
     if (rmItemKey(key)) rmSoon();
-    queue("entry:" + key, { table: "weekly_focus_entries", onConflict: "user_id,board_id,item_key", row: { board_id: cloud.board, item_key: key, payload: payload, updated_at: nowISO() } });
+    var op = { table: "weekly_focus_entries", onConflict: "user_id,board_id,item_key", row: { board_id: cloud.board, item_key: key, payload: payload, updated_at: nowISO() } };
+    if (rmItemKey(key)) taskQueueIntent(op,key,previous,automatic);
+    queue("entry:" + key, op);
   }
-  function cloudDeleteEntry(key) {
+  function cloudDeleteEntry(key, previous) {
     if (!cloudConfigured()) return;
     if (taskWriteIssue(key)) { OB_ERR = taskWriteIssue(key); return; }
+    var op = { method: "delete", table: "weekly_focus_entries", match: { board_id: cloud.board, item_key: key } };
+    if (rmItemKey(key)) taskQueueIntent(op,key,previous,false);
     delete outbox["entry:" + key];                    // drop any pending upsert for it
-    queue("del:" + key, { method: "delete", table: "weekly_focus_entries", match: { board_id: cloud.board, item_key: key } });
+    queue("del:" + key, op);
   }
   /* v100: never push the __board row before it has been pulled — an empty in-memory meta would overwrite
      chats, Vault, wishlist etc. in the cloud. The edit is held and pushed right after the first pull. */
@@ -3469,8 +3474,13 @@
         OB_ERR="A weekly record has a newer or conflicting confirmed version. Pending draft kept for recovery."; continue;
       }
       try {
-        var r;
-        if (op.method === "delete") r = await sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match));
+        var r, taskKey = op.table === "weekly_focus_entries" && (op.row || op.match).item_key;
+        if (taskKey && /^(app|study|office):/.test(taskKey) && rmItemKey(taskKey)) {
+          var confirmed = await taskLocalWrite(op,keys[i]);
+          if (scope !== boardScope) return;
+          taskLocalConfirmed(taskKey,op,confirmed);
+          r = {error:null};
+        } else if (op.method === "delete") r = await sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match));
         else r = await sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), {
           onConflict: op.onConflict, ignoreDuplicates: op.method === "week-insert"
         });
@@ -3644,10 +3654,14 @@
         // Keep the raw payload and unsent outbox intact; never normalize-and-write an
         // ambiguous or newer task format merely because this device pulled it.
         if (taskWriteIssue(k, map[k])) return;
+        var remoteBase = map[k], coordinated = /^(app|study|office):/.test(k) && rmItemKey(k);
+        // Do not turn a pending snapshot or a pre-completion cache into a new
+        // implicit task intent. Explicit changes are rebased by the writer.
+        if (coordinated && (rmPending(k) || remoteBase[RM_MARKERS] || (entries[k] || {})[RM_MARKERS])) return;
         var remoteSubs = remoteSubsBy[k] || [];
         var merged = mergeSubs(remoteSubs, normSubs((entries[k] || {}).subtasks));
         map[k] = Object.assign({}, map[k], { subtasks: merged });
-        if (subsDiffer(remoteSubs, merged)) cloudPushEntry(k, map[k]);   // converge server; gate prevents push storms
+        if (subsDiffer(remoteSubs, merged)) cloudPushEntry(k, map[k], remoteBase, true);   // legacy convergence requires an unchanged baseline
       });
       entries = map; save();
       SNAP.tl = map[TL_ITEM] ? deep(map[TL_ITEM]) : SNAP.tl; SNAP.ib = map[IB_ITEM] ? deep(map[IB_ITEM]) : SNAP.ib;   // v102
@@ -4188,6 +4202,151 @@
     return Array.from(new Uint8Array(digest),function (b) { return b.toString(16).padStart(2,"0"); }).join("");
   }
   function rmPending(key) { return !!(outbox["entry:"+key] || outbox["del:"+key]); }
+
+  /* R1D: ordinary flat-task writes carry the snapshot the user actually edited.
+     Never replace a row merely because a newer local clock or queued snapshot
+     exists. Both writers use the existing owner/board PK and exact JSONB CAS. */
+  function taskHasBase(op) { return Object.prototype.hasOwnProperty.call(op,"taskBase"); }
+  function taskQueueIntent(op,key,previous,automatic) {
+    var pending = outbox["entry:"+key] || outbox["del:"+key];
+    op.taskOwner = pending ? pending.taskOwner || obUid() : obUid();
+    if (pending) {
+      if (taskHasBase(pending)) op.taskBase = deep(pending.taskBase);
+      if (pending.taskAuto) op.taskAuto = true;
+    } else if (previous !== undefined) {
+      op.taskBase = deep(previous);
+      if (automatic) op.taskAuto = true;
+    }
+  }
+  function taskConflict() { throw new Error("Task changed in cloud; pending local edit kept for review."); }
+  function taskFields(base,local,remote,raw,skip) {
+    var next = Object.assign(Object.create(null),raw);
+    new Set(Object.keys(base).concat(Object.keys(local))).forEach(function (field) {
+      if (skip.includes(field) || rmSame(base[field],local[field])) return;
+      if (!rmSame(base[field],remote[field]) && !rmSame(local[field],remote[field])) taskConflict();
+      if (Object.prototype.hasOwnProperty.call(local,field)) next[field]=deep(local[field]);
+      else delete next[field];
+    });
+    return next;
+  }
+  function taskComparable(payload) {
+    return payload && Object.assign({},payload,{subtasks:normSubs(payload.subtasks)});
+  }
+  function taskRebase(base,local,remote) {
+    if (!base || !remote || !local) taskConflict();
+    if ([base,local,remote].some(function (p) { return TaskData.writeIssue(p); })) taskConflict();
+    var next = taskFields(base,local,remote,remote,["subtasks",RM_MARKERS]);
+    // Compare normalized values (legacy defaults are not user changes), but
+    // start from raw remote records so untouched extensions/history survive.
+    var bn=normSubs(base.subtasks), ln=normSubs(local.subtasks), rn=normSubs(remote.subtasks);
+    var index=function (list) { return new Map(list.map(function (s) { return [String(s.id),s]; })); };
+    var B=index(bn), L=index(ln), R=index(rn);
+    var raw=new Map((remote.subtasks || []).map(function (s) { return [String(s.id || TaskData.legacyId(s.t)),s]; }));
+    if (bn.some(function (s) { return !L.has(String(s.id)); })) taskConflict(); // keep tombstones
+    ln.forEach(function (l) {
+      var id=String(l.id), b=B.get(id), c=R.get(id);
+      if (!b) {
+        if (c && !rmSame(l,c)) taskConflict();
+        if (!c) raw.set(id,deep(l));
+        return;
+      }
+      if (rmSame(b,l)) return;
+      if (!c) taskConflict();
+      var merged=taskFields(b,l,c,raw.get(id),["u"]);
+      if (l.u !== b.u) merged.u=Math.max(Number(c.u)||0,Number(l.u)||0);
+      raw.set(id,merged);
+    });
+    var ids=function (list) { return list.map(function (s) { return String(s.id); }); };
+    var common=function (list) { return ids(list).filter(function (id) { return B.has(id) && L.has(id) && R.has(id); }); };
+    var bo=common(bn), lo=common(ln), ro=common(rn);
+    var reordered=!rmSame(bo,lo);
+    if (reordered && !rmSame(bo,ro) && !rmSame(lo,ro)) taskConflict();
+    var order=reordered ? ids(ln).concat(ids(rn)) : ids(rn).concat(ids(ln));
+    if (!rmSame(bn,ln)) next.subtasks=Array.from(new Set(order)).filter(function (id) { return raw.has(id); }).map(function (id) { return raw.get(id); });
+    if (TaskData.writeIssue(next) || !TaskEngine.transition(rn,normSubs(next.subtasks),{now:Date.now()}).ok) taskConflict();
+    return next;
+  }
+  function taskFencePulls() { entryReadApplied=++entryReadStarted; }
+  async function taskLocalWrite(op,qkey) {
+    var ctx=rmScope(), address=op.row || op.match, key=address.item_key;
+    if (!ctx || ctx.board!==address.board_id || (address.user_id!=null && address.user_id!==ctx.owner) ||
+        (op.taskOwner!=null && op.taskOwner!==ctx.owner)) throw new Error("Task operation belongs to another account or board; kept unsent.");
+    var remote=await rmRead(ctx,key);
+    function ready() {
+      rmAssertScope(ctx);
+      if (STALE || outbox[qkey]!==op) throw new Error("Task edit superseded or update required; kept unsent.");
+    }
+    ready();
+    var current=remote && remote.payload, desired=op.row && op.row.payload;
+    if (TaskData.writeIssue(current) || TaskData.writeIssue(desired)) taskConflict();
+    if (op.method==="delete") {
+      if (!remote) return null;
+      if (!taskHasBase(op) || !rmSame(taskComparable(op.taskBase),taskComparable(current))) taskConflict();
+      // Deletion is explicit, but cannot remove the only evidence of an
+      // applied Roadmap request before its separate receipt is confirmed.
+      var markers=current[RM_MARKERS] || {};
+      for (var seq of Object.keys(markers)) {
+        var m=markers[seq], row=await rmRead(ctx,RM_JOURNAL+seq+":receipt");
+        if (!m || !m.intent || m.intent.seq!==seq || !row) taskConflict();
+        var receipt=rmJournal(row,m.intent,"receipt");
+        if (!rmValidReceipt(receipt) || !rmSame(receipt.reply,m.reply)) taskConflict();
+      }
+      ready();
+      var deleted=await rmQuery(ctx,ctx.client.from(op.table).delete().match(rmAddress(ctx,key))
+        .eq("updated_at",remote.updated_at).eq("payload",JSON.stringify(current)).select("item_key").maybeSingle());
+      rmAssertScope(ctx);
+      if (deleted.error || !deleted.data || deleted.data.item_key!==key) taskConflict();
+      return null;
+    }
+    if (remote && rmSame(current,desired)) return current; // lost response / no-op
+    if (!taskHasBase(op)) throw new Error("Older queued task snapshot has no edit baseline; kept for recovery.");
+    var next;
+    if (!remote) {
+      if (op.taskBase!==null || desired[RM_MARKERS]) taskConflict();
+      next=deep(desired);
+      ready();
+      var inserted=await rmQuery(ctx,ctx.client.from(op.table).upsert(
+        Object.assign(rmAddress(ctx,key),{payload:next,updated_at:nowISO()}),
+        {onConflict:"user_id,board_id,item_key",ignoreDuplicates:true}));
+      rmAssertScope(ctx);
+      if (inserted.error) throw inserted.error;
+      var stored=await rmRead(ctx,key);
+      if (!stored || !rmSame(stored.payload,next)) taskConflict();
+      return stored.payload;
+    }
+    if (!op.taskBase) taskConflict();
+    if (op.taskAuto) {
+      // Automatic legacy convergence is not an observed user edit. Never
+      // rebase it across a changed row or a Roadmap marker.
+      if (!rmSame(op.taskBase,current) || current[RM_MARKERS] || desired[RM_MARKERS]) taskConflict();
+      next=desired;
+    } else next=taskRebase(op.taskBase,desired,current);
+    if (rmSame(next,current)) return current;
+    ready();
+    var result=await rmQuery(ctx,ctx.client.from(op.table).update({payload:next,updated_at:nowISO()})
+      .match(rmAddress(ctx,key)).eq("updated_at",remote.updated_at)
+      .eq("payload",JSON.stringify(current)).select("payload,updated_at").maybeSingle());
+    rmAssertScope(ctx);
+    if (result.error) throw result.error;
+    if (!result.data || !rmSame(result.data.payload,next)) taskConflict();
+    return result.data.payload;
+  }
+  function taskLocalConfirmed(key,op,payload) {
+    taskFencePulls();
+    var latest=outbox["entry:"+key] || outbox["del:"+key];
+    if (latest && latest!==op) {
+      // Edits made while the request was in flight are relative to the
+      // submitted local snapshot, not to remote fields the user never saw.
+      if (op.row && taskHasBase(latest)) {
+        latest.taskBase=deep(op.row.payload);
+        delete latest.taskAuto;
+      }
+      return;
+    }
+    if (payload===null) delete entries[key];
+    else entries[key]=deep(payload);
+  }
+
   function rmPlan(payload,intent,at) {
     if (!payload) return {outcome:"unknown"};
     var issue = TaskData.writeIssue(payload);
@@ -4324,6 +4483,7 @@
         // A competing delivery may have won the conditional update.
         return rmDefer("Roadmap task commit not confirmed; retry will check durable evidence");
       }
+      taskFencePulls(); // reject pulls started before the confirmed conditional write
       var answer = await rmFinish(ctx,intent,claim);
       // Only refresh the UI from the committed response if no local edit or
       // newer pull intervened. Existing pending work stays untouched.
@@ -4524,7 +4684,7 @@
     var at = ids.length;
     if (beforeId && itemById(beforeId) && (!VIEW_GROUPED || itemById(beforeId).group === grp)) { var bi = ids.indexOf(beforeId); if (bi >= 0) at = bi; }
     ids.splice(at, 0, dragId);
-    ids.forEach(function (id, i) { entries[id] = Object.assign({}, entries[id], { ord: i }); cloudPushEntry(id, entries[id]); });
+    ids.forEach(function (id, i) { patch(id, { ord: i }); });
     save();
   }
 
@@ -4605,7 +4765,7 @@
       if (!dragEl) return;
       dragEl.classList.remove("dragging"); dragEl = null;
       var ids = Array.prototype.map.call(host.querySelectorAll(".sp-tile[data-key]"), function (n) { return n.getAttribute("data-key"); });
-      ids.forEach(function (id, i) { entries[id] = Object.assign({}, entries[id], { spord: i }); cloudPushEntry(id, entries[id]); });
+      ids.forEach(function (id, i) { patch(id, { spord: i }); });
       save(); renderSpecial();
     }
     host.addEventListener("pointerup", endSpDrag);
