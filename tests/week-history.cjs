@@ -9,7 +9,7 @@ const part = (start,end) => source.slice(source.indexOf(start),source.indexOf(en
 const plain = value => JSON.parse(JSON.stringify(value));
 function context(storage=new Map()) {
   const c = {TaskData,crypto:webcrypto,TextEncoder,Map,Set,entries:{},outbox:{},console:{warn(){}},
-    window:{},session:{user:{id:"owner"}},cloud:{board:"board"},boardScope:0,meta:{},HELD:{},
+    window:{},session:{user:{id:"owner"},access_token:"token-owner"},cloud:{board:"board"},boardScope:0,meta:{},HELD:{},
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))},storage,saveHeld(){},toast(){},
     signedIn:()=>true,offlineKnown:()=>false,storedUid:()=>null,obUid:()=>c.session.user.id,
     syncReady:()=>true,flushing:false,STALE:false,boardPulled:true,invPulled:true,
@@ -224,19 +224,37 @@ function pullContext(){
   vm.runInContext(part("  async function cloudPullEntries()","  async function cloudPullInventory("),c);
   return c;
 }
+// Match the SDK builder: range returns the query, not a Promise. The
+// pinned Authorization header can be attached before awaiting the response.
+function countedWeekPull(response){
+  return {from(table){
+    assert.equal(table,"weekly_focus_entries");const filters={};let header=null;
+    const q={
+      select(columns,opts){assert.equal(columns,"user_id,board_id,item_key,payload");assert.equal(opts.count,"exact");return q;},
+      eq(k,v){filters[k]=v;return q;},
+      order(k,opts){assert.equal(k,"item_key");assert.equal(opts.ascending,true);return q;},
+      range(from,to){assert.equal(from,0);assert.equal(to,499);return q;},
+      setHeader(k,v){assert.equal(k,"Authorization");header=v;return q;},
+      then(resolve,reject){
+        assert.deepEqual(filters,{user_id:"owner",board_id:"board"});assert.equal(header,"Bearer token-owner");
+        return Promise.resolve().then(response).then(resolve,reject);
+      }
+    };return q;
+  }};
+}
 test("real paged pull ignores delayed older response after newer refresh applies",async()=>{
   const c=pullContext();let release,started,call=0;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
-  const older={item_key:draftKey,payload:draft(2,"old response")},newer={item_key:draftKey,payload:draft(3,"new response")};
-  c.sb={from(){return {select(){return this},eq(){return this},order(){return this},range(){if(++call===1){started();return gate;}return Promise.resolve({data:[newer],error:null})}}}};
+  const older={user_id:"owner",board_id:"board",item_key:draftKey,payload:draft(2,"old response")},newer={user_id:"owner",board_id:"board",item_key:draftKey,payload:draft(3,"new response")};
+  c.sb=countedWeekPull(()=>{if(++call===1){started();return gate;}return {data:[newer],count:1,error:null};});
   const delayed=c.cloudPullEntries();await hit;await c.cloudPullEntries();
   assert.equal(c.entries[draftKey].revision,3);assert.equal(c.entryReadApplied,2);
-  release({data:[older],error:null});await delayed;
+  release({data:[older],count:1,error:null});await delayed;
   assert.equal(c.entries[draftKey].revision,3);assert.equal(c.entryReadApplied,2);
 });
 test("real pull leaves earlier completed result usable when newer read fails",async()=>{
   const c=pullContext();let release,started,call=0;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
-  c.sb={from(){return {select(){return this},eq(){return this},order(){return this},range(){if(++call===1){started();return gate;}return Promise.resolve({error:Error("offline")})}}}};
+  c.sb=countedWeekPull(()=>{if(++call===1){started();return gate;}return {error:Error("offline")};});
   const delayed=c.cloudPullEntries();await hit;await c.cloudPullEntries();
-  release({data:[{item_key:draftKey,payload:draft(2,"valid")}],error:null});await delayed;
+  release({data:[{user_id:"owner",board_id:"board",item_key:draftKey,payload:draft(2,"valid")}],count:1,error:null});await delayed;
   assert.equal(c.entries[draftKey].notes,"valid");assert.equal(c.entryReadApplied,1);
 });

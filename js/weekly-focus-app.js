@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v188", BUILD_N = 188;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v189", BUILD_N = 189;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -3682,21 +3682,55 @@
   }
 
   async function cloudPullEntries() {
-    if (!syncReady() || boardWriteFlight) return; // do not merge a board read into an active board write
-    var scope = boardScope, board = cloud.board, read = ++entryReadStarted;
+    if (!syncReady() || boardWriteFlight) return false;
+    var ctx=rmScope(); if (!ctx) return false;
+    var read=++entryReadStarted, rows=[], seen=new Set(), total=null, PAGE=500;
+    function current() {
+      return rmCurrent(ctx) && !boardWriteFlight && read>=entryReadApplied;
+    }
+    // R3C: the scoped PK is (user_id, board_id, item_key). Count the
+    // complete filtered relation; a short page is not proof of absence.
+    // Accumulate only temporary rows until the exact total is verified.
+    var readIssue="Board refresh incomplete; previous local data kept.";
     try {
-      /* v100: page through — PostgREST caps a select at 1000 rows, and past that the __board row (meta: chats,
-         Vault, wishlist…) could be cut off, leaving meta empty and the next edit overwriting it in the cloud. */
-      var rows = [], from = 0, PAGE = 1000;
-      for (;;) {
-        var r = await sb.from("weekly_focus_entries").select("item_key,payload").eq("board_id", board).order("item_key").range(from, from + PAGE - 1);
-        if (scope !== boardScope || read<entryReadApplied) return;
-        if (r.error) throw r.error;
-        var pg = r.data || []; rows = rows.concat(pg);
-        if (pg.length < PAGE) break;
-        from += PAGE;
+      while (current()) {
+        var page=await rmQuery(ctx,ctx.client.from("weekly_focus_entries")
+          .select("user_id,board_id,item_key,payload",{count:"exact"})
+          .eq("user_id",ctx.owner).eq("board_id",ctx.board)
+          .order("item_key",{ascending:true}).range(rows.length,rows.length+PAGE-1));
+        if (!current()) return false;
+        if (!page || page.error) throw (page && page.error) || new Error("Missing board page");
+        if (!Array.isArray(page.data) || !Number.isSafeInteger(page.count) || page.count<0)
+          throw new Error("Unverified board row count");
+        if (total===null) total=page.count;
+        if (page.count!==total || page.data.length>PAGE || rows.length+page.data.length>total)
+          throw new Error("Board result changed during pagination");
+        for (var row of page.data) {
+          if (!taskObject(row) || row.user_id!==ctx.owner || row.board_id!==ctx.board ||
+              typeof row.item_key!=="string" || !row.item_key ||
+              Object.prototype.hasOwnProperty.call(Object.prototype,row.item_key) ||
+              !taskObject(row.payload))
+            throw new Error("Invalid board row or scope");
+          if (seen.has(row.item_key)) throw new Error("Repeated board row during pagination");
+          seen.add(row.item_key); rows.push(row);
+        }
+        if (rows.length===total) break;
+        if (!page.data.length) throw new Error("Incomplete board page");
       }
-      if (scope !== boardScope || read<entryReadApplied) return;
+      if (!current()) return false;
+    } catch(e) {
+      if (current()) {
+        OB_ERR=readIssue;
+        console.warn("[wf] board refresh held; incomplete or unverified pages",e && e.message);
+        updateCloudStatus();
+      }
+      return false;
+    }
+    try {
+      // Even an exact empty response is suspicious for a known board.
+      // A checkpoint-only cold open may not yet have a complete cache.
+      if (!rows.length && (boardKnown("ent") || Object.keys(taskReadConfirmed()).length ||
+          boardReadConfirmed())) { emptyWarn("board"); updateCloudStatus(); return false; }
       // A reconnect can reload a durable queue whose successful dequeue
       // was interrupted. Repair that transition before re-identifying it
       // as a pending edit in the cloud merge.
@@ -3704,15 +3738,14 @@
         try { boardRestoreConfirmed(); }
         catch(e) { OB_ERR="Board confirmation recovery held; previous view kept."; updateCloudStatus(); return; }
       }
-      if (rows.length >= PAGE) console.info("[wf] pulled " + rows.length + " entry rows (paged)");
-      if (rows.length) SEEN.ent = true;   // v106
-      if (!rows.length && boardKnown("ent")) { emptyWarn("board"); updateCloudStatus(); return; }   // v106: was "seed the cloud from this device" \u2014 that re-uploaded every row over the cloud
+      if (rows.length >= PAGE) console.info("[wf] pulled " + rows.length + " verified entry rows (paged)");
+      if (rows.length) SEEN.ent = true;
       var map = {}, remoteSubsBy = {}; TASK_LOCKS = {};
       rows.forEach(function (row) {
         // C6 journal rows are immutable server evidence, not editable board
         // entries or part of the task merge/outbox/export lifecycle.
         if (row.item_key.startsWith(RM_JOURNAL)) return;
-        var p = row.payload || {}; map[row.item_key] = p; TASK_LOCKS[row.item_key] = TaskData.writeIssue(p); remoteSubsBy[row.item_key] = normSubs(p.subtasks);
+        var p = row.payload; map[row.item_key] = p; TASK_LOCKS[row.item_key] = TaskData.writeIssue(p); remoteSubsBy[row.item_key] = normSubs(p.subtasks);
       });
       // A complete, non-fenced read can supersede an earlier confirmation.
       // Save its raw task state before pending edits/deletes overlay the map.
@@ -3802,8 +3835,9 @@
         if (firstPull) { firstPull = false; ENTER = true; }
         syncRender();
       }
-      updateCloudStatus();
-    } catch (e) { updateCloudStatus(); }
+      if (OB_ERR===readIssue) OB_ERR=null;
+      updateCloudStatus(); return true;
+    } catch (e) { updateCloudStatus(); return false; }
   }
   async function cloudPullInventory(force) {
     if (!syncReady()) return false;
@@ -5267,8 +5301,12 @@
     $("cloudPull").onclick = function () {
       if (!syncReady()) { cloudSetStatus("Connect and sign in first \u2014 then Pull fetches your other device\u2019s data.", true); return; }
       cloudSetStatus("Pulling latest from the cloud\u2026");
-      cloudPullInventory(true).then(function (got) { return cloudPullEntries().then(function () { return got; }); }).then(function (got) {
-        cloudSetStatus(got ? "Up to date \u2014 inventory and tasks refreshed from the cloud." : "The cloud board is empty. Add apps/topics on any signed-in device and they\u2019ll appear here.", !got);
+      cloudPullInventory(true).then(function (got) {
+        return cloudPullEntries().then(function (boardGot) {
+          if (!boardGot) cloudSetStatus("Board refresh not completed — keeping this device’s board. Retry Pull.",true);
+          else if (!got) cloudSetStatus("Board entries refreshed; inventory was empty or could not be refreshed.",true);
+          else cloudSetStatus("Up to date — inventory and tasks refreshed from the cloud.",false);
+        });
       });
     };
     $("cloudSignOut").onclick = async function () {
