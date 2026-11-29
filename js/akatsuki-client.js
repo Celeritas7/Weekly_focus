@@ -24,6 +24,11 @@
   const isContract = (e) => /^AK1\d\d$/.test(e.code || '') || /unknown kind|does not declare|no route|missing required/.test(e.message || '');
   // R022 (WF v98 ask): refusals a retry can't fix — not signed in, RLS, expired JWT.  Thrown, never queued.
   const isRefused = (e) => /^(42501|PGRST301|PGRST302|401|403)$/.test(String(e.code || '')) || /permission denied|JWT|not authenticated|row-level security/i.test(e.message || '');
+  // One address lane per page, including a hub recreated after a scope change.
+  // Different payload hashes must not let an older task overtake a newer one.
+  const roadmapFlight = new Set();
+  const roadmapAccepted = r => !!(r && ['pending','skipped','closed'].includes(r.status) &&
+    (typeof r.seq === 'number' ? Number.isSafeInteger(r.seq) && r.seq > 0 : typeof r.seq === 'string' && /^[1-9]\d{0,18}$/.test(r.seq)));
 
   function Akatsuki(supabase, app, opts = {}) {
     if (!supabase || !app) throw new Error('Akatsuki(supabase, appId) — both required');
@@ -61,16 +66,28 @@
     const inFlight = new Set();
     async function ownedSend(ctx,row) {
       if (!valid(ctx)) throw scopeError();
-      const address = keyFor(ctx)+':'+row.p.idempotency_key;
-      if (inFlight.has(address)) return {status:'queued',code:'AK302'};
-      inFlight.add(address);
+      const roadmap = app==='wf' && row.p.to_app==='rm' && row.p.kind==='task.upsert';
+      const a = row.p.src_addr || {};
+      const address = keyFor(ctx)+':'+(roadmap ? JSON.stringify([row.p.to_app,row.p.kind,a.board_id,a.item_key,String(a.sub_id)]) : row.p.idempotency_key);
+      const lanes = roadmap ? roadmapFlight : inFlight;
+      if (lanes.has(address)) return {status:'queued',code:'AK302'};
+      lanes.add(address);
       try {
+        if (roadmap) {
+          // Mandatory for WF Roadmap traffic, including old scoped queue rows.
+          // A mixed cached bundle must hold work instead of bypassing this gate.
+          if (typeof opts.outboundValidate!=='function' || typeof opts.outboundAccepted!=='function') return {status:'queued',code:'AK302'};
+          const ready = await opts.outboundValidate(ctx,row.p);
+          if (!valid(ctx)) throw scopeError();
+          if (!ownedBox(ctx).some(x=>same(x,row)) || typeof ready!=='function' || ready()!==true) return {status:'queued',code:'AK302'};
+        }
         const rows = await rpc('akatsuki_publish',{p:row.p},ctx);
         const result = Array.isArray(rows) ? rows[0] : rows;
         if (!result || result.status==='queued') return {status:'queued',code:'AK302'};
+        if (roadmap && (!roadmapAccepted(result) || opts.outboundAccepted(ctx,row.p,result)!==true)) return {status:'queued',code:'AK302'};
         removeOwned(ctx,row);
         return result;
-      } finally { inFlight.delete(address); }
+      } finally { lanes.delete(address); }
     }
 
     async function rpc(fn, args, origin) {
