@@ -479,6 +479,7 @@ function durableLocalContext(db,storage=new Map(),scope={owner,board}) {
     state:{apps:[{id:"fixture",name:"Fixture"}],study:[],office:[]},meta:{},targetOrder:[],
     SNAP:{meta:{},t:[]},REC_SIG:{},TRASH:{},SEEN:{},TASK_LOCKS:{},APP_BUILD:182,invTs:"",WEEK_PREFIX:"__week:",
     weekConfirmed:new Map(),fgLoadLocal:()=>false,weekLoadSync(){},overlayRecentWeeks(){},
+    akPurchaseRepliesAvailable:()=>false,akRestorePurchaseReplies:()=>false, // no Cost receipts in this task fixture
     recKey:k=>k.startsWith("__v:")||k.startsWith("__c:"),rebuildIndex(){},
     setTimeout:()=>1,clearTimeout(){},console:{...console,info(){}},
     weekAcceptRemote(){},recoverLegacyWeekIntent:()=>true,boardKnown:()=>false,emptyWarn(){},
