@@ -217,6 +217,7 @@ function pullContext(){
   const c=context();Object.assign(c,{TASK_LOCKS:{},RM_JOURNAL:"__rm_request:",SEEN:{},SNAP:{},firstPull:false,boardU:0,
     TRASH:{},REC_SIG:{},boardDirty:false,OB_ERR:null,boardKnown:()=>false,emptyWarn(){},recKey:()=>false,
     normSubs:()=>[],mergeSubs:()=>[],subsDiffer:()=>false,recApply(){},recSync(){},save(){},heldClear(){},blobField:()=>"",
+    akRestorePurchaseReplies:()=>false, // Cost replay has its own shipped-path fixture
     // The production deep() tolerates undefined optional legacy metadata.
     deep:x=>x===undefined?undefined:plain(x),
     autoExport(){},setTimeout(){},$:()=>null,syncRender(){},boardSig:()=>"sig",lastCloudSig:"sig"});
