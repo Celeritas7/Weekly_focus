@@ -35,7 +35,9 @@ def serve(connect, port=0):
     shell = shell.replace('<script defer src="js/wf-detail-ui', '<script type="module" src="/pilot.mjs"></script>\n<script defer src="js/wf-detail-ui')
     toolbar = """<aside id="pilot-tools" style="position:fixed;bottom:0;left:0;z-index:2147483647;background:white;
         color:black;padding:.4rem;max-width:100%;border:1px solid #999;font:14px system-ui">
+        <style>[data-pilot-input-lock], #pilot-tools button:disabled, #pilot-tools input:disabled {opacity:.5;cursor:not-allowed}</style>
         <b>Sync preview</b> <output id="pilot-status" aria-live="polite">Connecting…</output>
+        <output id="pilot-input-status" aria-live="polite">Load the saved checklist before editing.</output>
         <label><input type="checkbox" id="pilot-offline">Pause sync</label>
         <button id="pilot-open">Open sample task</button><button id="pilot-refresh">Sync now</button>
         <button id="pilot-next" disabled>Start next checklist</button>
@@ -117,7 +119,69 @@ def check_pilot(connect, browser):
         def toggle(page):
             page.locator('#bsBody [data-act="subtoggle"]').first.click()
         parent = '#bsBody [data-sid="review"] [data-act="subtoggle"]'
-        assert devices[0][1].locator(parent).is_disabled()
+        leaf = '#bsBody [data-sid="leaf"] [data-act="subtoggle"]'
+        busy_message = "Synchronizing… editing is temporarily unavailable."
+        def outbox(page):
+            return page.evaluate("""() => {
+                const key = "wf_revision_outbox_v1:" + JSON.stringify([document.body.dataset.pilot,"pilot"]);
+                return JSON.parse(localStorage.getItem(key));
+            }""")
+        def hold_pull(page, start):
+            held=[]
+            page.route("**/pilot/entry", lambda route: held.append(route), times=1)
+            with page.expect_request("**/pilot/entry"):
+                start()
+            page.get_by_text(busy_message,exact=True).wait_for()
+            # Let Playwright deliver the intercepted route callback before release.
+            assert held, "expected an actually held entry request"
+            return held[0]
+        def assert_busy(page):
+            for selector in (leaf, "#pilot-weekly", "#pilot-next", "#pilot-refresh", "#pilot-offline"):
+                assert page.locator(selector).is_disabled(), selector
+            assert page.locator(parent).is_disabled()
+            # A native click on a disabled input must not change the view or queue.
+            before=outbox(page)
+            checked=page.locator("#pilot-weekly").is_checked()
+            page.locator(leaf).evaluate("button => button.click()")
+            page.locator("#pilot-weekly").evaluate("input => input.click()")
+            assert page.locator("#pilot-weekly").is_checked() == checked
+            assert outbox(page) == before
+        for _, page in devices:
+            assert page.locator(parent).is_disabled()
+            assert not page.locator(leaf).is_disabled()
+            assert not page.locator("#pilot-weekly").is_disabled()
+            panel=page.locator("#bsBody details").filter(has=page.get_by_text("Archive / restore tasks",exact=True))
+            panel.locator("summary").click()
+            archive=panel.locator('[data-archive-id="leaf"]')
+            assert not archive.is_disabled()
+            requests=[]
+            def count_entry(req):
+                if req.url.endswith("/pilot/entry"): requests.append(req.url)
+            page.on("request",count_entry)
+            held=hold_pull(page,lambda:page.locator("#pilot-refresh").click())
+            assert_busy(page)
+            assert archive.is_disabled()
+            archive.evaluate("button => button.click()")
+            assert not outbox(page)["operations"]
+            # Opening the card again rerenders task controls while sync is held.
+            page.locator("#pilot-open").click()
+            assert_busy(page)
+            # An online wake-up during the held request must schedule another
+            # complete pull/flush/pull pass rather than vanish into the busy flag.
+            page.evaluate("window.dispatchEvent(new Event('online'))")
+            held.continue_()
+            page.wait_for_function("document.querySelector('#pilot-input-status').textContent === ''")
+            page.get_by_text("Synced · revision 1",exact=True).wait_for()
+            assert len(requests) == 4, "coalesced wake-up must execute a second sync pass"
+            page.remove_listener("request",count_entry)
+            assert not outbox(page)["operations"]
+            assert not page.locator(leaf).is_disabled()
+            assert not page.locator("#pilot-weekly").is_disabled()
+            assert page.locator(parent).is_disabled()
+            assert " on" not in page.locator(leaf).get_attribute("class")
+            assert not page.locator("#pilot-weekly").is_checked()
+            # Normalize details disclosure state for the original archive tests.
+        print("PASS held sync disables checklist, schedule and archive controls; rerender and coalesced online wake-up")
         revision=1
         for local, remote in (devices,devices[::-1]):
             ctx,page=local
@@ -125,13 +189,30 @@ def check_pilot(connect, browser):
             ctx.set_offline(True)
             toggle(page)
             page.get_by_text("Edit saved on this device.",exact=True).wait_for()
+            page.get_by_text("An edit is saved on this device. Sync it before editing again.",exact=True).wait_for()
+            saved=outbox(page)["operations"]
+            assert len(saved)==1 and saved[0]["status"]=="pending" and saved[0]["base"]==revision
+            assert saved[0]["intent"]==dict(field="done",sub="leaf",value=True)
+            assert page.locator(leaf).is_disabled()
+            assert page.locator("#pilot-weekly").is_disabled()
             toggle(phone)
             phone.get_by_text(f"Synced · revision {revision+1}",exact=True).wait_for()
             toggle(phone)
             revision+=2
             phone.get_by_text(f"Synced · revision {revision}",exact=True).wait_for()
-            ctx.set_offline(False)
+            held=hold_pull(page,lambda:ctx.set_offline(False))
+            assert_busy(page)
+            assert outbox(page)["operations"]==saved, "held reconnect preserves operation ID, base and intent"
+            held.continue_()
             page.get_by_text("Review needed. Saved task: open. Your edit: complete.",exact=True).wait_for()
+            page.get_by_text("Review the pending conflict before making another edit.",exact=True).wait_for()
+            review=outbox(page)["operations"]
+            assert len(review)==1 and review[0]["status"]=="review"
+            for key in ("id","base","intent"):
+                assert review[0][key]==saved[0][key]
+            assert page.locator(leaf).is_disabled()
+            assert page.locator("#pilot-weekly").is_disabled()
+            assert not page.get_by_role("button",name="Keep saved task").is_disabled()
             assert " on" not in page.locator('#bsBody [data-act="subtoggle"]').first.get_attribute("class")
             if ctx == devices[1][0]:
                 page.get_by_role("button",name="Apply my edit").click()
@@ -196,7 +277,7 @@ def check_pilot(connect, browser):
         other.get_by_text(f"Synced · revision {revision+1}",exact=True).wait_for()
         assert not other.locator("#pilot-due").inner_text()
         for ctx,_ in devices: ctx.close()
-    print("PASS real Weekly Focus checklist: offline conflict and review in both directions")
+    print("PASS real Weekly Focus checklist: held reconnect preserves unsent revision and intent; offline conflict and review in both directions")
 
 
 def check_shared_writers(connect):
