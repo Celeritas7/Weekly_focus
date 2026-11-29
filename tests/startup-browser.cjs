@@ -44,6 +44,14 @@ async function fixture(mode,{width=390,missingEngine=false,slowDependency=false}
       {id:'a',parentId:'inner',t:'Check fare',done:true},{id:'b',parentId:'inner',t:'Check schedule'},
       {id:'old',parentId:'p',t:'Archived option',archived:true}
     ];
+    if(mode==='diagram'){
+      window.__WF_SEED.entries['app:fixture'].subtasks=[
+        {id:'p',t:'Batch 1 — Route planning',kind:'phase'},{id:'inner',parentId:'p',t:'Compare trains',kind:'batch'},
+        {id:'a',parentId:'inner',t:'Check fare',done:true},{id:'b',parentId:'inner',t:'Check schedule'},
+        {id:'review',parentId:'p',t:'Review 1',kind:'checkpoint'},
+        {id:'old',parentId:'p',t:'Archived option',archived:true}
+      ];
+    }
     window.__wfSb={auth:{onAuthStateChange(callback){window.__authEvent=callback},getSession(){
       if(mode==='pending')return new Promise(resolve=>{window.__resolveSession=resolve});
       return Promise.resolve({data:{session:mode==='signedout'?null:session}});
@@ -152,6 +160,52 @@ async function realFixture(cached=false,expired=false){
       assert.equal(await tree.getByText('Archived option').count(),0);
       await parent.click();
       assert.equal(await tree.getByText('Check schedule',{exact:true}).isVisible(),false);
+      await context.close();
+    }
+  });
+  await run('Arrow-style task diagram shows connected hierarchy, branch progress and zoom at phone and desktop widths',async()=>{
+    for(const width of [390,1280]){
+      const {context,page,errors}=await fixture('diagram',{width});
+      const before=await page.evaluate(()=>JSON.stringify(window.__WF_SEED.entries));
+      await page.locator('#sdGrid section[data-goal="g"] .sd-bub').click();
+      await page.getByRole('button',{name:'Open the full card to edit'}).click();
+      const launch=page.locator('#bsBody .wf-task-tree').getByRole('button',{name:'Tree diagram',exact:true});
+      await launch.click();
+      const dialog=page.locator('#taskDiagramDialog'),canvas=page.locator('#taskDiagramCanvas'),view=page.locator('#taskDiagramViewport');
+      await dialog.waitFor({state:'visible'});
+      assert.equal(await canvas.locator('.wf-diagram-node').count(),6);
+      assert.equal(await canvas.locator('.wf-diagram-edges path').count(),5);
+      assert.equal(await canvas.locator('.kind-checkpoint').count(),1);
+      assert.match(await canvas.locator('.kind-checkpoint').innerText(),/Review 1/);
+      assert.match(await page.locator('#taskDiagramSummary').innerText(),/1 of 3 complete/);
+      assert.equal(await canvas.getByText('Archived option').count(),0);
+      await page.locator('#taskDiagramActual').click();
+      assert.equal(await page.locator('#taskDiagramZoom').innerText(),'100%');
+      assert(await view.evaluate(el=>el.scrollWidth>el.clientWidth));
+      await dialog.getByRole('button',{name:'Zoom in',exact:true}).click();
+      assert.equal(await page.locator('#taskDiagramZoom').innerText(),'125%');
+      await dialog.getByRole('button',{name:'Zoom out',exact:true}).click();
+      assert.equal(await page.locator('#taskDiagramZoom').innerText(),'100%');
+      await page.locator('#taskDiagramFit').click();
+      assert(await view.evaluate(el=>el.scrollWidth<=el.clientWidth+2&&el.scrollHeight<=el.clientHeight+2));
+      await canvas.getByRole('button',{name:'Collapse Batch 1 — Route planning',exact:true}).click();
+      assert.equal(await canvas.locator('.wf-diagram-node').count(),2);
+      assert.equal(await canvas.locator('.wf-diagram-edges path').count(),1);
+      assert.match(await page.locator('#taskDiagramSummary').innerText(),/1 of 3 complete/);
+      await canvas.getByRole('button',{name:'Expand Batch 1 — Route planning',exact:true}).click();
+      assert.equal(await canvas.locator('.wf-diagram-node').count(),6);
+      await page.locator('#taskDiagramCollapse').click();
+      assert.equal(await canvas.locator('.wf-diagram-node').count(),2);
+      await page.locator('#taskDiagramExpand').click();
+      assert.equal(await canvas.locator('.wf-diagram-node').count(),6);
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({state:'hidden'});
+      assert.equal(await canvas.locator('.wf-diagram-node').count(),0);
+      assert(await launch.evaluate(el=>el===document.activeElement));
+      assert.equal(await page.evaluate(()=>JSON.stringify(window.__WF_SEED.entries)),before);
+      await page.locator('#bsBody .wf-task-tree').getByText('Task tree',{exact:true}).click();
+      assert(await page.locator('#bsBody .wf-task-tree').getByText('Batch 1 — Route planning',{exact:true}).isVisible());
+      assert.deepEqual(errors,[]);
       await context.close();
     }
   });

@@ -327,3 +327,57 @@ test('F1 unresolved goal and task links remain visible until explicitly unlinked
   assert.equal(progress[0].taskProgress.refs[0].taskId,'root');assert.equal(c.meta.weekGoalRefs.length,1);
   assert(c.weekRefRemove(c.meta.weekGoalRefs[0].id));assert.equal(c.meta.weekGoalRefs.length,0);
 });
+
+/* F2: layout is a pure projection of the original task graph. */
+test('F2 connects project, phases, batches, tasks and explicit checkpoints without altering source identities',()=>{
+  const rows=[task('phase',null,false,{kind:'phase'}),task('batch','phase',false,{type:'batch'}),
+    task('a','batch',true),task('b','batch'),task('review','phase',false,{checkpoint:true})];
+  const entry={subtasks:rows,notes:'preserved'},before=JSON.stringify(entry);
+  const m=E.diagramLayout(entry,[]);
+  assert.equal(m.kind,'ready');assert.equal(m.nodes.length,6);assert.equal(m.edges.length,5);
+  assert.deepEqual(m.nodes.map(n=>[n.id,n.kind]),[[null,'project'],['phase','phase'],['batch','batch'],['a','task'],['b','task'],['review','checkpoint']]);
+  assert.deepEqual(m.edges.map(e=>[e.from,e.to]),[[null,'phase'],['phase','batch'],['batch','a'],['batch','b'],['phase','review']]);
+  assert.equal(m.nodes[0].done,1);assert.equal(m.nodes[0].total,3);assert.equal(JSON.stringify(entry),before);
+  assert(m.edges.every(e=>/^M[\d.]+ [\d.]+ H[\d.]+ V[\d.]+ H[\d.]+$/.test(e.path)));
+});
+test('F2 collapsed branches retain full counts and do not emit hidden connectors',()=>{
+  const entry={subtasks:tree()},all=E.diagramLayout(entry,[]),fold=E.diagramLayout(entry,['group']);
+  assert.deepEqual(fold.nodes.map(n=>n.id),[null,'root','group','c']);
+  const g=fold.nodes.find(n=>n.id==='group');assert.equal(g.collapsed,true);assert.equal(g.done,1);assert.equal(g.total,2);
+  assert.equal(fold.edges.length,3);assert(fold.height<all.height);assert.equal(fold.nodes[0].done,2);assert.equal(fold.nodes[0].total,3);
+  const root=E.diagramLayout(entry,[null]);assert.equal(root.nodes.length,1);assert.equal(root.edges.length,0);assert.equal(root.nodes[0].total,3);
+});
+test('F2 diagram excludes inactive branches, retains parked tasks and distinguishes closure from progress',()=>{
+  const rows=[task('p',null),task('done','p',true),task('old','p',false,{archived:true}),task('hidden','old'),
+    task('deleted','p',false,{del:true}),task('park',null,false,{lat:true})];
+  const m=E.diagramLayout({subtasks:rows},[]);
+  assert.deepEqual(m.nodes.map(n=>n.id),[null,'p','done','park']);
+  const p=m.nodes.find(n=>n.id==='p');assert.equal(p.total,1);assert.equal(p.done,1);assert.equal(p.open,1);assert.equal(p.status,'Open');
+  assert.equal(m.nodes.find(n=>n.id==='park').status,'Parked');assert.equal(m.nodes[0].total,2);
+  const empty=E.diagramLayout({subtasks:[task('p',null,false,{archived:true}),task('child','p')]},[]);
+  assert.equal(empty.kind,'empty-active');assert.equal(empty.nodes.length,1);assert.equal(empty.nodes[0].total,0);
+});
+test('F2 legacy flat records remain flat; special IDs cannot collide with the virtual root',()=>{
+  const entry={subtasks:[{t:'Phase 1 — from a legacy title'},task('null',null,true),task('__proto__',null),task('review:1',null,false,{type:'review'})]};
+  const m=E.diagramLayout(entry,[]);assert.equal(m.nodes.length,5);assert.equal(m.edges.length,4);
+  assert(m.nodes.slice(1).every(n=>n.depth===1&&n.parentId===null));
+  assert.equal(m.nodes.find(n=>n.title==='Phase 1 — from a legacy title').kind,'task');
+  assert.equal(m.nodes.find(n=>n.id==='null').id,'null');assert.equal(m.nodes.find(n=>n.id==='review:1').kind,'checkpoint');
+});
+test('F2 malformed or unsupported graphs are not projected into a misleading tree',()=>{
+  for(const entry of [{taskSchemaVersion:99,subtasks:tree()},{subtasks:[task('a','missing')]},
+    {subtasks:[task('a','b'),task('b','a')]},{subtasks:[task('a',null),task('a',null)]},{subtasks:'invalid'}]){
+    const m=E.diagramLayout(entry,[]);assert.equal(m.kind,'unresolved');assert.deepEqual(m.nodes,[]);assert.deepEqual(m.edges,[]);
+  }
+  assert.equal(E.diagramLayout({},[]).kind,'none');
+});
+test('F2 iterative layout handles deep branches and keeps cards within nonoverlapping columns',()=>{
+  const rows=Array.from({length:650},(_,i)=>task(String(i),i===0?null:String(i-1),i===649));
+  const m=E.diagramLayout({subtasks:rows},[]);assert.equal(m.nodes.length,651);assert.equal(m.edges.length,650);
+  assert.equal(m.nodes[0].total,1);assert.equal(m.nodes[0].done,1);
+  assert(m.nodes.every(n=>n.x>=0&&n.y>=0&&n.x+m.cardWidth<=m.width&&n.y+m.cardHeight<=m.height));
+  const shallow=E.diagramLayout({subtasks:tree()},[]);
+  for(let i=0;i<shallow.nodes.length;i++)for(let j=i+1;j<shallow.nodes.length;j++){
+    const a=shallow.nodes[i],b=shallow.nodes[j];assert(a.x+m.cardWidth<=b.x||b.x+m.cardWidth<=a.x||a.y+m.cardHeight<=b.y||b.y+m.cardHeight<=a.y);
+  }
+});

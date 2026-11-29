@@ -2030,3 +2030,39 @@ body.wdrag .wtile.empty{opacity:1;filter:none}
 .week-ref-card li span { min-width:0; }
 .week-ref-card li small { display:block; }
 .week-ref-card li button { flex:none; }
+
+/* F2 — Arrow-inspired connected project tree, with native scroll/pan. */
+.wf-diagram-launch { margin-top: 7px; min-height:36px; }
+.wf-diagram-dialog { color:var(--ink); background:var(--card); border:1px solid var(--hair); border-radius:var(--r-lg); padding:14px; width:min(1150px,calc(100vw - 24px)); max-width:none; height:min(820px,calc(100vh - 24px)); max-height:calc(100dvh - 24px); overflow:hidden; box-shadow:var(--shadow-pop); }
+.wf-diagram-dialog[open] { display:flex; flex-direction:column; gap:10px; }
+.wf-diagram-dialog::backdrop { background:rgba(20,20,30,.56); }
+.wf-diagram-head { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; }
+.wf-diagram-head > div { min-width:0; }
+.wf-diagram-head h2 { font-size:20px; margin:3px 0; overflow-wrap:anywhere; }
+.wf-diagram-kicker { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--mid); font-weight:700; }
+.wf-diagram-summary { display:flex; flex-direction:column; gap:3px; font-size:13px; color:var(--mid); }
+.wf-diagram-summary strong { color:var(--ink); font-size:15px; }
+.wf-diagram-tools { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.wf-diagram-tools button,.wf-diagram-head button { min-height:36px; }
+#taskDiagramZoom { min-width:52px; text-align:center; font-variant-numeric:tabular-nums; font-size:13px; }
+.wf-diagram-viewport { position:relative; flex:1; min-height:90px; min-width:0; overflow:auto; border:1px solid var(--hair); border-radius:12px; background-color:var(--canvas); background-image:radial-gradient(var(--faint) .65px,transparent .65px); background-size:18px 18px; overscroll-behavior:contain; touch-action:pan-x pan-y; }
+#taskDiagramStage { position:relative; overflow:hidden; }
+#taskDiagramCanvas { position:absolute; top:0; left:0; transform-origin:top left; }
+.wf-diagram-edges { position:absolute; inset:0; pointer-events:none; fill:none; stroke:var(--mid); stroke-width:1.6; stroke-linejoin:round; }
+.wf-diagram-node { position:absolute; display:flex; flex-direction:column; gap:5px; padding:9px 10px; background:var(--card); border:1.5px solid var(--hair); border-left:4px solid var(--faint); border-radius:9px; box-shadow:0 2px 5px rgba(20,20,40,.08); overflow:hidden; }
+.wf-diagram-node.kind-project,.wf-diagram-node.kind-branch,.wf-diagram-node.kind-phase,.wf-diagram-node.kind-batch { border-left-color:var(--brand); }
+.wf-diagram-node.kind-project { background:var(--brand-soft); }
+.wf-diagram-node.kind-checkpoint { border-style:dashed; border-left:4px solid var(--study); }
+.wf-diagram-node.is-complete { border-left-color:var(--on); }
+.wf-diagram-node.is-parked { border-left-color:var(--pri-m); }
+.wf-diagram-node-top { display:flex; justify-content:space-between; gap:4px; font-size:10px; font-weight:700; color:var(--mid); }
+.wf-diagram-node-title { font-size:14px; font-weight:650; line-height:1.2; overflow-wrap:anywhere; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; min-height:33px; }
+.wf-diagram-node-bottom { display:flex; justify-content:space-between; align-items:center; font-size:11px; min-height:24px; }
+.wf-diagram-node-bottom button { background:var(--card-2); color:var(--ink); border:1px solid var(--hair); border-radius:5px; min-width:29px; min-height:24px; font-size:16px; cursor:pointer; line-height:1; }
+.wf-diagram-node progress { width:100%; height:5px; accent-color:var(--brand); }
+.wf-diagram-node.is-complete progress { accent-color:var(--on); }
+.wf-diagram-foot { display:flex; flex-wrap:wrap; gap:5px 16px; font-size:11px; color:var(--mid); }
+@media(max-width:480px){.wf-diagram-dialog{padding:10px;gap:8px;width:calc(100vw - 12px);height:calc(100vh - 12px);max-height:calc(100dvh - 12px);} .wf-diagram-head h2{font-size:17px;} .wf-diagram-tools{gap:4px;} .wf-diagram-tools button{font-size:11px;padding:5px 8px;} }
+
+.wf-diagram-node-top > span:last-child { text-align:right; }
+.wf-diagram-node-bottom button { min-width:32px; min-height:28px; }

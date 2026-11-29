@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v190", BUILD_N = 190;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v191", BUILD_N = 191;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -800,7 +800,7 @@
 
   function renderAll() {
     var hadCore = targetOrder.some(isCore); pruneTargets(); if (hadCore && (boardPulled || !cloudConfigured())) { save(); cloudPushBoard(); }
-    renderPulse(); renderFive(); renderCols(); renderMeta(); renderHome(); if (FGS.open) { paintFgsTabs(); paintFgsList(); }
+    renderPulse(); renderFive(); renderCols(); renderMeta(); renderHome(); renderTaskDiagram(false); if (FGS.open) { paintFgsTabs(); paintFgsList(); }
     if (window.WFSphereDraft && window.WFSphereDraft.isOpen()) window.WFSphereDraft.refresh();   // v107: a sync pull while the draft is open
     if (ENTER) { ENTER = false; setTimeout(function () { var ns = document.querySelectorAll(".wf-enter"); for (var i = 0; i < ns.length; i++) ns[i].classList.remove("wf-enter"); }, 720); }
     lastCloudSig = boardSig();
@@ -1946,6 +1946,105 @@
     html.push('</ul></details>');
     return html.join("");
   }
+  /* F2: one accessible, read-only diagram workspace. All drawing state is
+     page-local; opening/zooming/collapsing cannot queue a task write. */
+  var taskDiagram=null;
+  function taskDiagramButton(item) {
+    return '<button type="button" class="tbtn wf-diagram-launch" data-task-diagram="'+esc(item)+'">Tree diagram</button>';
+  }
+  function closeTaskDiagram(restore) {
+    var old=taskDiagram, dialog=$("taskDiagramDialog"); taskDiagram=null;
+    if (dialog && dialog.open) dialog.close();
+    ["taskDiagramCanvas","taskDiagramTitle","taskDiagramSummary","taskDiagramStatus"].forEach(function(id){var el=$(id);if(el)el.textContent="";});
+    if (restore!==false && old) {
+      var source=old.source&&old.source.isConnected?old.source:Array.from(document.querySelectorAll("[data-task-diagram]")).find(function(b){return b.getAttribute("data-task-diagram")===old.item&&!b.disabled&&b.getClientRects().length;});
+      if(source)source.focus();
+    }
+  }
+  function openTaskDiagram(item,source) {
+    if (!itemById(item) || !entries[item]) { toast("This project is not available in the current board."); return; }
+    var dialog=$("taskDiagramDialog");
+    if (!dialog || typeof dialog.showModal!=="function") { toast("Use the task outline in this browser."); return; }
+    if (dialog.open) closeTaskDiagram(false);
+    taskDiagram={item:item,scope:boardScope,collapsed:new Set(),scale:1,fit:true,source:source,model:null,signature:null};
+    dialog.showModal(); renderTaskDiagram(true); $("taskDiagramClose").focus();
+  }
+  function scaleTaskDiagram(value,fit) {
+    if (!taskDiagram || !taskDiagram.model) return;
+    var viewport=$("taskDiagramViewport"),stage=$("taskDiagramStage"),canvas=$("taskDiagramCanvas"),m=taskDiagram.model;
+    if (!m.width || !m.height) { stage.style.width="0px";stage.style.height="0px";$("taskDiagramZoom").textContent="—";return; }
+    var old=taskDiagram.scale||1, cx=(viewport.scrollLeft+viewport.clientWidth/2)/old,cy=(viewport.scrollTop+viewport.clientHeight/2)/old;
+    var fitted=Math.min(1,(Math.max(1,viewport.clientWidth-4))/m.width,(Math.max(1,viewport.clientHeight-4))/m.height);
+    var scale=fit?fitted:Math.max(Math.min(.05,fitted),Math.min(2.5,value));
+    taskDiagram.scale=scale;taskDiagram.fit=fit;
+    canvas.style.width=m.width+"px";canvas.style.height=m.height+"px";
+    canvas.style.transform="scale("+scale+")";
+    stage.style.width=Math.ceil(m.width*scale)+"px";stage.style.height=Math.ceil(m.height*scale)+"px";
+    if (fit) { viewport.scrollLeft=0; viewport.scrollTop=0; }
+    else { viewport.scrollLeft=cx*scale-viewport.clientWidth/2;viewport.scrollTop=cy*scale-viewport.clientHeight/2; }
+    $("taskDiagramZoom").textContent=(Math.round(scale*1000)/10)+"%";
+  }
+  function renderTaskDiagram(force) {
+    var d=taskDiagram;if (!d) return;
+    if (d.scope!==boardScope || !itemById(d.item) || !entries[d.item]) { closeTaskDiagram(false);return; }
+    var entry=entries[d.item], name=labelFor(d.item).name;
+    var signature=TaskData.canonical([name,entry.taskSchemaVersion,entry.subtasks]);
+    if (!force && signature===d.signature) return;
+    d.signature=signature;
+    var canvas=$("taskDiagramCanvas"),focused=document.activeElement;
+    var focusId=focused&&canvas.contains(focused)?focused.getAttribute("data-diagram-toggle"):null;
+    var m=TaskEngine.diagramLayout(entry,Array.from(d.collapsed));d.model=m;
+    $("taskDiagramTitle").textContent=name;
+    var names={project:"Project",phase:"Phase",batch:"Batch",branch:"Branch",task:"Task",checkpoint:"Checkpoint"};
+    var marks={project:"■",phase:"■",batch:"■",branch:"■",task:"○",checkpoint:"◆"};
+    var message=m.kind==="unresolved"?"Task references or format need review. The original checklist is unchanged.":
+      m.kind==="empty-active"?"No active checklist items. Archived and deleted branches are not included.":
+      m.kind==="none"?"No checklist yet. Add tasks using the existing checklist controls.":
+      "Connected view of the existing checklist. Branch progress counts active terminal tasks once; closure is separate.";
+    $("taskDiagramStatus").textContent=message;
+    var root=m.nodes[0];
+    $("taskDiagramSummary").textContent=root&&root.total?root.done+" of "+root.total+" complete · "+Math.round(root.done/root.total*100)+"%":"No active leaf total";
+    ["taskDiagramFit","taskDiagramMinus","taskDiagramPlus","taskDiagramActual","taskDiagramExpand","taskDiagramCollapse"].forEach(function(id){$(id).disabled=!m.nodes.length;});
+    if (!m.nodes.length) { canvas.innerHTML="";scaleTaskDiagram(d.scale,d.fit);return; }
+    canvas.innerHTML='<svg class="wf-diagram-edges" aria-hidden="true" width="'+m.width+'" height="'+m.height+'" viewBox="0 0 '+m.width+' '+m.height+'">'+
+      m.edges.map(function(e){return '<path d="'+e.path+'"/>';}).join("")+'</svg>'+
+      m.nodes.map(function(n){
+        var title=n.id===null?name:n.title, ratio=n.total?Math.round(n.done/n.total*100):0;
+        var state=n.open&&n.done===n.total&&n.total?" · closure open":"";
+        return '<article class="wf-diagram-node kind-'+n.kind+(n.status==="Complete"?" is-complete":n.status==="Parked"?" is-parked":"")+'" data-diagram-node="'+esc(JSON.stringify(n.id))+'" style="left:'+n.x+'px;top:'+n.y+'px;width:'+m.cardWidth+'px;height:'+m.cardHeight+'px" aria-label="'+esc(names[n.kind]+' '+title+'; '+n.status)+'">'+
+          '<div class="wf-diagram-node-top"><span><span aria-hidden="true">'+marks[n.kind]+' </span>'+names[n.kind]+'</span><span>'+esc(n.status)+'</span></div>'+
+          '<div class="wf-diagram-node-title" title="'+esc(title)+'">'+esc(title)+'</div>'+
+          '<div class="wf-diagram-node-bottom"><span>'+esc((n.total?n.done+'/'+n.total:'No leaves')+state)+'</span>'+
+          (n.hasChildren?'<button type="button" data-diagram-toggle="'+esc(JSON.stringify(n.id))+'" aria-expanded="'+(!n.collapsed)+'" aria-label="'+esc((n.collapsed?"Expand ":"Collapse ")+title)+'">'+(n.collapsed?"+":"−")+'</button>':"")+'</div>'+
+          (n.total?'<progress max="100" value="'+ratio+'" aria-label="'+esc(title+" leaf progress")+'"></progress>':"")+'</article>';
+      }).join("");
+    scaleTaskDiagram(d.scale,d.fit);
+    if (focusId!==null) {
+      Array.from(canvas.querySelectorAll("[data-diagram-toggle]")).some(function(b){if(b.getAttribute("data-diagram-toggle")!==focusId)return false;b.focus({preventScroll:true});return true;});
+    }
+  }
+  function wireTaskDiagram() {
+    var dialog=$("taskDiagramDialog"); if (!dialog) return;
+    document.addEventListener("click",function(e){
+      var b=e.target.closest("[data-task-diagram]");if(b)openTaskDiagram(b.getAttribute("data-task-diagram"),b);
+    });
+    $("taskDiagramClose").addEventListener("click",function(){closeTaskDiagram();});
+    dialog.addEventListener("cancel",function(e){e.preventDefault();closeTaskDiagram();});
+    $("taskDiagramCanvas").addEventListener("click",function(e){
+      var b=e.target.closest("[data-diagram-toggle]");if(!b||!taskDiagram)return;
+      var id=JSON.parse(b.getAttribute("data-diagram-toggle"));
+      if(taskDiagram.collapsed.has(id))taskDiagram.collapsed.delete(id);else taskDiagram.collapsed.add(id);
+      renderTaskDiagram(true);
+    });
+    $("taskDiagramExpand").addEventListener("click",function(){if(taskDiagram){taskDiagram.collapsed.clear();renderTaskDiagram(true);}});
+    $("taskDiagramCollapse").addEventListener("click",function(){if(taskDiagram){taskDiagram.collapsed=new Set(TaskEngine.diagramLayout(entries[taskDiagram.item],[]).nodes.filter(function(n){return n.id!==null&&n.hasChildren;}).map(function(n){return n.id;}));renderTaskDiagram(true);}});
+    $("taskDiagramFit").addEventListener("click",function(){scaleTaskDiagram(1,true);});
+    $("taskDiagramActual").addEventListener("click",function(){scaleTaskDiagram(1,false);});
+    $("taskDiagramMinus").addEventListener("click",function(){if(taskDiagram)scaleTaskDiagram(taskDiagram.scale/1.25,false);});
+    $("taskDiagramPlus").addEventListener("click",function(){if(taskDiagram)scaleTaskDiagram(taskDiagram.scale*1.25,false);});
+    window.addEventListener("resize",function(){if(taskDiagram&&taskDiagram.fit)scaleTaskDiagram(1,true);});
+  }
+
   var taskReminderPanel = null;
   function reminderButton() { return '<button type="button" data-act="subreminder" title="Akatsuki reminder schedule and status" aria-label="Akatsuki reminder schedule and status" style="min-height:36px;padding:4px 8px;border:1px solid currentColor;border-radius:8px;background:transparent;color:inherit;cursor:pointer">Reminder</button>'; }
   async function openSubReminder(key, sid) {
@@ -1996,7 +2095,7 @@
     return '<div class="detail' + (id === OPENING ? ' opening' : '') + '">' + priCtl +
       '<input class="obj" data-act="obj" placeholder="Objective \u2014 what does done look like?" value="' + esc(e.objective || "") + '">' +
       goalRowHtml(id) + taskReadOnlyHtml(id) +
-      '<div class="wf-task-tree">' + taskTreeHtml(id, e.subtasks) + '</div>' + archivePanelHtml(id, subs(id)) +
+      '<div class="wf-task-tree">' + taskTreeHtml(id, e.subtasks) + taskDiagramButton(id) + '</div>' + archivePanelHtml(id, subs(id)) +
       '<ul class="subs">' + rows + '</ul>' +
       '<div class="sub-add"><textarea class="sub-new" rows="2" data-act="subnew" aria-label="New checklist item" placeholder="Add a task or improvement\u2026"></textarea><button class="sub-addbtn" data-act="subadd">Add</button></div>' +
       latStripHtml(id) +
@@ -2476,6 +2575,7 @@
     var selected=projects.find(function(p){return p.itemKey===project.value;});
     options(task,selected?TaskEngine.referenceChoices(selected.entry).map(function(x){return {id:x.id,name:(x.depth?"—".repeat(Math.min(x.depth,8))+" ":"")+x.text};}):[],"Choose task or branch");
     $("weekRefAdd").disabled=!editable || !goal.value || !project.value || !task.value;
+    var diagramButton=$("weekRefDiagram");if(diagramButton){diagramButton.disabled=!selected;diagramButton.setAttribute("data-task-diagram",selected?selected.itemKey:"");}
     var choices=Object.keys(entries).filter(function(k){
       return editable && isWeekReview(k,entries[k]) && weekRefCarryCandidates(entries[k],week,rows,projects).length;
     }).sort(function(a,b){return String(entries[b].savedAt).localeCompare(String(entries[a].savedAt));}).map(function(k){
@@ -5705,6 +5805,7 @@
     fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false; if (typeof weekResetSync === "function") weekResetSync();
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
+    if (typeof closeTaskDiagram==="function") closeTaskDiagram(false);
     treeOpen.clear(); TASK_LOCKS = {}; entries = {}; targetOrder = []; meta = {}; detailOpen = {}; outbox = {}; invTs = ""; invPulled = false; firstPull = true; boardU = 0; lastCloudSig = ""; boardPulled = false; boardDirty = false; REC_SIG = {}; recMigrating = false; TRASH = {}; HELD = {}; CONF = { inv: null, tl: null, ib: null, meta: null, t: null }; localLoaded = false; STALE = false; SEEN = { ent: false, inv: false };   // v105 / v106
   }
   var lastUid = null;   // v100: user id of the last pull — a different account must start from a clean board
@@ -7932,6 +8033,7 @@
      INIT
      ============================================================ */
   function init() {
+    wireTaskDiagram();
     document.addEventListener("click", function (event) {
       var button = event.target.closest("[data-archive-id]");
       if (button && previewSync && previewSync.archive) previewSync.archive(button.dataset.archiveItem,

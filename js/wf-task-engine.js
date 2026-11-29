@@ -154,6 +154,58 @@
     result.pct=result.kind==="checklist"?result.done/result.total:null;
     return result;
   }
+  // F2: pure left-to-right layout over the existing active task graph.
+  // Hidden branches retain their full leaf totals; no parent is inferred
+  // from its title or position. The virtual project root has a null ID.
+  function diagramLayout(entry, collapsed) {
+    var source=referenceGraph(entry), cardWidth=248, cardHeight=124, gapX=72, gapY=24, pad=20;
+    var result={kind:"unresolved",nodes:[],edges:[],width:0,height:0,cardWidth:cardWidth,cardHeight:cardHeight};
+    if (!source) return result;
+    var g=source.graph, counts=new Map(), roots=[], hidden=new Set(collapsed||[]);
+    g.order.slice().reverse().forEach(function(id) {
+      if (!g.active.has(id)) return;
+      var node=g.byId.get(id), kids=g.children.get(id).filter(function(k){return g.active.has(k);});
+      var total={done:0,total:0,open:node.done?0:1};
+      if (!g.children.get(id).length) { total.total=1; total.done=node.done?1:0; }
+      kids.forEach(function(k){var c=counts.get(k);total.done+=c.done;total.total+=c.total;total.open+=c.open;});
+      counts.set(id,total);
+    });
+    roots=g.order.filter(function(id){return g.active.has(id)&&g.byId.get(id).parentId==null;});
+    var rootTotal={done:0,total:0,open:0};
+    roots.forEach(function(id){var c=counts.get(id);rootTotal.done+=c.done;rootTotal.total+=c.total;rootTotal.open+=c.open;});
+    var map=new Map(), stack=[{id:null,parent:null,depth:0}], ordered=[];
+    while(stack.length){
+      var f=stack.pop(), id=f.id, task=id===null?null:g.byId.get(id), kids=id===null?roots:g.children.get(id).filter(function(k){return g.active.has(k);});
+      var total=id===null?rootTotal:counts.get(id);
+      var tag=task && (task.kind||task.type), checkpoint=task&&(task.checkpoint===true||tag==="checkpoint"||tag==="review"||tag==="milestone");
+      var kind=id===null?"project":checkpoint?"checkpoint":tag==="phase"?"phase":tag==="batch"?"batch":g.children.get(id).length?"branch":"task";
+      var status=id===null?(total.open?"Open":total.total?"Complete":"No active tasks"):
+        !g.actionable.has(id)?"Parked":task.done?(total.open?"Marked done; branch open":"Complete"):"Open";
+      var node={id:id,parentId:f.parent,depth:f.depth,title:task?String(task.t||"Untitled task"):"",kind:kind,status:status,
+        done:total.done,total:total.total,open:total.open,hasChildren:kids.length>0,collapsed:kids.length>0&&hidden.has(id),
+        children:[],x:pad+f.depth*(cardWidth+gapX),y:0};
+      map.set(id,node);ordered.push(node);
+      if(id!==null)map.get(f.parent).children.push(id);
+      if(!node.collapsed)for(var i=kids.length-1;i>=0;i--)stack.push({id:kids[i],parent:id,depth:f.depth+1});
+    }
+    // Assign terminal visible rows in preorder, then center each parent on
+    // the span of its visible descendants. Iterative passes handle deep trees.
+    var row=0;
+    ordered.forEach(function(n){if(!n.children.length)n.y=pad+(row++)*(cardHeight+gapY);});
+    ordered.slice().reverse().forEach(function(n){
+      if(n.children.length)n.y=(map.get(n.children[0]).y+map.get(n.children[n.children.length-1]).y)/2;
+    });
+    var width=0,height=0;
+    ordered.forEach(function(n){
+      width=Math.max(width,n.x+cardWidth+pad);height=Math.max(height,n.y+cardHeight+pad);
+      if(n.id===null)return;
+      var p=map.get(n.parentId),x1=p.x+cardWidth,y1=p.y+cardHeight/2,x2=n.x,y2=n.y+cardHeight/2,mid=(x1+x2)/2;
+      result.edges.push({from:p.id,to:n.id,path:"M"+x1+" "+y1+" H"+mid+" V"+y2+" H"+x2});
+    });
+    result.kind=roots.length?"ready":g.nodes.length?"empty-active":"none";
+    result.nodes=ordered;result.width=width;result.height=height;
+    return result;
+  }
   function failed(items, reason, blockers, issues) {
     return { ok: false, items: Data.copy(items), changedIds: [], reason: reason, blockerIds: blockers || [], issues: issues || [] };
   }
@@ -215,5 +267,5 @@
     } else return failed(items, "Unknown task action.");
     return transition(items, g.nodes.map(function (n) { return String(n.id) === key ? Object.assign(n, patch) : n; }), options);
   }
-  return Object.freeze({ analyze: analyze, completion: completion, progress: progress, checklistSummary: checklistSummary, referenceChoices: referenceChoices, referenceSummary: referenceSummary, transition: transition, command: command });
+  return Object.freeze({ analyze: analyze, completion: completion, progress: progress, checklistSummary: checklistSummary, referenceChoices: referenceChoices, referenceSummary: referenceSummary, diagramLayout: diagramLayout, transition: transition, command: command });
 });
