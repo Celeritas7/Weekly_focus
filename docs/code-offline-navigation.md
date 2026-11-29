@@ -29,9 +29,11 @@ log persists across reloads, no production service is contacted, and C1's
 ownership suite remains enabled separately.
 
 The Code ownership workflow runs both browser suites with Playwright 1.64.0.
-The temporary exact C2 branch push trigger permits pre-PR testing if the C1
-merge is not yet visible; remove that trigger when a normal C2 pull request
-is opened. The final PR must be verified on its own current head.
+The initial branch-only [run 46227168585](https://github.com/Celeritas7/Weekly_focus/actions/runs/46227168585)
+passed all 19 C1 browser scenarios, the three Code Node tests, and all C2
+navigation, reconnect and ZIP checks at `9d6578b`. The temporary branch
+push trigger was removed after C1 merged; normal pull-request and main
+checks apply. The final PR must be verified on its own current head.
 
 ## Release boundary
 
