@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v177", BUILD_N = 177;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v178", BUILD_N = 178;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -3150,7 +3150,7 @@
     authSub = sub && sub.data ? sub.data.subscription : null;
     return sb;
   }
-  function dropClient() { if(taskReminderPanel){taskReminderPanel.unmount();taskReminderPanel=null;} if (authSub) { try { authSub.unsubscribe(); } catch (e) {} authSub = null; } sb = null; window.__wfSb = null; session = null; window.dispatchEvent(new Event("wf-client-change")); }
+  function dropClient() { akReset(); if(taskReminderPanel){taskReminderPanel.unmount();taskReminderPanel=null;} if (authSub) { try { authSub.unsubscribe(); } catch (e) {} authSub = null; } sb = null; window.__wfSb = null; session = null; window.dispatchEvent(new Event("wf-client-change")); }
 
   function queue(qkey, op) { outbox[qkey] = op; saveOutbox(); flushOutbox(); updateCloudStatus(); }
   /* ---- v102 guards: never let one save empty a list the cloud still has. SNAP = last copy seen in the cloud. ---- */
@@ -3620,7 +3620,8 @@
   var AK_REPLY_BOX = "wf_ak_reply_outbox", AK_CUR = "wf_ak_reply_cursor";
   var AK_DEBUG = (function () { try { return /[?&]akdebug\b/.test(location.search) || localStorage.getItem("wf_ak_debug") === "1"; } catch (e) { return false; } })();
   function akLog() { if (AK_DEBUG) console.info.apply(console, ["[ak]"].concat([].slice.call(arguments))); }
-  var akHub = null, akStop = null, akPoll = null;
+  var akHub = null, akStop = null, akPoll = null, akTickStop = null, akReplyBusy = null, akPollBusy = null;
+  var akPushBusy = new Set();
   function akSid(id) { return "cost_" + String(id); }
   function akTitle(p) {
     var t = String(p.item || "").trim() || "(untitled request)";
@@ -3717,34 +3718,71 @@
       }
     };
   }
-  function akReadBox() { try { return JSON.parse(localStorage.getItem(AK_REPLY_BOX) || "[]"); } catch (e) { return []; } }
-  function akWriteBox(a) { try { localStorage.setItem(AK_REPLY_BOX, JSON.stringify(a)); } catch (e) {} }
+  // Local replies can be queued with an expired but stored authenticated
+  // session. A last-UID hint alone is never sufficient.
+  function akLocalScope() {
+    var owner = signedIn() ? session.user.id : (offlineKnown() ? storedUid() : null);
+    return owner && cloud && cloud.board ? {owner:owner,board:cloud.board,generation:boardScope} : null;
+  }
+  function akLocalCurrent(ctx) {
+    var now=akLocalScope();
+    return !!(ctx && now && ctx.owner===now.owner && ctx.board===now.board && ctx.generation===now.generation);
+  }
+  function akStorageKey(prefix,ctx) { return prefix+":scope:"+JSON.stringify([ctx.owner,ctx.board]); }
+  function akReadBox(ctx) {
+    if (!ctx) return [];
+    var raw=localStorage.getItem(akStorageKey(AK_REPLY_BOX,ctx)), rows=raw==null?[]:JSON.parse(raw);
+    if (!Array.isArray(rows)) throw new Error("Invalid owned reply queue; retained for recovery");
+    return rows;
+  }
+  function akWriteBox(ctx,rows) { localStorage.setItem(akStorageKey(AK_REPLY_BOX,ctx),JSON.stringify(rows)); }
   /* akatsuki_reply matches src_addr by jsonb equality, so reply with Cost's exact original address. */
-  async function akOrigAddr(msg) {
+  async function akOrigAddr(msg,ctx) {
+    rmAssertScope(ctx);
     if (msg.addr) return msg.addr;
-    var r = await sb.from("akatsuki_requests").select("seq,src_addr").eq("to_app", "wf").eq("from_app", AK_FROM).eq("kind", AK_KIND).order("seq", { ascending: false }).limit(500);
+    var r = await rmQuery(ctx,ctx.client.from("akatsuki_requests").select("seq,src_addr").eq("to_app", "wf").eq("from_app", AK_FROM).eq("kind", AK_KIND).order("seq", { ascending: false }).limit(500));
+    rmAssertScope(ctx);
     if (r.error) throw r.error;
     var hit = (r.data || []).filter(function (row) { var a = row.src_addr || {}; var v = a.id != null ? a.id : a.request_id; return v != null && String(v) === String(msg.id); })[0];
     if (!hit) throw new Error("no hub row for cost id " + msg.id);
     return hit.src_addr;
   }
-  async function akSend(msg) {
-    if (!akHub) throw new Error("no hub");
-    var addr = await akOrigAddr(msg);
-    var seq = await akHub.reply(AK_FROM, AK_KIND, addr, { status: msg.status, at: msg.at });
+  async function akSend(msg,ctx,hub) {
+    rmAssertScope(ctx);
+    if (!hub || hub !== akHub) throw new Error("no current hub");
+    var addr = await akOrigAddr(msg,ctx);
+    rmAssertScope(ctx);
+    var seq = await hub.reply(AK_FROM, AK_KIND, addr, { status: msg.status, at: msg.at });
+    rmAssertScope(ctx);
     akLog("replied " + msg.status + " for cost " + msg.id + " (seq " + seq + ")");
     return seq;
   }
-  function akFlushReplies() {
-    var box = akReadBox(); if (!box.length || !akHub || !navigator.onLine) return;
-    var byId = {}; box.forEach(function (m) { byId[m.id] = m; });          // last status per request wins
-    akWriteBox([]);
-    Object.keys(byId).forEach(function (id) { akSend(byId[id]).catch(function () { akWriteBox(akReadBox().concat([byId[id]])); }); });
+  async function akFlushReplies() {
+    var ctx=rmScope(),hub=akHub;
+    if (!ctx || !hub || !navigator.onLine || akReplyBusy) return;
+    akReplyBusy=ctx;
+    try {
+      for (var msg of akReadBox(ctx)) {
+        if (!rmCurrent(ctx) || hub!==akHub) break;
+        if (!msg || msg.owner!==ctx.owner || msg.board!==ctx.board) continue;
+        try {
+          await akSend(msg,ctx,hub);
+          if (!rmCurrent(ctx)) break;
+          akWriteBox(ctx,akReadBox(ctx).filter(function (row) { return JSON.stringify(row)!==JSON.stringify(msg); }));
+        } catch(e) { if (!rmCurrent(ctx)) break; console.warn("[ak] reply kept pending",e.message); }
+      }
+    } catch(e) { console.warn("[ak] could not read owned replies",e.message); }
+    finally { if (akReplyBusy===ctx) akReplyBusy=null; }
   }
   function akReplyIn(w, status) {
     if (!w || !w.ak || w.ak.dir !== "in") return;
-    var msg = { id: w.ak.id, addr: w.ak.addr || null, status: status, at: new Date().toISOString() };
-    akSend(msg).catch(function (e) { akWriteBox(akReadBox().concat([msg])); console.warn("[ak] reply queued", e.message); });
+    var ctx=akLocalScope(); if (!ctx) { toast("Sign in before sending a Cost reply."); return; }
+    var msg = { owner:ctx.owner,board:ctx.board,id: w.ak.id, addr: w.ak.addr || null, status: status, at: new Date().toISOString() };
+    try {
+      var box=akReadBox(ctx).filter(function (row) { return !(row && row.owner===ctx.owner && row.board===ctx.board && row.id===msg.id); });
+      akWriteBox(ctx,box.concat([msg]));
+    } catch(e) { toast("Could not keep the Cost reply on this device."); console.warn("[ak] reply storage failed",e.message); return; }
+    akFlushReplies();
   }
   /* ---- OUT: WF -> Cost · purchase_request (same route Sukkiri uses) ----
      One publish per item, idempotent on the wish id; no request.changed. Cost decides and replies
@@ -3759,18 +3797,31 @@
   function akOutAddr(w) { return { board_id: cloud.board || "my-week", item_key: "wish", sub_id: akReqId(w) }; }
   async function akPush(w, quiet) {
     var a = w && w.ak; if (!a || a.dir !== "out" || !a.on || a.pub) return;
+    var local=akLocalScope(); if (!local) return;
+    // Older board-owned wish intents have known ownership through the board,
+    // unlike the legacy global transport queue. Never retry another scope.
+    if ((a.owner && a.owner!==local.owner) || (a.board && a.board!==local.board)) return;
+    a.owner=local.owner; a.board=local.board;
     var rid = akReqId(w), p = { id: rid, items: [{ name: w.t }], source: "own" };
+    var addr=akOutAddr(w),hub=akHub,ctx=rmScope();
+    var busyKey=JSON.stringify([local.owner,local.board,local.generation,rid]);
+    if (akPushBusy.has(busyKey)) return;
     if (String(w.shop || "").trim()) p.preferred_shop = String(w.shop).trim();
-    if (!akHub) { a.st = "pending"; a.pend = true; saveWish(); akRender(); if (!quiet) toast("Saved \u2014 sends to Cost once you\u2019re signed in"); return; }
+    a.st="pending"; a.pend=true; saveWish();
+    if (!ctx || !hub) { akRender(); if (!quiet) toast("Saved — sends to Cost once you’re signed in"); return; }
+    akPushBusy.add(busyKey);
+    function current() { return rmCurrent(ctx) && hub===akHub && akWish(w.id)===w && w.ak===a && a.on && akReqId(w)===rid; }
     try {
-      var r = await akHub.publish({ to: AK_FROM, kind: AK_PR, addr: akOutAddr(w), payload: p, key: "wf:" + AK_PR + ":" + rid });
-      if (r && r.status === "queued") { a.st = "pending"; a.pend = true; if (!quiet) toast("Offline \u2014 sends to Cost when back online"); }
-      else { a.pub = true; a.pend = false; a.st = "sent"; akLog("sent " + AK_PR + " " + rid + " \u2192 cost", r && (r.seq || r.status)); if (!quiet) toast("Sent to Cost"); }
+      var result = await hub.publish({ to: AK_FROM, kind: AK_PR, addr: addr, payload: p, key: "wf:" + AK_PR + ":" + rid });
+      if (!current()) return;
+      if (result && result.status === "queued") { if (!quiet) toast("Offline — sends to Cost when back online"); }
+      else { a.pub = true; a.pend = false; a.st = "sent"; akLog("sent " + AK_PR + " " + rid + " → cost", result && (result.seq || result.status)); if (!quiet) toast("Sent to Cost"); }
     } catch (e) {
-      if (/does not declare|no route/.test(e.message)) { a.st = "blocked"; a.pend = false; console.warn("[ak] " + AK_PR + " wf \u2192 cost not open:", e.message); if (!quiet) toast("Akatsuki hasn\u2019t opened WF \u2192 Cost yet"); }
-      else { a.st = "pending"; a.pend = true; console.warn("[ak] send to Cost failed \u2014 will retry:", e.message); if (!quiet) toast("Couldn\u2019t reach Cost \u2014 will retry"); }
-    }
-    saveWish(); akRender();
+      if (!current()) return;
+      if (/does not declare|no route/.test(e.message)) { a.st = "blocked"; a.pend = false; console.warn("[ak] " + AK_PR + " wf → cost not open:", e.message); if (!quiet) toast("Akatsuki hasn’t opened WF → Cost yet"); }
+      else { a.st = "pending"; a.pend = true; console.warn("[ak] send to Cost failed — will retry:", e.message); if (!quiet) toast("Couldn’t reach Cost — will retry"); }
+    } finally { akPushBusy.delete(busyKey); }
+    if (current()) { saveWish(); akRender(); }
   }
   function akEdit(w) { /* purchase_request has no change message; WF edits stay local */ }
   function akTick(w) { if (w && w.ak && w.ak.dir === "in") akReplyIn(w, w.done ? "done" : "open"); }
@@ -3778,7 +3829,7 @@
   function akRetry() { wishArr().forEach(function (w) { if (w.ak && w.ak.dir === "out" && w.ak.on && !w.ak.pub && w.ak.pend) akPush(w, true); }); }
   function akYen(id) {
     var pv = pById(id); if (pv) { toast("From " + pSender(pv.pr) + " \u2014 Cost buys it (" + pStatus(pv.pr) + ")"); return; }
-    var w = akWish(id); if (!w) return;
+    var w = akWish(id); if (!w || !akLocalScope()) return;
     if (w.ak && w.ak.dir === "in") { toast("Requested by " + akSrcLabel(w) + " \u2014 Cost is buying it"); return; }
     if (w.done) { toast("Already bought"); return; }
     var a = w.ak;
@@ -3793,15 +3844,20 @@
   }
   /* Cost's decisions on purchase_requests WF sent. Cursor = max reply_seq seen (per device). */
   async function akPollReplies() {
-    if (!akHub || akNotReady()) return;
-    var since = 0; try { since = +localStorage.getItem(AK_PR_CUR) || 0; } catch (e) {}
-    var rows = await akHub.replies(AK_PR, since), max = since, dirty = false;
+    var ctx=rmScope(),hub=akHub;
+    if (!ctx || !hub || akNotReady() || akPollBusy) return;
+    akPollBusy=ctx;
+    try {
+    var cursor=akStorageKey(AK_PR_CUR,ctx);
+    var since = 0; try { since = +localStorage.getItem(cursor) || 0; } catch (e) {}
+    var rows = await hub.replies(AK_PR, since), max = since, dirty = false;
+    if (!rmCurrent(ctx) || hub!==akHub) return;
     (rows || []).forEach(function (r) {
       if ((r.reply_seq || 0) > max) max = r.reply_seq;
       var ad = r.src_addr, rp = r.reply;
       if (typeof ad === "string") { try { ad = JSON.parse(ad); } catch (e) { ad = null; } }
       if (typeof rp === "string") { try { rp = JSON.parse(rp); } catch (e) { rp = null; } }
-      var wid = ad && (ad.sub_id || ad.wish_id); if (!wid || !rp || !rp.status) return;
+      var wid = ad && (ad.sub_id || ad.wish_id); if (!wid || ad.board_id!==ctx.board || !rp || !rp.status) return;
       var w = null; wishArr().forEach(function (x) { if (x.ak && x.ak.dir === "out" && akReqId(x) === String(wid)) w = x; });
       if (!w) return;                                                           // unknown, or a reply to an older (closed) request id
       var st = String(rp.status);
@@ -3812,8 +3868,9 @@
       else return;
       w.ak.rat = rp.at ? String(rp.at) : ""; w.ak.rseq = r.reply_seq; dirty = true; akLog("cost " + st + " for " + w.id);
     });
-    if (max > since) try { localStorage.setItem(AK_PR_CUR, String(max)); } catch (e) {}
     if (dirty) { saveWish(); akRender(); }
+    if (max > since) try { localStorage.setItem(cursor, String(max)); } catch (e) {}
+    } finally { if (akPollBusy===ctx) akPollBusy=null; }
   }
   /* ---- badges ---- */
   function akSrcLabel(w) { var s = w.ak && w.ak.meta && w.ak.meta.source; s = s ? String(s) : "Cost"; return s.charAt(0).toUpperCase() + s.slice(1); }
@@ -3835,43 +3892,53 @@
     if (s === "in") return '<span class="wak in" role="button" data-hact="wyen" data-hkey="' + esc(w.id) + '" title="Requested via Cost">' + esc(akSrcLabel(w)) + '</span>';
     return '<span class="wak ' + s + '" role="button" data-hact="wyen" data-hkey="' + esc(w.id) + '" title="' + AK_TIP[s] + '">' + AK_LBL[s] + '</span>';
   }
-  /* v86 queued WF-side request.created/changed publishes in the client outbox; the hub rejects them
-     (request.* is Cost -> WF only) and flush() re-sent them on every reconnect. Drop them before the hub starts. */
-  function akPurgeOutbox() {
-    var K = "akatsuki_outbox_wf";
-    try {
-      var box = JSON.parse(localStorage.getItem(K) || "[]"); if (!Array.isArray(box)) return;
-      var keep = box.filter(function (p) { return !(p && (p.kind === AK_KIND || p.kind === AK_CHG)); });
-      if (keep.length !== box.length) { localStorage.setItem(K, JSON.stringify(keep)); console.info("[ak] dropped " + (box.length - keep.length) + " stale request.* publish(es) from the outbox"); }
-    } catch (e) {}
+  // Do not inspect, purge, relabel or flush the legacy unowned transport.
+  // Dispose listeners and UI on every scope transition.
+  function akReset() {
+    if (akStop) akStop(); akStop=null;
+    if (akTickStop) akTickStop(); akTickStop=null;
+    clearInterval(akPoll); akPoll=null;
+    clearTimeout(rmT); rmT=null;
+    rmBusy=false; rmBlocked={}; rmErr={}; rmDoneLogged=false;
+    akReplyBusy=null; akPollBusy=null; akPushBusy.clear();
+    if (window.wf) {
+      if (window.wf.banner) window.wf.banner.stop();
+      window.wf.banner=null; window.wf.hub=null; window.wf.purchases=null;
+    }
+    akHub=null; window.__wfAk=null;
+    PB={rows:[],shops:null,shAt:0,at:0,busy:false,err:"",views:{},closed:{}};
   }
   function akStart() {
-    if (akStop || typeof window.Akatsuki !== "function" || !sb) return;
-    akPurgeOutbox();
-    akHub = window.Akatsuki(sb, "wf", { log: akLog, consumeContext: rmScope, consumeCurrent: rmCurrent });
-    window.wf = window.wf || {}; window.wf.hub = akHub;
-    if (typeof window.WfPurchases === "function") window.wf.purchases = window.WfPurchases(sb, window.wf.hub);
-    else console.warn("[ak] wf-purchase-adapter.js not loaded \u2014 Wishlist shows WF items only");
+    var origin=rmScope();
+    if (akStop || typeof window.Akatsuki !== "function" || !origin) return;
+    var capture=function () { return rmCurrent(origin) ? rmScope() : null; };
+    akHub = window.Akatsuki(sb, "wf", { log: akLog, consumeContext: capture, consumeCurrent: rmCurrent, outboundContext:capture, outboundCurrent:rmCurrent });
+    var hub=akHub;
+    window.wf = window.wf || {}; window.wf.hub = hub;
+    if (typeof window.WfPurchases === "function") window.wf.purchases = window.WfPurchases(sb, hub, {context:capture,current:rmCurrent});
+    else console.warn("[ak] wf-purchase-adapter.js not loaded — Wishlist shows WF items only");
     akLog("listening as wf on board " + cloud.board);
-    window.__wfAk = akHub;
-    akStop = akHub.listen({ "request.created": akSafe(akOnCreated), "request.changed": akSafe(akOnChanged),
+    window.__wfAk = hub;
+    akStop = hub.listen({ "request.created": akSafe(akOnCreated), "request.changed": akSafe(akOnChanged),
       "task.done": akSafe(function (r) { return rmApply(r, "done"); }), "task.skipped": akSafe(function (r) { return rmApply(r, "lat"); }) }, 30000);
     if (typeof window.AkatsukiBanner === "function" && !window.wf.banner) {
       try { var tb = document.querySelector(".htabbar"), tbh = tb && tb.offsetHeight ? tb.offsetHeight : 64;
-        window.wf.banner = window.AkatsukiBanner(sb, "wf", { roadmapUrl: (window.WF_CONFIG && WF_CONFIG.roadmapUrl) || null, bottom: tbh + 8, reserve: true, log: akLog }); window.wf.banner.start(); }
+        window.wf.banner = window.AkatsukiBanner(sb, "wf", { hub:hub,current:()=>rmCurrent(origin),storageKey:akStorageKey("akatsuki_banner_wf",origin),roadmapUrl: (window.WF_CONFIG && WF_CONFIG.roadmapUrl) || null, bottom: tbh + 8, reserve: true, log: akLog }); window.wf.banner.start(); }
       catch (e) { console.warn("[ak banner] not started", e.message); }
     }
     ctxLoad();
     var tick = function () {
-      if (akNotReady()) return;
+      if (!rmCurrent(origin) || hub!==akHub || akNotReady()) return;
       akMigrateLife(); akFlushReplies(); akRetry();
-      Promise.resolve(akHub.flush && akHub.flush()).catch(function (e) { console.warn("[ak] outbox flush failed", e.message); }).then(rmSync);
+      Promise.resolve(hub.flush()).catch(function (e) { console.warn("[ak] outbox flush failed", e.message); }).then(function () { if (rmCurrent(origin) && hub===akHub) rmSync(); });
       akPollReplies().catch(function (e) { console.warn("[ak] reply poll failed", e.message); });
-      if (!PB.at || (document.visibilityState === "visible" && pWishlistOpen())) pRefresh();   // on load, then every 30 s while the Wishlist is open
+      if (!PB.at || (document.visibilityState === "visible" && pWishlistOpen())) pRefresh();
     };
+    var visible=function () { if (document.visibilityState === "visible") tick(); };
     tick(); akPoll = setInterval(tick, 30000);
     window.addEventListener("online", tick);
-    document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") tick(); });
+    document.addEventListener("visibilitychange", visible);
+    akTickStop=function () { window.removeEventListener("online",tick);document.removeEventListener("visibilitychange",visible); };
   }
   /* ---- v97 (R022): WF -> Roadmap · task.upsert for every app: / study: / office: subtask ----
      One row per subtask, sent only when its payload changed (hash gate per board, per device).
@@ -3901,14 +3968,15 @@
     if (any) { try { renderCols(); renderPulse(); renderFive(); } catch (e) {} }
   }
   function rmPayload(s) { return { id: s.id, title: String(s.t || "").trim(), done: !!s.done, ctx: s.ctx || [], urg: !!s.urg, dl: !!s.dl, lat: !!s.lat, latAt: s.latAt || 0, when: s.when ? String(s.when).slice(0, 10) : "", del: !!s.del, u: s.u || 0 }; }
-  function rmSeen() { try { return JSON.parse(localStorage.getItem(RM_SEEN) || "{}"); } catch (e) { return {}; } }
+  function rmSeen(ctx) { try { return ctx ? JSON.parse(localStorage.getItem(akStorageKey(RM_SEEN,ctx)) || "{}") : {}; } catch (e) { return {}; } }
   function rmSoon() { clearTimeout(rmT); rmT = setTimeout(rmSync, 1500); }
   async function rmSync() {
-    if (!akHub || rmBusy || STALE || akNotReady()) return;
-    rmBusy = true;
+    var ctx=rmScope(),hub=akHub;
+    if (!ctx || !hub || rmBusy || STALE || akNotReady()) return;
+    rmBusy = ctx;
     try {
       rmSweepBlank();
-      var board = cloud.board || "my-week", seen = rmSeen(), live = {}, jobs = [], n = 0, q = 0;
+      var board = ctx.board, seen = rmSeen(ctx), live = {}, jobs = [], n = 0, q = 0;
       Object.keys(entries).forEach(function (k) {
         if (!rmItemKey(k)) return;
         normSubs((entries[k] || {}).subtasks).forEach(function (s) {
@@ -3927,22 +3995,26 @@
         jobs.push({ key: key, k: o.k, p: p, h: JSON.stringify(p) });
       });
       for (var i = 0; i < jobs.length && i < 50; i++) {
+        if (!rmCurrent(ctx) || hub!==akHub) return;
         var j = jobs[i], pre = j.k.split(":")[0];
         if (rmBlocked[pre]) continue;
         try {
-          var res = await akHub.publish({ to: "rm", kind: "task.upsert", addr: { board_id: board, item_key: j.k, sub_id: j.p.id }, clock: j.p.u, payload: j.p });
+          var res = await hub.publish({ to: "rm", kind: "task.upsert", addr: { board_id: board, item_key: j.k, sub_id: j.p.id }, clock: j.p.u, payload: j.p });
+          if (!rmCurrent(ctx) || hub!==akHub) return;
           if (res && res.status === "queued") { if (!q++) console.warn("[rm] task.upsert not accepted — held in the hub outbox, retried next tick", res.error || "(offline)"); continue; }
           seen[j.key] = { k: j.k, h: j.h, p: j.p }; n++;
+          try { localStorage.setItem(akStorageKey(RM_SEEN,ctx),JSON.stringify(seen)); } catch (e) {}
         } catch (e) {
+          if (!rmCurrent(ctx) || hub!==akHub) return;
           if (e.contract || /unknown kind|does not declare|no route|missing required/.test(e.message || "")) { rmBlocked[pre] = 1; rmErr[e.code || "contract"] = (rmErr[e.code || "contract"] || 0) + 1; console.warn("[rm] task.upsert for " + pre + ": refused by the hub (contract) — retried next load", e.code, e.message); }
           else if (e.refused) { rmErr[e.code || "refused"] = (rmErr[e.code || "refused"] || 0) + 1; console.warn("[rm] task.upsert refused (" + e.code + ") — sign in again; retried next tick", e.message); }
           else console.warn("[rm] task.upsert failed — retried next tick", e.message);
         }
       }
-      try { localStorage.setItem(RM_SEEN, JSON.stringify(seen)); } catch (e) {}
+      if (!rmCurrent(ctx) || hub!==akHub) return;
       if (!jobs.length && !rmDoneLogged) { rmDoneLogged = true; console.info("[rm] backfill done \u00b7 " + Object.keys(seen).length + " task.upsert rows sent from this device" + (Object.keys(rmErr).length ? " \u00b7 errors " + JSON.stringify(rmErr) : " \u00b7 no errors")); }
       if (n) console.info("[rm] published " + n + " task.upsert" + (jobs.length > 50 ? " (" + (jobs.length - 50) + " left for the next tick)" : ""));
-    } finally { rmBusy = false; }
+    } finally { if (rmBusy===ctx) rmBusy=false; }
   }
   /* C6: a hub reply is a durable outcome, never a local optimistic patch.
      The existing flat-task writer remains in use. Journal rows use the
@@ -4528,7 +4600,7 @@
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
     boardScope++; flushing = false;
-    fgReset(); synced0 = false; offlineOpened = false;
+    fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false;
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
     treeOpen.clear(); TASK_LOCKS = {}; entries = {}; targetOrder = []; meta = {}; detailOpen = {}; outbox = {}; invTs = ""; invPulled = false; firstPull = true; boardU = 0; lastCloudSig = ""; boardPulled = false; boardDirty = false; REC_SIG = {}; recMigrating = false; TRASH = {}; HELD = {}; CONF = { inv: null, tl: null, ib: null, meta: null, t: null }; localLoaded = false; STALE = false; SEEN = { ent: false, inv: false };   // v105 / v106
@@ -4541,7 +4613,7 @@
     try { localStorage.setItem("wf2_active_board", name); } catch (e) {}
     resetBoardState();
     ENTER = true; updateBoardUI(); refreshGroupLists(); renderAll(); updateCloudStatus(); closeBoardMenu();
-    if (syncReady()) initialSync();           // pulls THIS board's inventory + entries
+    if (syncReady()) Promise.resolve(initialSync()).then(akStart); // pulls THIS board before restarting integrations
     else if (offlineKnown()) offlineLocalOpen(); // reopen only this owner/board's saved copy
   }
 
@@ -5518,11 +5590,12 @@
   }
   function pWishlistOpen() { var h = $("wishRows"); return !!(h && h.offsetParent !== null); }
   async function pRefresh(force) {
-    var api = pApi(); if (!api || akNotReady() || PB.busy) return;
+    var api = pApi(),ctx=rmScope(); if (!ctx || !api || akNotReady() || PB.busy) return;
     PB.busy = true;
     try {
       var needShops = force || !PB.shops || Date.now() - PB.shAt > 10 * 60e3;
       var res = await Promise.all([api.board(), needShops ? api.shops() : Promise.resolve(PB.shops)]);
+      if (!rmCurrent(ctx) || api!==pApi()) return;
       var hid = api.hidden();
       var all = res[0] || []; PB.closed = {};
       all.forEach(function (r) { if (!pOpen(r) && r.from_app === "wf" && r.payload && r.payload.id != null) PB.closed[String(r.payload.id)] = 1; });
@@ -5530,20 +5603,23 @@
       if (needShops) { PB.shops = res[1] || []; PB.shAt = Date.now(); }
       PB.at = Date.now(); PB.err = "";
       akLog("purchase board: " + PB.rows.length + " rows, " + (PB.shops || []).length + " Cost shops");
-    } catch (e) { PB.err = e.message; console.warn("[ak] purchase board failed", e.message); }
+    } catch (e) { if (!rmCurrent(ctx) || api!==pApi()) return; PB.err = e.message; console.warn("[ak] purchase board failed", e.message); }
+    if (!rmCurrent(ctx) || api!==pApi()) return;
     PB.busy = false;
     try { renderWish(); renderHome(); } catch (e) {}
   }
   /* Box change for a board row (drop on a tile, Move to…, drag back to Unsorted). */
   async function pPlan(row, shop) {
-    var api = pApi(); if (!api || !row) return;
+    var api = pApi(),ctx=rmScope(); if (!ctx || !api || !row || PB.rows.indexOf(row)<0) return;
     var prev = row.plan_shop || null;
     row.plan_shop = shop || null; renderWish(); renderHome();
     try {
       var r = shop ? await api.planShop(row, shop) : await api.clearPlan(row);
+      if (!rmCurrent(ctx) || api!==pApi()) return;
       if (r && r.status === "closed") { row.plan_shop = prev; toast("Cost already decided on this \u2014 shop not changed"); pRefresh(); return; }
       if (row.from_app !== "wf") toast(pTitle(row) + " \u2192 " + (shop || "Unsorted"));
     } catch (e) {
+      if (!rmCurrent(ctx) || api!==pApi()) return;
       row.plan_shop = prev; console.warn("[ak] planShop failed", e.message); toast("Couldn\u2019t save the shop \u2014 try again");
     }
     renderWish(); renderHome();

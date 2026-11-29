@@ -11,7 +11,12 @@
   const DOC = 'purchase_plan', PATH = 'shop';
   const OPEN = (r) => !(r.reply && r.reply.status);   // v96: reply->>'status' null = open; anything else is Cost's history
 
-  function WfPurchases(supabase, hub) {
+  function WfPurchases(supabase, hub, opts = {}) {
+    const capture=()=>opts.context && opts.context();
+    const valid=ctx=>!opts.context || (!!ctx && opts.current(ctx));
+    function requireScope(){const ctx=capture();if(!valid(ctx))throw new Error('Purchase account or board changed');return ctx;}
+    const hiddenKey=ctx=>ctx?'wf_purchase_hidden:scope:'+JSON.stringify([ctx.owner]):'wf_purchase_hidden';
+    async function query(make){const ctx=requireScope();let q=make();if(ctx)q=q.setHeader('Authorization','Bearer '+ctx.token);const result=await q;if(!valid(ctx))throw new Error('Purchase account or board changed');return result;}
     const keyOf = (row) => row.plan_key || (row.from_app + ':' + row.payload.id);
 
     return {
@@ -20,9 +25,9 @@
        *  Open = reply status null (open(row)); the Wishlist shows open rows only and uses
        *  closed WF rows to drop its matching local items. Box to show: plan_shop, else Unsorted. */
       async board() {
-        const { data, error } = await supabase.from('akatsuki_purchases')
+        const { data, error } = await query(()=>supabase.from('akatsuki_purchases')
           .select('seq,from_app,src_addr,payload,reply,reply_seq,created_at,plan_key,plan_shop')
-          .order('seq', { ascending: false }).limit(500);
+          .order('seq', { ascending: false }).limit(500));
         if (error) throw new Error(error.message);
         return data || [];
       },
@@ -33,7 +38,7 @@
 
       /** Cost's shop list. Shop boxes pick from this only — no typed names. */
       async shops() {
-        const { data, error } = await supabase.from('akatsuki_shops').select('*').order('name');
+        const { data, error } = await query(()=>supabase.from('akatsuki_shops').select('*').order('name'));
         if (error) throw new Error(error.message);
         return data || [];
       },
@@ -52,10 +57,10 @@
       /** Deleting a Sukkiri (or any non-WF) item in WF hides it on this device only.
        *  It stays open in Cost. */
       hide(row) {
-        const k = 'wf_purchase_hidden', s = new Set(JSON.parse(localStorage.getItem(k) || '[]'));
+        const k = hiddenKey(requireScope()), s = new Set(JSON.parse(localStorage.getItem(k) || '[]'));
         s.add(keyOf(row)); localStorage.setItem(k, JSON.stringify([...s]));
       },
-      hidden() { return new Set(JSON.parse(localStorage.getItem('wf_purchase_hidden') || '[]')); },
+      hidden() { return new Set(JSON.parse(localStorage.getItem(hiddenKey(requireScope())) || '[]')); },
 
       keyOf
     };
