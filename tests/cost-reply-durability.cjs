@@ -20,6 +20,7 @@ function fixture(storage=new Map(),scope={owner,board},seed=true){
   const db={from(table){assert.equal(table,"weekly_focus_entries");const q={method:"read",filters:{}};
     const b={select(){return b;},eq(k,v){q.filters[k]=v;return b;},match(p){Object.assign(q.filters,p);return b;},order(){return b;},range(){return b;},
       upsert(row){q.method="write";q.row=copy(row);return b;},
+      setHeader(k,v){assert.equal(k,"Authorization");q.token=v;return b;},
       then(resolve,reject){return Promise.resolve().then(async()=>{
         const stage=q.method==="write"?"write":"pull";
         const o=q.row?.user_id||c.session.user.id,b=q.row?.board_id||q.filters.board_id;
@@ -27,7 +28,7 @@ function fixture(storage=new Map(),scope={owner,board},seed=true){
         (q.method==="read"?reads:writes).push(copy(q));
         if(hold?.stage===stage){const gate=hold;hold=null;gate.hit();await gate.wait;}
         if(fault?.stage===stage){const f=fault;fault=null;if(f.mode==="lost"){if(q.method==="write")remote.set(remoteKey(o,b),copy(q.row.payload.meta));throw Error("response lost");}return {error:{message:"temporary failure"},data:null};}
-        if(q.method==="write"){assert.equal(q.row.item_key,"__board");remote.set(remoteKey(o,b),copy(q.row.payload.meta));return {error:null};}
+        if(q.method==="write"){assert.equal(q.row.item_key,"__board");if(q.token)assert.equal(q.token,"Bearer token-"+o);remote.set(remoteKey(o,b),copy(q.row.payload.meta));return {error:null};}
         return {data:[{item_key:"__board",payload}],error:null};
       }).then(resolve,reject);}
     };return b;
@@ -89,7 +90,7 @@ function fixture(storage=new Map(),scope={owner,board},seed=true){
     reopen(nextScope={owner:c.session.user.id,board:c.cloud.board},advanceBy=0){
       const next=fixture(storage,nextScope,false);next.advance(advanceBy);next.c.boardPulled=false;next.c.invPulled=false;next.c.loadOutbox();next.c.loadLocal();return next;
     },
-    switch(o,b=board){c.boardScope++;c.session={user:{id:o},access_token:"token-"+o};c.cloud={board:b};c.meta={};c.outbox={};c.entries={};c.akPollBusy=null;c.akPushBusy.clear();c.akHub=makeHub();}
+    switch(o,b=board){c.boardScope++;c.boardWriteFlight=null;c.flushing=false;c.session={user:{id:o},access_token:"token-"+o};c.cloud={board:b};c.meta={};c.outbox={};c.entries={};c.akPollBusy=null;c.akPushBusy.clear();c.akHub=makeHub();}
   };return f;
 }
 const settled=()=>new Promise(setImmediate);
@@ -376,4 +377,156 @@ test("R2D an unreadable journal or invalid scalar cursor holds replies without e
     const g=fixture();g.seedCache();g.storage.set(g.cursorKey(),raw);g.replies([reply()]);await g.c.akPollReplies();
     assert.equal(g.storage.get(g.cursorKey()),raw);assert.equal(g.getWish().done,false);assert.equal(g.storage.has(g.journalKey()),false);
   }
+});
+
+const boardSlot="entry:__board";
+const boardCheckpoint=(f)=>JSON.parse(f.storage.get(f.c.boardConfirmedKey())||"null");
+async function uploadBoard(f){f.enableNetwork();await f.c.flushOutbox();f.enableNetwork(false);}
+
+test("R3A acknowledged Wishlist undo and deletion survive immediate offline reopen before any cache save",async()=>{
+  for(const deletion of [false,true]){
+    const f=fixture();f.seedCache();const oldCache=f.storage.get(f.c.cacheKey());f.replies([reply()]);await f.c.akPollReplies();
+    await uploadBoard(f);assert.equal(f.getRemote().wish[0].done,true);
+    if(deletion)f.c.meta.wish=[];else{f.getWish().done=false;f.getWish().doneAt=null;}
+    f.c.saveWish();await uploadBoard(f);assert.equal(Object.keys(f.c.outbox).length,0);
+    assert.equal(f.storage.get(f.c.cacheKey()),oldCache);
+    const reopened=f.reopen();
+    assert.deepEqual(copy(reopened.c.meta.wish),f.getRemote().wish);
+    if(deletion)assert.equal(reopened.getWish(),undefined);else{assert.equal(reopened.getWish().done,false);assert.equal(reopened.getWish().ak.rseq,10);}
+    assert.equal(reopened.c.meta.places[0].name,"Keep place");
+  }
+});
+test("R3A a delayed pre-write read cannot replace a later confirmed board title or persist the old title",async()=>{
+  const f=fixture();f.seedCache();f.enableNetwork();const g=f.hold("pull"),pull=f.c.cloudPullEntries();await g.started;
+  f.enableNetwork(false);f.getWish().t="Acknowledged title";f.c.saveWish();await uploadBoard(f);
+  const fence=f.c.entryReadApplied;g.release();await pull;f.c.saveCacheNow();
+  assert.equal(f.c.entryReadApplied,fence);assert.equal(f.getWish().t,"Acknowledged title");
+  assert.equal(f.reopen().getWish().t,"Acknowledged title");assert.equal(f.getRemote().wish[0].t,"Acknowledged title");
+});
+test("R3A board confirmation and target order survive before inventory or a complete cache",async()=>{
+  const f=fixture();f.c.invPulled=false;f.getWish().notes="Acknowledged offline note";
+  f.c.targetOrder=["goal-2","goal-1"];f.c.saveWish();await uploadBoard(f);
+  assert.equal(f.storage.has(f.c.cacheKey()),false);assert.equal(f.storage.has(f.c.obKey()),false);
+  const reopened=f.reopen();assert.equal(reopened.getWish().notes,"Acknowledged offline note");
+  assert.deepEqual(copy(reopened.c.targetOrder),["goal-2","goal-1"]);assert.equal(reopened.c.meta.unrelated.keep,true);
+});
+test("R3A dirty keys and immutable operation payload exist before first dispatch",async()=>{
+  const f=fixture();f.seedCache();f.enableNetwork();const g=f.hold("write");
+  f.getWish().t="First submitted";f.c.saveWish();await g.started;
+  const op=f.c.outbox[boardSlot],stored=JSON.parse(f.storage.get(f.c.obKey()))[boardSlot];
+  assert(op.boardOpId);assert.deepEqual(copy(op.dk),["wish"]);assert.deepEqual(stored,copy(op));
+  f.getWish().t="Second edit";f.c.saveWish();
+  assert.equal(op.row.payload.meta.wish[0].t,"First submitted");assert.notEqual(f.c.outbox[boardSlot].boardOpId,op.boardOpId);
+  assert.equal(f.writes[0].token,"Bearer token-A");g.release();await settled();
+  assert.equal(f.getRemote().wish[0].t,"First submitted");assert.equal(boardCheckpoint(f).snapshot.meta.wish[0].t,"First submitted");
+  assert.equal(f.reopen().getWish().t,"Second edit");await f.c.flushOutbox();
+  assert.equal(f.reopen().getWish().t,"Second edit");
+});
+test("R3A failure to persist the board queue prevents network dispatch",async()=>{
+  const f=fixture();f.seedCache();f.getWish().t="Pending";f.c.saveWish();
+  const put=f.c.localStorage.setItem;f.c.localStorage.setItem=(k,v)=>{if(k===f.c.obKey())throw Error("queue quota");return put(k,v)};
+  await uploadBoard(f);assert.equal(f.writes.length,0);assert(f.c.outbox[boardSlot]);
+  assert.equal(f.getRemote().wish[0].t,"Keep my title");assert.equal(f.reopen().getWish().t,"Pending");
+  f.c.localStorage.setItem=put;await uploadBoard(f);assert.equal(f.reopen().getWish().t,"Pending");
+});
+test("R3A confirmation failure after upload retains the operation until durable retry",async()=>{
+  const f=fixture();f.seedCache();f.getWish().t="Server accepted";f.c.saveWish();
+  const put=f.c.localStorage.setItem,ck=f.c.boardConfirmedKey();f.c.localStorage.setItem=(k,v)=>{if(k===ck)throw Error("checkpoint quota");return put(k,v)};
+  await uploadBoard(f);assert.equal(f.getRemote().wish[0].t,"Server accepted");
+  assert(f.c.outbox[boardSlot]);assert(f.storage.has(f.c.obKey()));assert.equal(f.storage.has(ck),false);
+  assert.equal(f.reopen().getWish().t,"Server accepted");f.c.localStorage.setItem=put;await uploadBoard(f);
+  assert.equal(Object.keys(f.c.outbox).length,0);assert.equal(f.reopen().getWish().t,"Server accepted");
+});
+test("R3A checkpoint precedes dequeue and failed cleanup cannot replay an acknowledged old wish",async()=>{
+  const f=fixture();f.seedCache();f.getWish().t="First confirmation";f.c.saveWish();
+  let durable=false;const remove=f.c.localStorage.removeItem;
+  f.c.localStorage.removeItem=k=>{if(k===f.c.obKey()){durable=boardCheckpoint(f)?.snapshot.meta.wish[0].t==="First confirmation";throw Error("dequeue unavailable");}return remove(k)};
+  await uploadBoard(f);assert.equal(durable,true);assert(f.storage.has(f.c.obKey()));
+  const reopened=f.reopen();assert.equal(reopened.getWish().t,"First confirmation");assert.equal(reopened.c.outbox[boardSlot],undefined);
+  const remote=f.getRemote();remote.wish[0].t="Newer cloud title";reopened.remote(remote);reopened.enableNetwork();
+  await reopened.c.cloudPullEntries();await reopened.c.flushOutbox();
+  assert.equal(reopened.writes.length,0);assert.equal(reopened.reopen().getWish().t,"Newer cloud title");
+});
+test("R3A a successor that failed its own outbox save is recovered by the predecessor confirmation",async()=>{
+  const f=fixture();f.seedCache();f.getWish().t="First";f.c.saveWish();const h=f.hold("write");
+  f.enableNetwork();const send=f.c.flushOutbox();await h.started;const put=f.c.localStorage.setItem;
+  f.c.localStorage.setItem=(k,v)=>{if(k===f.c.obKey())throw Error("outbox quota");return put(k,v)};
+  f.getWish().t="Successor";f.getWish().notes="Keep new input";f.c.saveWish();
+  const next=copy(f.c.outbox[boardSlot]);h.release();await send;
+  assert.equal(f.getRemote().wish[0].t,"First");assert.equal(boardCheckpoint(f).after.op.boardOpId,next.boardOpId);
+  const reopened=f.reopen();assert.deepEqual(copy(reopened.c.outbox[boardSlot]),next);assert.equal(reopened.getWish().t,"Successor");assert.equal(reopened.getWish().notes,"Keep new input");
+});
+test("R3A acknowledged metadata and newer authoritative refreshes update only ordinary board fields",async()=>{
+  const f=fixture();f.seedCache();f.getWish().t="First";f.c.saveWish();await uploadBoard(f);
+  const remote=f.getRemote();remote.wish=[];remote.unrelated={remote:true};f.remote(remote);
+  f.enableNetwork();await f.c.cloudPullEntries();f.enableNetwork(false);
+  assert.equal(f.getWish(),undefined);assert.deepEqual(copy(f.reopen().c.meta.unrelated),{remote:true});
+  assert.equal(f.reopen().getWish(),undefined);
+});
+test("R3A a failed fresh checkpoint write keeps earlier offline confirmation and can retry",async()=>{
+  const f=fixture();f.seedCache();f.getWish().t="First";f.c.saveWish();await uploadBoard(f);
+  const ck=f.c.boardConfirmedKey(),before=f.storage.get(ck),remote=f.getRemote();remote.wish[0].t="Remote later";f.remote(remote);
+  const put=f.c.localStorage.setItem;f.c.localStorage.setItem=(k,v)=>{if(k===ck)throw Error("quota");return put(k,v)};
+  f.enableNetwork();await f.c.cloudPullEntries();assert.equal(f.storage.get(ck),before);assert.equal(f.getWish().t,"First");
+  f.c.localStorage.setItem=put;await f.c.cloudPullEntries();assert.equal(f.reopen().getWish().t,"Remote later");
+});
+test("R3A late board response stays in its originating account and board",async()=>{
+  for(const next of [{owner:"B",board},{owner,board:"other"}]){
+    const f=fixture();f.seedCache();f.getWish().t="Original owner";f.c.saveWish();
+    const ck=f.c.boardConfirmedKey(),q=f.c.obKey(),h=f.hold("write");f.enableNetwork();const send=f.c.flushOutbox();await h.started;
+    const stored=f.storage.get(q);f.switch(next.owner,next.board);h.release();await send;
+    assert.equal(f.storage.has(ck),false);assert.equal(f.storage.has(f.c.boardConfirmedKey()),false);
+    assert.equal(f.storage.get(q),stored);assert.equal(f.c.meta.wish,undefined);
+  }
+});
+test("R3A invalid or foreign checkpoint evidence is preserved and blocks board replay",async()=>{
+  for(const bad of ["","{broken",JSON.stringify({v:99}),JSON.stringify({v:1,owner:"B",board,snapshot:{meta:{},targetOrder:[]},before:null,after:null})]){
+    const f=fixture();f.seedCache();f.getWish().t="Pending";f.c.saveWish();const ck=f.c.boardConfirmedKey();f.storage.set(ck,bad);
+    const q=f.storage.get(f.c.obKey());await uploadBoard(f);
+    assert.equal(f.writes.length,0);assert.equal(f.storage.get(ck),bad);assert.equal(f.storage.get(f.c.obKey()),q);assert(f.c.outbox[boardSlot]);
+  }
+});
+test("R3A confirmed queue identity does not consume a later identical explicit edit",async()=>{
+  const f=fixture();f.seedCache();f.getWish().t="Same title";f.c.saveWish();await uploadBoard(f);
+  const before=boardCheckpoint(f).before.op.boardOpId;
+  f.getWish().t="Temporary change";f.c.saveWish();f.getWish().t="Same title";f.c.saveWish();
+  const current=f.c.outbox[boardSlot];assert.notEqual(current.boardOpId,before);
+  const reopened=f.reopen();assert.equal(reopened.c.outbox[boardSlot].boardOpId,current.boardOpId);
+  reopened.enableNetwork();await reopened.c.cloudPullEntries();await reopened.c.flushOutbox();
+  assert.equal(reopened.getRemote().wish[0].t,"Same title");
+});
+test("R3A pending removal of an ordinary metadata key survives offline reopening",async()=>{
+  const f=fixture();f.seedCache();f.getWish().t="First";f.c.saveWish();await uploadBoard(f);
+  delete f.c.meta.unrelated;f.c.saveWish();const reopened=f.reopen();
+  assert.equal(Object.prototype.hasOwnProperty.call(reopened.c.meta,"unrelated"),false);
+  assert(reopened.c.outbox[boardSlot].dk.includes("unrelated"));
+});
+test("R3A confirmation retains no Vault or Chats record bodies during legacy migration",async()=>{
+  const f=fixture();f.seedCache();f.c.recMigrating=true;f.c.meta.cvault=[{id:"v",secret:"private-vault-fixture"}];f.c.meta.cchats=[{id:"c",body:"private-chat-fixture"}];
+  f.getWish().t="Migration board";f.c.saveWish();
+  // The queued snapshot already includes the migration record bodies.
+  // Disable the unrelated post-flush record-migration follow-up in this fixture.
+  f.c.recMigrating=false;await uploadBoard(f);
+  const raw=f.storage.get(f.c.boardConfirmedKey());assert(raw);assert(!raw.includes("private-vault-fixture"));assert(!raw.includes("private-chat-fixture"));
+  assert.equal(f.getRemote().cvault[0].secret,"private-vault-fixture");assert.equal(f.getRemote().cchats[0].body,"private-chat-fixture");
+});
+
+test("R3A reconnect in an already loaded page repairs failed durable dequeue before rebasing a board read",async()=>{
+  const f=fixture();f.seedCache();f.getWish().t="Acknowledged first";f.c.saveWish();
+  const remove=f.c.localStorage.removeItem;f.c.localStorage.removeItem=k=>{if(k===f.c.obKey())throw Error("dequeue unavailable");return remove(k)};
+  await uploadBoard(f);assert.equal(f.c.outbox[boardSlot],undefined);assert(f.storage.has(f.c.obKey()));
+  const remote=f.getRemote();remote.wish[0].t="Newer cloud";f.remote(remote);f.c.localStorage.removeItem=remove;
+  f.c.loadOutbox();assert(f.c.outbox[boardSlot]);const writes=f.writes.length;
+  f.enableNetwork();await f.c.cloudPullEntries();await f.c.flushOutbox();
+  assert.equal(f.c.outbox[boardSlot],undefined);assert.equal(f.writes.length,writes);
+  assert.equal(f.getWish().t,"Newer cloud");assert.equal(f.reopen().getWish().t,"Newer cloud");
+});
+test("R3A board reads started during an active send do not rewrite its pending snapshot",async()=>{
+  const f=fixture();f.seedCache();f.getWish().t="In flight";f.c.saveWish();
+  const g=f.hold("write");f.enableNetwork();const send=f.c.flushOutbox();await g.started;
+  const pending=copy(f.c.outbox[boardSlot]),reads=f.reads.length;await f.c.cloudPullEntries();
+  assert.equal(f.reads.length,reads);assert.deepEqual(copy(f.c.outbox[boardSlot]),pending);
+  g.release();await send;assert.equal(f.reopen().getWish().t,"In flight");
+  const remote=f.getRemote();remote.wish[0].t="Fresh after acknowledgment";f.remote(remote);
+  await f.c.cloudPullEntries();assert.equal(f.getWish().t,"Fresh after acknowledgment");
 });

@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v186", BUILD_N = 186;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v187", BUILD_N = 187;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -3115,14 +3115,17 @@
     var confirmedTasks = {};
     try { confirmedTasks = taskRestoreConfirmed(); }
     catch (e) { OB_ERR = "Confirmed tasks could not be read; local recovery data kept."; }
+    var confirmedBoard=null;
+    try { confirmedBoard=boardRestoreConfirmed(); }
+    catch(e) { OB_ERR="Board confirmation could not be read; local recovery data kept."; }
     var k = cacheKey(), hk = heldKey(); if (!k) return groupLocal;
     var c = null, h = null;
     try { c = JSON.parse(localStorage.getItem(k) || "null"); } catch (e) {}
     try { h = JSON.parse(localStorage.getItem(hk) || "null"); } catch (e) {}
     HELD = (h && typeof h === "object") ? h : {};
     if (!c || c.v !== 1) {
-      if (heldCount() || weekConfirmed.size || Object.keys(confirmedTasks).length || akPurchaseRepliesAvailable() || Object.keys(outbox).some(function (key) { return key.startsWith("entry:" + WEEK_PREFIX); })) {
-        taskOverlayConfirmed(entries,confirmedTasks); overlayRecentWeeks(entries); applyHeld(); applyOutboxLocal(); akRestorePurchaseReplies(); return true;
+      if (confirmedBoard || outbox["entry:"+BOARD_ITEM] || heldCount() || weekConfirmed.size || Object.keys(confirmedTasks).length || akPurchaseRepliesAvailable() || Object.keys(outbox).some(function (key) { return key.startsWith("entry:" + WEEK_PREFIX); })) {
+        boardOverlayConfirmed(confirmedBoard); taskOverlayConfirmed(entries,confirmedTasks); overlayRecentWeeks(entries); applyHeld(); applyOutboxLocal(); akRestorePurchaseReplies(); return true;
       }
       return groupLocal;
     }
@@ -3134,7 +3137,7 @@
     REC_SIG = Object.assign({}, c.sig || {}); TRASH = Object.assign({}, c.trash || {});
     SEEN.ent = Object.keys(ce).length > 0 || Object.keys(CONF.meta || {}).length > 0; SEEN.inv = state.apps.length > 0 || state.study.length > 0;   // v106
     // Synchronously retained acknowledgments can be newer than the board cache.
-    taskOverlayConfirmed(entries,confirmedTasks); overlayRecentWeeks(entries); applyHeld(); applyOutboxLocal(); akRestorePurchaseReplies();
+    boardOverlayConfirmed(confirmedBoard); taskOverlayConfirmed(entries,confirmedTasks); overlayRecentWeeks(entries); applyHeld(); applyOutboxLocal(); akRestorePurchaseReplies();
     console.info("[wf] v105: opened from this device’s copy (" + new Date(c.at).toLocaleString() + ")" + (heldCount() ? " with " + heldCount() + " unsent edit(s) on top" : ""));
     return true;
   }
@@ -3156,7 +3159,14 @@
       if (q.indexOf("entry:") !== 0 || !op.row) return;
       var k = op.row.item_key, p = op.row.payload || {};
       if (rmItemKey(k) && TaskData.writeIssue(entries[k])) return; // keep a confirmed newer format read-only offline
-      if (k === BOARD_ITEM) { (op.dk || []).forEach(function (dk) { if (dk === "__t") { if (Array.isArray(p.targetOrder)) targetOrder = deep(p.targetOrder); } else if (p.meta && p.meta[dk] !== undefined) meta[dk] = deep(p.meta[dk]); }); return; }
+      if (k === BOARD_ITEM) {
+        if (!boardOpValid(op,false)) return;
+        op.dk.forEach(function (dk) {
+          if (dk === "__t") targetOrder=deep(p.targetOrder);
+          else if (Object.prototype.hasOwnProperty.call(p.meta,dk)) meta[dk]=deep(p.meta[dk]);
+          else delete meta[dk];
+        }); return;
+      }
       if (recKey(k)) {
         var K = k.indexOf("__v:") === 0 ? RECK[0] : RECK[1], id = k.slice(K.p.length);
         if (!Array.isArray(meta[K.f])) meta[K.f] = [];
@@ -3391,8 +3401,15 @@
     Object.keys(meta).concat(Object.keys(base)).forEach(function (k) { if (k !== "cvault" && k !== "cchats" && JSON.stringify(meta[k]) !== JSON.stringify(base[k])) dk[k] = 1; });
     if (JSON.stringify(targetOrder) !== JSON.stringify(SNAP.t || [])) dk.__t = 1;
     if (!force && !Object.keys(dk).length) return;
-    boardU = Date.now(); cloudPushEntry(BOARD_ITEM, { targetOrder: targetOrder, meta: boardMetaOut(), u: boardU, b: APP_BUILD });
-    var bop = outbox["entry:" + BOARD_ITEM]; if (bop) { bop.dk = Object.keys(dk); saveOutbox(); }
+    if (!cloudConfigured()) return;
+    boardU=Date.now();
+    var payload=deep({targetOrder:targetOrder,meta:boardMetaOut(),u:boardU,b:APP_BUILD});
+    var issue=taskWriteIssue(BOARD_ITEM,payload); if (issue) { OB_ERR=issue; return; }
+    // Capture identity, dirty keys and detached payload before queue() can
+    // start the upload. Later user edits must not mutate the submitted row.
+    queue("entry:"+BOARD_ITEM,{table:"weekly_focus_entries",onConflict:"user_id,board_id,item_key",
+      row:{board_id:cloud.board,item_key:BOARD_ITEM,payload:payload,updated_at:nowISO()},
+      dk:Object.keys(dk),boardOpId:crypto.randomUUID()});
     SNAP.meta = deep(meta); SNAP.t = deep(targetOrder);
   }
   /* ---- v103: Vault + Chats — one row per record ("__v:<id>" / "__c:<id>"), so a save touches only the record changed.
@@ -3494,6 +3511,7 @@
       if ((op.method==="week-draft" || op.method==="week-insert") && !weekReplayAllowed(op.row.item_key,op)) {
         OB_ERR="A weekly record has a newer or conflicting confirmed version. Pending draft kept for recovery."; continue;
       }
+      var flight=null;
       try {
         var r, taskKey = op.table === "weekly_focus_entries" && (op.row || op.match).item_key;
         if (taskKey && /^(app|study|office):/.test(taskKey) && rmItemKey(taskKey)) {
@@ -3507,6 +3525,19 @@
           if (scope !== boardScope) return;
           taskLocalConfirmed(taskKey,op,confirmed,keys[i]);
           r = {error:null};
+        } else if (keys[i] === "entry:" + BOARD_ITEM) {
+          boardRestoreConfirmed();
+          if (outbox[keys[i]]!==op) continue; // recovered transition owns this slot
+          if (!boardOpValid(op,false)) throw new Error("Board queue scope or format mismatch; kept unsent.");
+          if (!op.boardOpId) op.boardOpId=crypto.randomUUID();
+          if (!saveOutbox()) throw new Error(OB_ERR || "Board queue could not be stored; kept unsent.");
+          var submitted=deep(op), ctx=rmScope();
+          rmAssertScope(ctx);
+          flight={scope:scope}; boardWriteFlight=flight; taskFencePulls();
+          r=await rmQuery(ctx,ctx.client.from(op.table).upsert(Object.assign({user_id:uidv},submitted.row),{onConflict:submitted.onConflict}));
+          rmAssertScope(ctx);
+          if (r.error) throw r.error;
+          boardConfirmWrite(op,submitted); // durable before any dequeue
         } else if (op.method === "delete") r = await sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match));
         else r = await sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), {
           onConflict: op.onConflict, ignoreDuplicates: op.method === "week-insert"
@@ -3535,10 +3566,15 @@
         if (op.table === "weekly_focus_groups" || op.table === "weekly_focus_group_apps") FG_MUTATION++; // invalidate reads begun before this acknowledgment
         if (keys[i] === "inv") { CONF.inv = { apps: deep(op.row.apps), study: deep(op.row.study), office: deep(op.row.office || []) }; if (!outbox.inv) heldClear("inv"); }   // v105: confirmed → it is the cloud copy now
         else if (keys[i] === "entry:" + TL_ITEM || keys[i] === "entry:" + IB_ITEM) { var hs2 = keys[i] === "entry:" + TL_ITEM ? "tl" : "ib"; CONF[hs2] = deep(op.row.payload); if (!outbox[keys[i]]) heldClear(hs2); }
-        else if (keys[i] === "entry:" + BOARD_ITEM) { CONF.meta = deep((op.row.payload && op.row.payload.meta) || {}); CONF.t = deep((op.row.payload && op.row.payload.targetOrder) || []); }
         if (!saveOutbox()) throw new Error(OB_ERR || "Local queue update could not be stored.");
         OB_ERR = null;
       } catch (e) { if (scope !== boardScope) return; if (navigator.onLine) { OB_ERR = String((e && (e.message || e.code)) || "upload failed"); console.warn("[wf] upload failed (" + keys[i] + "): " + OB_ERR); } continue; }
+      finally {
+        if (flight && boardWriteFlight===flight) {
+          boardWriteFlight=null;
+          if (scope===boardScope) taskFencePulls(); // even an uncertain response invalidates in-flight reads
+        }
+      }
     }
     flushing = false; updateCloudStatus(); saveCache();
     if (recMigrating && !Object.keys(outbox).some(function (k) { return k.indexOf("entry:__v:") === 0 || k.indexOf("entry:__c:") === 0; })) {
@@ -3646,7 +3682,7 @@
   }
 
   async function cloudPullEntries() {
-    if (!syncReady()) return;
+    if (!syncReady() || boardWriteFlight) return; // do not merge a board read into an active board write
     var scope = boardScope, board = cloud.board, read = ++entryReadStarted;
     try {
       /* v100: page through — PostgREST caps a select at 1000 rows, and past that the __board row (meta: chats,
@@ -3661,6 +3697,13 @@
         from += PAGE;
       }
       if (scope !== boardScope || read<entryReadApplied) return;
+      // A reconnect can reload a durable queue whose successful dequeue
+      // was interrupted. Repair that transition before re-identifying it
+      // as a pending edit in the cloud merge.
+      if (outbox["entry:"+BOARD_ITEM]) {
+        try { boardRestoreConfirmed(); }
+        catch(e) { OB_ERR="Board confirmation recovery held; previous view kept."; updateCloudStatus(); return; }
+      }
       if (rows.length >= PAGE) console.info("[wf] pulled " + rows.length + " entry rows (paged)");
       if (rows.length) SEEN.ent = true;   // v106
       if (!rows.length && boardKnown("ent")) { emptyWarn("board"); updateCloudStatus(); return; }   // v106: was "seed the cloud from this device" \u2014 that re-uploaded every row over the cloud
@@ -3687,6 +3730,14 @@
       // Before merging the legacy board, recover explicitly pending old
       // review notes without replacing the cloud's confirmed legacy notes.
       if (!recoverLegacyWeekIntent(map)) return;
+      if (map[BOARD_ITEM]) {
+        var pendingBoard=outbox["entry:"+BOARD_ITEM];
+        if (pendingBoard && !boardOpValid(pendingBoard,false)) {
+          OB_ERR="Pending board queue needs recovery; refresh held."; updateCloudStatus(); return;
+        }
+        try { boardAcceptConfirmedRemote(map[BOARD_ITEM]); }
+        catch(e) { OB_ERR="Updated board metadata could not be stored; previous offline confirmation kept."; updateCloudStatus(); return; }
+      }
       entryReadApplied=read; // never apply an older completed refresh over this one
       var recRows = {}, recLocal = { cvault: meta.cvault, cchats: meta.cchats }, recLegacy = {};   // v103
       Object.keys(map).forEach(function (k) { if (recKey(k)) { recRows[k] = map[k]; delete map[k]; delete remoteSubsBy[k]; } });
@@ -3704,7 +3755,10 @@
       delete meta.cvault; delete meta.cchats; recApply(recRows, recLocal, recLegacy);   // v103
       SNAP.meta = SNAP.meta || {}; SNAP.meta.cvault = deep(meta.cvault); SNAP.meta.cchats = deep(meta.cchats);
       var bQ = outbox["entry:" + BOARD_ITEM];   // v104: the queued board write now carries the cloud's other keys, so it can't overwrite them
-      if (bQ && bQ.row) { bQ.row.payload = { targetOrder: targetOrder, meta: boardMetaOut(), u: Date.now() }; bQ.row.updated_at = nowISO(); saveOutbox(); }
+      if (bQ && bQ.row && boardOpValid(bQ,false)) {
+        bQ.row.payload=deep({targetOrder:targetOrder,meta:boardMetaOut(),u:Date.now(),b:bQ.row.payload.b});
+        bQ.row.updated_at=nowISO(); bQ.boardOpId=crypto.randomUUID(); saveOutbox();
+      }
       CONF.meta = CONF.meta || {};
       if (!boardPulled && HELD.dk && Object.keys(HELD.dk).length) {   // v105: a pre-pull edit lands on top of the pulled board — lists merge three-way, scalars keep the local value
         Object.keys(HELD.dk).forEach(function (k) { var h = HELD.dk[k], l = h.v, c = k === "__t" ? targetOrder : meta[k], m = (Array.isArray(l) && Array.isArray(c)) ? merge3(h.base, l, c) : l; if (k === "__t") targetOrder = m; else meta[k] = m; });
@@ -4406,6 +4460,114 @@
      The existing flat-task writer remains in use. Journal rows use the
      existing owner/board/item PK; no new RPC, schema or pilot activation. */
   var RM_JOURNAL = "__rm_request:", RM_MARKERS = "wfRoadmapCommits";
+  /* R3A: preserve accepted ordinary board metadata independently of the
+     debounced full cache (which may not yet have inventory). The queue
+     transition survives cold reopen. Vault/Chats bodies stay in their
+     existing record storage or unsent migration outbox. */
+  var boardWriteFlight = null;
+  function boardConfirmOwner() {
+    var owner=session && session.user ? session.user.id : (offlineKnown() ? storedUid() : null);
+    return owner && owner===obUid() && cloud && cloud.board ? owner : null;
+  }
+  function boardConfirmedKey() {
+    var owner=boardConfirmOwner();
+    return owner ? "wf_board_confirmed:"+JSON.stringify([owner,cloud.board]) : null;
+  }
+  function boardPayloadValid(p) {
+    return taskObject(p) && taskObject(p.meta) && Array.isArray(p.targetOrder);
+  }
+  function boardOpValid(op,requireId) {
+    var owner=boardConfirmOwner(), row=op && op.row;
+    return !!(owner && taskObject(op) && op.table==="weekly_focus_entries" &&
+      (op.method==null || op.method==="upsert") && taskObject(row) &&
+      row.board_id===cloud.board && row.item_key===BOARD_ITEM &&
+      (row.user_id==null || row.user_id===owner) && boardPayloadValid(row.payload) &&
+      Array.isArray(op.dk) && op.dk.every(function(k){return typeof k==="string" && !!k;}) &&
+      new Set(op.dk).size===op.dk.length &&
+      (!requireId && op.boardOpId==null || typeof op.boardOpId==="string" && /^[a-f0-9-]{36}$/.test(op.boardOpId)));
+  }
+  function boardSnapshot(p) {
+    if (!boardPayloadValid(p)) throw new Error("Invalid board metadata snapshot; confirmation kept.");
+    var m=deep(p.meta); delete m.cvault; delete m.cchats;
+    return {meta:m,targetOrder:deep(p.targetOrder)};
+  }
+  function boardHasRecords(p) {
+    return Object.prototype.hasOwnProperty.call(p.meta,"cvault") ||
+      Object.prototype.hasOwnProperty.call(p.meta,"cchats");
+  }
+  function boardProof(op,requireId) {
+    if (op===null) return null;
+    if (!boardOpValid(op,requireId)) throw new Error("Board queue scope or format mismatch; kept unsent.");
+    var clean=deep(op), records=boardHasRecords(clean.row.payload);
+    delete clean.row.payload.meta.cvault; delete clean.row.payload.meta.cchats;
+    // Every new or rebased operation has a distinct ID. Legacy migration
+    // record bodies are retained only in the original unsent queue.
+    return {op:clean,records:records};
+  }
+  function boardProofValid(proof) {
+    return proof===null || taskObject(proof) && typeof proof.records==="boolean" &&
+      boardOpValid(proof.op,true) && !boardHasRecords(proof.op.row.payload);
+  }
+  function boardReadConfirmed() {
+    var key=boardConfirmedKey(); if (!key) return null;
+    var raw=localStorage.getItem(key); if (raw===null) return null;
+    var saved=JSON.parse(raw);
+    if (!taskObject(saved) || saved.v!==1 || saved.owner!==boardConfirmOwner() || saved.board!==cloud.board ||
+        !boardPayloadValid(saved.snapshot) || boardHasRecords(saved.snapshot) ||
+        !boardProofValid(saved.before) || !boardProofValid(saved.after)) {
+      throw new Error("Invalid board confirmation; original evidence kept for recovery.");
+    }
+    return saved;
+  }
+  function boardStoreConfirmed(saved) {
+    var key=boardConfirmedKey();
+    if (!key) throw new Error("Board confirmation scope unavailable; queue retained.");
+    try { localStorage.setItem(key,JSON.stringify(saved)); }
+    catch(e) { throw new Error("Confirmed board metadata could not be preserved on this device; queue retained."); }
+  }
+  function boardRestoreConfirmed() {
+    var saved=boardReadConfirmed(); if (!saved) return null;
+    var q="entry:"+BOARD_ITEM, memory=outbox[q] || null, durable=taskReadStoredQueue()[q] || null;
+    var a=boardProof(memory,false), b=boardProof(durable,false);
+    if ((!rmSame(a,saved.before) && !rmSame(a,saved.after)) ||
+        (!rmSame(b,saved.before) && !rmSame(b,saved.after))) return saved;
+    if (!rmSame(a,saved.after)) {
+      if (!saved.after) delete outbox[q];
+      else if (!saved.after.records) outbox[q]=deep(saved.after.op);
+      else if (rmSame(b,saved.after)) outbox[q]=deep(durable);
+      else throw new Error("Pending legacy board record migration needs recovery; queue retained.");
+    }
+    if (!rmSame(b,saved.after)) saveOutbox(); // transition covers a failed cleanup
+    return saved;
+  }
+  function boardOverlayConfirmed(saved) {
+    if (!saved) return;
+    var chats=meta.cchats;
+    meta=deep(saved.snapshot.meta);
+    if (chats!==undefined) meta.cchats=chats;
+    CONF.meta=deep(saved.snapshot.meta); CONF.t=deep(saved.snapshot.targetOrder);
+    targetOrder=deep(CONF.t); SNAP.meta=deep(meta); SNAP.t=deep(targetOrder);
+    SEEN.ent=true;
+  }
+  function boardAcceptConfirmedRemote(payload) {
+    var saved=boardReadConfirmed(); if (!saved) return;
+    var snapshot=boardSnapshot(payload);
+    if (!rmSame(snapshot,saved.snapshot)) {
+      saved.snapshot=snapshot;
+      boardStoreConfirmed(saved);
+    }
+  }
+  function boardConfirmWrite(op,submitted) {
+    var q="entry:"+BOARD_ITEM, latest=outbox[q] || null;
+    var before=boardProof(taskReadStoredQueue()[q] || null,true);
+    var after=boardProof(latest===op ? null : latest,true);
+    if (after && after.records && !rmSame(before,after))
+      throw new Error("Newer legacy board record migration is not yet durable; queue retained.");
+    boardStoreConfirmed({v:1,owner:boardConfirmOwner(),board:cloud.board,
+      snapshot:boardSnapshot(submitted.row.payload),before:before,after:after});
+    CONF.meta=deep(submitted.row.payload.meta); CONF.t=deep(submitted.row.payload.targetOrder);
+  }
+
   function rmScope() {
     return signedIn() && sb && session.access_token && cloud && cloud.board ?
       {generation:boardScope,owner:session.user.id,board:cloud.board,client:sb,token:session.access_token} : null;
@@ -5056,7 +5218,7 @@
       if (n && !confirm(n + (n > 1 ? " changes haven\u2019t" : " change hasn\u2019t") + " reached the cloud yet" + (navigator.onLine ? "" : " (you\u2019re offline)") + ".\n\nSigning out now discards " + (n > 1 ? "them" : "it") + " on this device. Sign out anyway?")) {
         cloudSetStatus("Still signed in. " + n + " change" + (n > 1 ? "s" : "") + " waiting to upload \u2014 " + (navigator.onLine ? "retrying now." : "they go up when you\u2019re back online."), true); flushOutbox(); return;
       }
-      var gone = [obKey(), heldKey(), cacheKey(), fgScopeKey(), weekRowsKey(), weekDraftSelectionKey(), taskConfirmedKey()];   // v105: this account's local copy and queue leave with it
+      var gone = [obKey(), heldKey(), cacheKey(), fgScopeKey(), weekRowsKey(), weekDraftSelectionKey(), taskConfirmedKey(), boardConfirmedKey()];   // v105: this account's local copy and queue leave with it
       if (sb) { try { await sb.auth.signOut(); } catch (e) {} }
       gone.forEach(function (k) { try { if (k) localStorage.removeItem(k); } catch (e) {} });
       session = null; resetBoardState(); renderAll(); renderAuthUI(); updateCloudStatus();   // v100: never carry one account's board into the next
@@ -5303,7 +5465,7 @@
      boards AND on sign-out / account change — otherwise the old account's data (incl. meta.cvault)
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
-    boardScope++; flushing = false;
+    boardScope++; flushing = false; boardWriteFlight=null;
     fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false; if (typeof weekResetSync === "function") weekResetSync();
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
