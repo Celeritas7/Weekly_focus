@@ -107,6 +107,7 @@ def serve(connect, port=0):
 
 
 def check_pilot(connect, browser):
+    from playwright.sync_api import expect
     with serve(connect) as url:
         devices=[]
         for width in (1280,390):
@@ -170,7 +171,7 @@ def check_pilot(connect, browser):
             # complete pull/flush/pull pass rather than vanish into the busy flag.
             page.evaluate("window.dispatchEvent(new Event('online'))")
             held.continue_()
-            page.wait_for_function("document.querySelector('#pilot-input-status').textContent === ''")
+            expect(page.locator("#pilot-input-status")).to_have_text("")
             page.get_by_text("Synced · revision 1",exact=True).wait_for()
             assert len(requests) == 4, "coalesced wake-up must execute a second sync pass"
             page.remove_listener("request",count_entry)
