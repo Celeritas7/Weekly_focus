@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v172", BUILD_N = 172;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v173", BUILD_N = 173;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -221,14 +221,38 @@
   /* ---------------- subtask progress ---------------- */
   function subs(k) { var a = getEntry(k).subtasks; return Array.isArray(a) ? a : []; }
   function subCompletionAttrs(k, x) {
-    var issue = STALE ? "Update Weekly Focus before editing this newer board." : taskWriteIssue(k);
-    if (!STALE && previewSync && previewSync.supportsRepeat && previewSync.supportsRepeat(k)) issue = "";
+    var issue = checklistIssue(k);
     if (!issue && !x.done) issue = TaskEngine.completion(subs(k), x.id).reason;
     return issue ? ' disabled aria-disabled="true" data-completion-blocked="1" title="' + esc(issue) + '"' : '';
   }
+  function checklistIssue(k) {
+    if (STALE) return "Update Weekly Focus before editing this newer board.";
+    if (previewSync) return typeof previewSync.supportsCompletion === "function" && previewSync.supportsCompletion(k) ? "" : "This checklist is not enabled in the sync preview.";
+    return taskWriteIssue(k);
+  }
+  // One validated completion command for all task surfaces. The preview uses
+  // only its revision-aware adapter; production keeps its guarded flat writer.
+  function completeChecklistTask(k, sid, button) {
+    if (!k || !sid || (button && button.disabled)) return false;
+    var issue = checklistIssue(k);
+    if (issue) { toast(issue); return false; }
+    var rows = normSubs(subs(k));
+    var task = rows.find(function (x) { return String(x.id) === String(sid); });
+    if (!task) { toast("This task no longer exists."); return false; }
+    var done = !task.done, result = TaskEngine.command(rows, { type: "done", id: sid, done: done });
+    if (!result.ok) { toast(result.reason); return false; }
+    if (previewSync) { previewSync.complete(k, sid, done); return true; }
+    if (!patch(k, { subtasks: result.items })) return false;
+    renderAll();
+    if (SP_OPEN === k) paintLifeSheet();
+    return true;
+  }
+  function pilotParkingAttrs() {
+    return previewSync ? ' disabled aria-disabled="true"' : '';
+  }
   function taskReadOnlyHtml(k) {
     if (!STALE && previewSync && previewSync.supportsRepeat && previewSync.supportsRepeat(k))
-      return '<p class="task-readonly">Complete each branch after finishing its subtasks.</p>';
+      return '<p class="task-readonly">Complete each branch after finishing its subtasks. Parking, bringing back and revisit-date changes are unavailable in the sync preview.</p>';
     var issue = STALE ? "Update Weekly Focus before editing this newer board." : taskWriteIssue(k);
     return issue ? '<p class="task-readonly" role="status">' + esc(issue) + '</p>' : '';
   }
@@ -878,7 +902,7 @@
   }
   function subCtxChips(x) { return (x.ctx || []).map(function (id) { return '<span class="hchip ctx" title="' + esc(ctxLabel(id)) + '">@' + esc(ctxShort(id)) + '</span>'; }).join(""); }
   var LAT_OPEN = {};
-  function latBtn(x) { return '<button class="sub-lat" data-act="latpark" title="Park this for later \u2014 it leaves the list but stays in the count">\u23f8</button>'; }
+  function latBtn(x) { return '<button class="sub-lat" data-act="latpark"' + pilotParkingAttrs() + ' title="Park this for later \u2014 it leaves the list but stays in the count">\u23f8</button>'; }
   function latStripHtml(id) {
     var pk = parkedSubs(subs(id)); if (!pk.length) return "";
     var open = !!LAT_OPEN[id];
@@ -888,9 +912,9 @@
         return '<li data-sid="' + esc(x.id) + '"><span class="lat-t">' + esc(x.t || "task") + '</span>' +
           '<span class="lat-when">' + esc(agoLabel(x.latAt)) + (x.when ? " \u00b7 " + esc(hFmt(String(x.when).slice(0, 10))) : "") + '</span>' +
           (x.ctx && x.ctx.length ? subCtxChips(x) : "") +
-          '<label class="lat-rvw' + (x.rv ? " on" : "") + '" title="Revisit on \u2014 set a date to come back to this">' + (x.rv ? "\u21bb " + esc(hFmt(x.rv)) : "\u21bb revisit") + '<input type="date" data-latrv="1" value="' + esc(x.rv || "") + '"></label>' +
-          '<button class="lat-act" data-act="latback" title="Put it back in the list">Bring back</button>' +
-          '<button class="lat-act done" data-act="latdone"' + subCompletionAttrs(id, x) + '>Done</button></li>';
+          '<label class="lat-rvw' + (x.rv ? " on" : "") + '" title="Revisit on \u2014 set a date to come back to this">' + (x.rv ? "\u21bb " + esc(hFmt(x.rv)) : "\u21bb revisit") + '<input type="date" data-latrv="1"' + pilotParkingAttrs() + ' value="' + esc(x.rv || "") + '"></label>' +
+          '<button class="lat-act" data-act="latback"' + pilotParkingAttrs() + ' title="Put it back in the list">Bring back</button>' +
+          '<button class="lat-act done" data-act="latdone"' + subCompletionAttrs(id, x) + '>' + (x.done ? "Reopen" : "Done") + '</button></li>';
       }).join("") + '</ul>' : "") + '</div>';
   }
   function subFlagBtn(x) {
@@ -2267,12 +2291,13 @@
     if (a === "latpark" || a === "latback" || a === "latdone") {
       var lli = act.closest("[data-sid]"); if (!lli) return;
       var lsid = lli.getAttribute("data-sid"), cur = null;
+      if (a === "latdone") { completeChecklistTask(key, lsid, act); return; }
+      if (act.disabled || previewSync) return;
       normSubs(subs(key)).forEach(function (x) { if (x.id === lsid) cur = x; });
       if (!cur) return;
       var pat = {};
       if (a === "latpark") { pat = { lat: true, latAt: Date.now() }; LAT_OPEN[key] = true; }
       else if (a === "latback") { pat = { lat: false, latAt: 0, rv: "" }; }
-      else { pat = { done: true }; }
       if (!patch(key, { subtasks: normSubs(subs(key)).map(function (x) { return x.id === lsid ? Object.assign({}, x, pat, { u: Date.now() }) : x; }) })) return;
       renderAll();
       if (a === "latpark") toast("Parked \u2014 in \u201cFor later\u201d, out of Today and the calendar.");
@@ -2317,11 +2342,9 @@
       return;
     }
     if (a === "subtoggle") {
-      var sid = e.target.closest("[data-sid]").getAttribute("data-sid");
-      if (previewSync) { previewSync.toggle(key, sid); return; }
-      var subs_norm = normSubs(subs(key));   // backfill ids
-      patch(key, { subtasks: subs_norm.map(function (x) { return x.id === sid ? Object.assign({}, x, { done: !x.done, u: Date.now() }) : x; }) });
-      renderCols(); renderPulse(); renderFive(); return;
+      var row = act.closest("[data-sid]");
+      if (row) completeChecklistTask(key, row.getAttribute("data-sid"), act);
+      return;
     }
     if (a === "subdel") {
       var sid2 = e.target.closest("[data-sid]").getAttribute("data-sid");
@@ -2492,7 +2515,7 @@
   document.addEventListener("click", function (e) { if (e.target.id === "buildSheet") closeBuildSheet(); if (e.target.id === "wishSheet") closeWishSheet(); if (e.target.id === "fgSheet") closeFgSheet(); if (e.target.id === "lifeSheet") closeLifeSheet(); });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape" && SP_OPEN) closeLifeSheet(); });
   document.addEventListener("change", function (e) {
-    var rvi = e.target.closest ? e.target.closest("[data-latrv]") : null; if (!rvi) return;
+    var rvi = e.target.closest ? e.target.closest("[data-latrv]") : null; if (!rvi || rvi.disabled || previewSync) return;
     var li = rvi.closest("[data-sid]"), card = rvi.closest("[data-key]");
     if (!li || !card) return;
     var k2 = card.getAttribute("data-key"), s2 = li.getAttribute("data-sid"), v2 = rvi.value || "";
@@ -6063,9 +6086,8 @@
       if (a === "ttoggle") { patch(k, { targetDone: !targetDone(k) }); renderPulse(); renderFive(); renderTodayScreen(); return; }
       if (a === "stoggle") { patch(k, { done: !(entries[k] && entries[k].done) }); renderTodayScreen(); renderCalScreen(); return; }
       if (a === "sub2") {
-        var sid2h = el.getAttribute("data-hsid");
-        patch(k, { subtasks: normSubs(subs(k)).map(function (x) { return x.id === sid2h ? Object.assign({}, x, { done: !x.done, u: Date.now() }) : x; }) });
-        renderTodayScreen(); renderCols(); renderCalScreen(); return;
+        completeChecklistTask(k, el.getAttribute("data-hsid"), el);
+        return;
       }
       if (a === "tray") { trayOpen = !trayOpen; renderTodayScreen(); return; }
       if (a === "sdel") { delete entries[k]; save(); cloudDeleteEntry(k); renderTodayScreen(); renderCalScreen(); toast("Removed from that day."); return; }
@@ -6207,6 +6229,7 @@
             if (!itemById(key)) return;
             entries[key] = payload;
             renderAll(); refreshBuildSheet();
+            if (SP_OPEN === key) paintLifeSheet();
           }, openBuildSheet);
         }
       } catch (e) {}

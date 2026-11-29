@@ -43,7 +43,43 @@ def check_lifecycle(admin, connect):
         assert batch("late import",create) == "deleted"
         assert not admin.execute("""select has_function_privilege('wf_demo_cc',
             'wf_demo.batch(text,text,jsonb,boolean)','execute')""").fetchone()[0]
+        board = "completion-batch"
+        nested = dict(repeatChecklist=True,notes="preserve",subtasks=[
+            {"id":"parent","done":False},{"id":"child","parentId":"parent","done":False,"history":[1],"lat":True},
+            {"id":"hidden","parentId":"parent","archived":True,"done":False}])
+        a,b="app:nested-a","app:nested-b"
+        assert batch("create nested",[edit(i,0,"create",payload=nested) for i in (a,b)]) == "applied"
+        def receipt_counts():
+            return tuple(admin.execute(f"select count(*) from wf_demo.{table} where owner_id=%s and board=%s",
+                         (owner,board)).fetchone()[0] for table in ("receipts","batch_receipts"))
+        before=receipt_counts()
+        leaf=edit(a,1,"done",sub="child",value=True)
+        blocked=[leaf,edit(b,1,"done",sub="parent",value=True)]
+        assert batch("nested blocked",blocked) == "blocked"
+        assert read(a)==read(b)==(1,nested) and receipt_counts()==before
+        assert batch("duplicate item",[leaf,edit(a,1,"done",sub="parent",value=True)]) == "refused"
+        assert read(a)==read(b)==(1,nested) and receipt_counts()==before
+        valid=[leaf,edit(b,1,"done",sub="child",value=True)]
+        assert batch("nested leaves",valid) == "applied"
+        assert batch("nested leaves",valid) == "replayed"
+        assert receipt_counts()==(before[0]+2,before[1]+1)
+        assert batch("nested parents",[edit(i,2,"done",sub="parent",value=True) for i in (a,b)]) == "applied"
+        saved_a,saved_b=read(a),read(b)
+        before=receipt_counts()
+        assert batch("stale reopen",[edit(a,3,"done",sub="child",value=False),edit(b,2,"done",sub="child",value=False)]) == "conflict"
+        assert read(a)==saved_a and read(b)==saved_b and receipt_counts()==before
+        reopen=[edit(i,3,"done",sub="child",value=False) for i in (a,b)]
+        assert batch("nested reopen",reopen) == "applied"
+        assert batch("nested reopen",reopen) == "replayed"
+        for i in (a,b):
+            revision, data=read(i)
+            assert revision==4 and data["notes"]=="preserve"
+            assert all(not n["done"] for n in data["subtasks"])
+            assert data["subtasks"][1]["history"]==[1] and data["subtasks"][1]["lat"] is True
+            assert data["subtasks"][2]==nested["subtasks"][2]
+        assert receipt_counts()==(before[0]+2,before[1]+1)
     print("PASS atomic bulk rollback, import replay, tombstone restore and closed board fence")
+    print("PASS nested bulk parent block and stale reopen roll back all entries and receipts; valid replay and ancestor reopen")
 
 
 def check_branch_restore(admin, connect):

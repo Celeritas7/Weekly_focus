@@ -1,5 +1,5 @@
 import {openTaskOutbox} from "/js/wf-revision-outbox.mjs";
-const item = "app:pilot", board = "pilot", owner = document.body.dataset.pilot;
+const item = "app:pilot", board = document.body.dataset.pilotBoard || "pilot", owner = document.body.dataset.pilot;
 let display, sheet, revision, shown, pending, draft, busy = false, ready = false, syncAgain = false;
 const status = document.querySelector("#pilot-status");
 const controls = document.querySelector("#pilot-review");
@@ -18,7 +18,7 @@ function editBlocked() {
 function paintInputState() {
   const reason = editBlocked();
   if (inputStatus.textContent !== reason) inputStatus.textContent = reason;
-  document.querySelectorAll('[data-act="subtoggle"],[data-archive-id]').forEach(button => {
+  document.querySelectorAll('[data-act="subtoggle"],[data-act="latdone"],[data-hact="sub2"],[data-archive-id]').forEach(button => {
     if (reason && !button.disabled) {
       button.dataset.pilotInputLock = "1";
       button.disabled = true;
@@ -149,7 +149,7 @@ function submit(intent) {
     await queue.enqueue(item,base,intent);
   });
 }
-window.__WF_SEED = {apps:[{id:item,name:"Sync practice",group:"General"}],targets:[item],
+window.__WF_SEED = {apps:[{id:item,name:"Sync practice",group:board==="pilot-completion" ? "Special" : "General"}],targets:[item],
   entries:{[item]:{active:true}},meta:{},previewSync:{
     mount(update,open) {
       display=update; sheet=open;
@@ -176,11 +176,13 @@ window.__WF_SEED = {apps:[{id:item,name:"Sync practice",group:"General"}],target
       submit({field:"archived",sub,value});
     },
     supportsRepeat(key) { return key===item && shown?.repeatChecklist === true; },
-    toggle(key,sub) {
+    supportsCompletion(key) { return key===item && shown?.repeatChecklist === true; },
+    complete(key,sub,value) {
       const task = shown?.subtasks.find(task=>task.id===sub);
       if (key!==item || !task || editBlocked()) { paintInputState(); return; }
-      if (!WFTaskEngine.command(shown.subtasks,{type:"done",id:sub,done:!task.done}).ok) return;
-      submit({field:"done",sub,value:!task.done});
+      if (typeof value!=="boolean" || value===!!task.done ||
+          !WFTaskEngine.command(shown.subtasks,{type:"done",id:sub,done:value}).ok) return;
+      submit({field:"done",sub,value});
     }
   }};
 window.__wfSb={auth:{onAuthStateChange(){},getSession:async()=>({data:{session:{

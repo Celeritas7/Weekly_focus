@@ -3,6 +3,9 @@ on:
   pull_request:
     paths:
       - 'js/wf-revision-*.mjs'
+      - 'js/weekly-focus-app.js'
+      - 'js/wf-task-engine.js'
+      - 'js/wf-task-data.js'
       - 'tests/task-db/**'
       - 'tests/task-outbox.cjs'
       - 'tests/task-writers.cjs'

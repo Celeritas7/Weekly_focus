@@ -1,0 +1,9 @@
+# C4 — Consistent checklist completion
+
+All existing checklist completion surfaces use the same command and explicit desired state. This includes the full detail card, list/flow/agenda, Today, Calendar and For later. The command validates the current task identity and graph before dispatch. The synthetic preview uses its existing observed-revision outbox; production retains the existing guarded flat-task writer and nested-task write restrictions.
+
+For later now displays Done or Reopen according to the task state. Completion and reopen do not unpark a task or change its revisit date. Parking, bringing back and revisit-date edits are explicitly unavailable in the isolated sync preview, since its narrow endpoint does not support those operations on nested checklists. These controls remain available through the existing production path. The C3 busy/pending/review lock covers the completion controls on every surface.
+
+The isolated browser fixture exercises the actual detail, Special flow list, Today, Calendar and For later controls at desktop and phone widths. It verifies blocked parent input, native disabling during a held request, accepted child and parent completion, and reopening ancestors while retaining history, unrelated fields and parked status. The existing C3 two-device conflict suite remains intact. Additional tests exercise the guarded production path, preview adapter dispatch, and the existing atomic bulk endpoint (valid/replayed batches, blocked parent, duplicate item and stale revision rejection with rollback of rows and receipts). No new bulk completion UI or batch transport is introduced. 
+
+Version v173 refreshes the app's offline asset cache. This phase does not change production database schema, activate the revision writer, implement C5–C7, or establish physical-device acceptance.
