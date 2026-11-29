@@ -2013,3 +2013,20 @@ body.wdrag .wtile.empty{opacity:1;filter:none}
 .week-history label[hidden] { display: none; }
 .week-history select { max-width: 100%; }
 .week-history p { white-space: pre-wrap; }
+
+/* F1 — weekly reference controls fit narrow screens without horizontal scroll. */
+.week-ref-panel { margin: 12px 0 16px; padding: 12px; border: 1px solid var(--line, #9995); border-radius: 12px; }
+.week-ref-panel summary { cursor: pointer; font-weight: 650; }
+.week-ref-panel p,.week-ref-panel small { font-size: .85em; line-height: 1.45; }
+.week-ref-controls,.week-ref-carry { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,160px),1fr)); align-items: end; gap: 8px; margin: 10px 0; }
+.week-ref-panel label { display: grid; gap: 4px; min-width: 0; }
+.week-ref-panel select { font: inherit; width: 100%; min-width: 0; max-width: 100%; min-height: 36px; }
+.week-ref-panel button { min-height: 36px; }
+.week-ref-card { border-top: 1px solid var(--line,#9995); padding: 10px 0; overflow-wrap:anywhere; }
+.week-ref-count { font-variant-numeric: tabular-nums; margin: 4px 0; }
+.week-ref-card progress { display: block; width: 100%; height: 9px; margin: 5px 0; }
+.week-ref-card ul { padding: 0; margin: 8px 0 0; list-style: none; }
+.week-ref-card li { display:flex; gap:8px; align-items:center; justify-content:space-between; padding:4px 0; }
+.week-ref-card li span { min-width:0; }
+.week-ref-card li small { display:block; }
+.week-ref-card li button { flex:none; }

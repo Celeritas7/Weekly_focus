@@ -193,6 +193,44 @@ async function realFixture(cached=false,expired=false){
     assert.equal(await page.locator('#fiveGrid [data-sid="one"]').count(),1);
     await context.close();
   });
+  await run('weekly goal task references deduplicate branches, preserve saved history and carry original identities',async()=>{
+    for(const width of [390,1280]){
+      const {context,page,errors}=await fixture('tree',{width});
+      await page.locator('[data-sphere-view="scrWeek"]').click();
+      await page.locator('#weekInput').fill('2026-11-16');
+      await page.locator('#weekRefGoal').selectOption('g');
+      await page.locator('#weekRefProject').selectOption('app:fixture');
+      await page.locator('#weekRefTask').selectOption('p');
+      await page.locator('#weekRefAdd').click();
+      await page.locator('#weekRefTask').selectOption('a');
+      await page.locator('#weekRefAdd').click();
+      const panel=page.locator('#weekRefPanel'),list=page.locator('#weekRefList');
+      assert.match(await list.innerText(),/1 of 2 complete · 50%/);
+      assert.equal(await list.locator('[data-week-ref-remove]').count(),2);
+      assert.equal(await page.locator('#weekRefTask option[value="old"]').count(),0);
+      assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+2));
+      await page.locator('#eowNotes').fill('Keep the historical scope');
+      await page.locator('#saveWeekProgress').click();
+      const history=page.locator('#weekHistoryBody');
+      await history.getByText('Fixture goal · 1 of 2 complete · 50% (linked tasks)',{exact:true}).waitFor();
+      await page.locator('#weekInput').fill('2026-11-23');
+      assert.equal(await list.locator('[data-week-ref-remove]').count(),0);
+      await page.locator('#weekRefSource').selectOption({index:1});
+      await page.locator('#weekRefCarry').click();
+      assert.equal(await list.locator('[data-week-ref-remove]').count(),1);
+      assert.match(await list.innerText(),/Plan route/);
+      assert.match(await list.innerText(),/1 of 2 complete · 50%/);
+      assert.equal(await page.locator('#eowNotes').inputValue(),'');
+      await list.locator('[data-week-ref-remove]').click();
+      assert.equal(await list.locator('[data-week-ref-remove]').count(),0);
+      await page.locator('#weekInput').fill('2026-11-20');
+      assert.equal(await list.locator('[data-week-ref-remove]').count(),2);
+      assert.match(await history.innerText(),/Keep the historical scope/);
+      assert.match(await history.innerText(),/1 of 2 complete · 50%/);
+      assert.deepEqual(errors,[]);
+      await context.close();
+    }
+  });
   await run('signed-out session shows login and keeps private app UI hidden',async()=>{
     const {context,page,errors}=await fixture('signedout');
     await page.getByRole('button',{name:'Continue with Google'}).waitFor();

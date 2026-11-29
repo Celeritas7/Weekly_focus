@@ -222,3 +222,108 @@ test('Sphere blockers retain nested order and parked work, excluding archived br
   assert.equal(E.checklistSummary([]).kind,'none');
   assert.equal(E.checklistSummary([task('a','missing')]).kind,'unresolved');
 });
+
+/* F1: stable weekly references, deduplicated leaf progress and review capture. */
+const ref=(itemKey,taskId)=>({itemKey,taskId});
+const project=(itemKey,subtasks,extra={})=>({itemKey,entry:{subtasks},...extra});
+test('F1 linked parent, child and duplicate leaf count each original leaf once across projects',()=>{
+  const sources=[project('app:a',tree()),project('app:b',[task('a',null,true)])];
+  const refs=[ref('app:a','root'),ref('app:a','group'),ref('app:a','a'),ref('app:a','a'),ref('app:b','a')];
+  const before=JSON.stringify([sources,refs]),p=E.referenceSummary(sources,refs);
+  assert.equal(p.done,3);assert.equal(p.total,4);assert.equal(p.pct,.75);assert.equal(p.refs.length,4);
+  assert.deepEqual(p.remaining.map(r=>[r.itemKey,r.taskId]),[['app:a','root'],['app:a','group'],['app:a','b']]);
+  assert.equal(JSON.stringify([sources,refs]),before);
+});
+test('F1 selecting a single leaf includes itself, not its siblings; renamed task retains identity',()=>{
+  const rows=tree(),p=E.referenceSummary([project('app:a',rows)],[ref('app:a','a')]);
+  assert.equal(p.done,1);assert.equal(p.total,1);
+  const renamed=rows.map(t=>t.id==='a'?{...t,t:'New display name'}:t);
+  const next=E.referenceSummary([project('app:a',renamed)],[ref('app:a','a')]);
+  assert.equal(next.refs[0].title,'New display name');assert.equal(next.refs[0].taskId,'a');assert.equal(next.total,1);
+});
+test('F1 archived/deleted branches are excluded and parked work remains in count',()=>{
+  const rows=tree().concat(task('old','root',false,{archived:true}),task('hidden','old'),task('deleted','root',false,{del:true}),task('park','root',false,{lat:true}));
+  const p=E.referenceSummary([project('app:a',rows)],[ref('app:a','root'),ref('app:a','hidden'),ref('app:a','deleted')]);
+  assert.equal(p.done,2);assert.equal(p.total,4);assert.equal(p.inactive,2);
+  assert(p.remaining.some(r=>r.taskId==='park'&&r.parked));
+  assert(!p.remaining.some(r=>['old','hidden','deleted'].includes(r.taskId)));
+  const restored=E.command(rows,{type:'restore',id:'old'},{now:100});
+  assert(restored.ok);assert.equal(E.referenceSummary([project('app:a',restored.items)],[ref('app:a','root')]).total,5);
+});
+test('F1 parent wrappers are not leaves after archiving their last child and closure remains separate',()=>{
+  const p=E.referenceSummary([project('app:a',[task('p',null),task('c','p',false,{archived:true})])],[ref('app:a','p')]);
+  assert.equal(p.total,0);assert.equal(p.kind,'empty-active');assert.equal(p.refs[0].pending,true);
+  const q=E.referenceSummary([project('app:a',[task('p',null),task('c','p',true)])],[ref('app:a','p')]);
+  assert.equal(q.done,1);assert.equal(q.total,1);assert.equal(q.refs[0].pending,true);
+  assert.deepEqual(q.remaining.map(r=>r.taskId),['p']);
+});
+test('F1 unavailable, invalid, legacy-derived and future-format references never guess a different task',()=>{
+  const sources=[project('app:valid',[task('real',null,true),{t:'legacy title'}]),
+    project('app:bad',[task('dup',null),task('dup',null)]),
+    {itemKey:'app:future',entry:{taskSchemaVersion:99,subtasks:[task('x',null,true)]}}];
+  const refs=[ref('app:valid','real'),ref('app:valid',D.legacyId('legacy title')),ref('app:missing','x'),ref('app:bad','dup'),ref('app:future','x')];
+  const p=E.referenceSummary(sources,refs);
+  assert.equal(p.kind,'unresolved');assert.equal(p.pct,null);assert.equal(p.unresolved,4);assert.equal(p.total,1);
+  assert.deepEqual(E.referenceChoices(sources[0].entry).map(x=>x.id),['real']);
+  assert.deepEqual(E.referenceChoices(sources[1].entry),[]);assert.deepEqual(E.referenceChoices(sources[2].entry),[]);
+});
+test('F1 project inactivity does not delete references or add archived progress',()=>{
+  const p=E.referenceSummary([project('app:a',tree(),{inactive:true})],[ref('app:a','root')]);
+  assert.equal(p.inactive,1);assert.equal(p.total,0);assert.equal(p.refs[0].title,'root');assert.equal(p.refs[0].kind,'inactive');
+});
+function referenceContext(){
+  const part=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)+a.length));
+  const writes=[],goals=[{id:'g',name:'Goal'},{id:'h',name:'Other'}],items={'app:a':{id:'app:a',name:'Project A'},'app:b':{id:'app:b',name:'Project B'}};
+  const c={TaskEngine:E,TaskData:D,meta:{goals},entries:{'app:a':{active:true,goals:['g'],subtasks:tree()},'app:b':{active:true,subtasks:[task('a',null)]}},
+    itemIndex:items,itemById:k=>items[k],isActive:it=>c.entries[it.id]?.active===true,fgArchived:()=>false,
+    goalById:id=>goals.find(g=>g.id===id)||null,goalList:()=>goals,
+    selectedWeek:()=>c.week,week:'2026-11-18',weekEditorAvailable:()=>c.ready,ready:true,previewSync:null,
+    save(){},cloudPushBoard(){writes.push(JSON.parse(JSON.stringify(c.meta.weekGoalRefs)));},$:()=>null,
+    isWeekReview:(key,r)=>key.startsWith('__week_review:')&&r?.format===1&&Array.isArray(r.goals)&&Array.isArray(r.items)};
+  vm.createContext(c);
+  vm.runInContext(part('  function canonicalWeek(value)','  function weekIdentity(value)'),c);
+  vm.runInContext(part('  function weekRefId(','  async function saveWeeklyReview()'),c);
+  c.writes=writes;return c;
+}
+const plainRefs=x=>JSON.parse(JSON.stringify(x));
+test('F1 weekly references persist canonical week and tuple identities without copying or editing tasks',()=>{
+  const c=referenceContext(),before=JSON.stringify(c.entries);
+  assert(c.weekRefAdd('g','app:a','root'));assert(c.weekRefAdd('g','app:a','a'));
+  assert(!c.weekRefAdd('g','app:a','a'));assert(c.weekRefAdd('g','app:b','a'));
+  assert.equal(c.meta.weekGoalRefs.length,3);assert.equal(c.writes.length,3);
+  assert.equal(c.meta.weekGoalRefs[0].week,'2026-11-16');
+  assert.equal(c.meta.weekGoalRefs[0].id,JSON.stringify(['2026-11-16','g','app:a','root']));
+  assert.equal(JSON.stringify(c.entries),before);
+  const first=c.meta.weekGoalRefs[0].id;c.week='2026-11-23';
+  assert(!c.weekRefRemove(first));assert(c.weekRefAdd('g','app:a','root'));assert.equal(c.meta.weekGoalRefs.length,4);
+  c.week='2026-11-20';assert(c.weekRefRemove(first));assert.equal(c.meta.weekGoalRefs.length,3);
+  assert.equal(JSON.stringify(c.entries),before);
+});
+test('F1 stable weekly references hold invalid evidence, unavailable tasks and unsafe edit gates',()=>{
+  const c=referenceContext(),bad=[{id:'wrong',week:'2026-11-16',goal:'g',itemKey:'app:a',taskId:'root'}];
+  c.meta.weekGoalRefs=bad;assert.equal(c.weekRefRows(),null);assert(!c.weekRefAdd('g','app:a','root'));assert.equal(c.meta.weekGoalRefs,bad);
+  delete c.meta.weekGoalRefs;c.ready=false;assert(!c.weekRefAdd('g','app:a','root'));
+  c.ready=true;c.previewSync={};assert(!c.weekRefAdd('g','app:a','root'));c.previewSync=null;
+  c.week='bad date';assert(!c.weekRefAdd('g','app:a','root'));c.week='2026-11-16';
+  assert(!c.weekRefAdd('missing','app:a','root'));assert(!c.weekRefAdd('g','app:a','missing'));assert.equal(c.writes.length,0);
+});
+test('F1 scoped snapshot totals stay fixed after later task completion and explicit carry uses only still-open original references',()=>{
+  const c=referenceContext();c.weekRefAdd('g','app:a','root');c.weekRefAdd('g','app:a','a');
+  const snapshot={format:1,week:'2026-11-16',goals:plainRefs(c.weekRefProgress('2026-11-16',c.weekRefRows(),c.weekRefProjects())),items:[]};
+  const key='__week_review:fixture';c.entries[key]=snapshot;const prior=JSON.stringify(snapshot);
+  assert.equal(snapshot.goals[0].taskProgress.total,3);assert.equal(snapshot.goals[0].taskProgress.done,2);
+  c.week='2026-11-23';assert.equal(c.weekRefCarry(key),1);assert.equal(c.weekRefCarry(key),0);
+  assert.deepEqual(plainRefs(c.meta.weekGoalRefs.filter(r=>r.week==='2026-11-23').map(r=>r.taskId)),['root']);
+  c.entries['app:a'].subtasks=c.entries['app:a'].subtasks.map(t=>({...t,done:true}));
+  const live=c.weekRefProgress('2026-11-23',c.weekRefRows(),c.weekRefProjects());
+  assert.equal(live[0].taskProgress.done,3);assert.equal(JSON.stringify(snapshot),prior);
+  c.week='2026-11-30';assert.equal(c.weekRefCarry(key),0);assert.equal(JSON.stringify(snapshot),prior);
+});
+test('F1 unresolved goal and task links remain visible until explicitly unlinked',()=>{
+  const c=referenceContext();c.weekRefAdd('g','app:a','root');
+  c.goalById=()=>null;delete c.entries['app:a'];
+  const progress=c.weekRefProgress('2026-11-16',c.weekRefRows(),c.weekRefProjects());
+  assert.equal(progress.length,1);assert.equal(progress[0].taskProgress.kind,'unresolved');
+  assert.equal(progress[0].taskProgress.refs[0].taskId,'root');assert.equal(c.meta.weekGoalRefs.length,1);
+  assert(c.weekRefRemove(c.meta.weekGoalRefs[0].id));assert.equal(c.meta.weekGoalRefs.length,0);
+});
