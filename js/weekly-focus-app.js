@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v176", BUILD_N = 176;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v177", BUILD_N = 177;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -188,13 +188,92 @@
      Archiving a group hides its apps everywhere (Week, Today, The Five) without touching their entries.
      Restore brings them back; they leave The Five on archive, so star again after restoring. */
   var FG = { groups: [], map: {}, warned: false }, FG_OPEN = null, FG_ARCH_OPEN = false, VIEW_FOCUS = false, FG_COLL = {};
+  var FG_SCOPE = null, FG_READY = false, FG_MUTATION = 0, FG_READ = 0;
   try {
-    var vfSaved = localStorage.getItem("wf2_view_focus");   // v94: no saved choice on this device → open in Focus view
+    var vfSaved = localStorage.getItem("wf2_view_focus");   // device-wide layout preference, not group navigation
     VIEW_FOCUS = vfSaved === null ? localStorage.getItem("wf2_view_grouped") !== "1" : vfSaved === "1";
-    var fgc = JSON.parse(localStorage.getItem("wf_fg_cache") || "null"); if (fgc && Array.isArray(fgc.groups)) { FG.groups = fgc.groups; FG.map = fgNormMap(fgc.map); }
-    FG_COLL = JSON.parse(localStorage.getItem("wf_fg_collapsed") || "{}") || {};
   } catch (e) {}
-  function fgSaveLocal() { try { localStorage.setItem("wf_fg_cache", JSON.stringify({ groups: FG.groups, map: FG.map })); localStorage.setItem("wf_fg_collapsed", JSON.stringify(FG_COLL)); } catch (e) {} }
+  // Never infer ownership from wf2_last_uid or the old unowned wf_fg_cache /
+  // wf_fg_collapsed. Those legacy values stay intact for manual recovery.
+  function fgOwner() { return signedIn() ? session.user.id : (offlineKnown() ? storedUid() : null); }
+  function fgScopeKey() {
+    var owner = fgOwner();
+    return owner && cloud && cloud.board ? "wf_fg_scope:" + JSON.stringify([owner, cloud.board]) : null;
+  }
+  function fgReset() {
+    FG = { groups: [], map: {}, warned: false }; FG_SCOPE = null; FG_READY = false;
+    FG_MUTATION++; FG_READ++;
+    FG_OPEN = null; FG_ARCH_OPEN = false; FG_COLL = {}; FG_PEEK = {};
+    FGS = { open: false, gid: null, q: "", ung: false };
+    closeFgSheet();
+    var hd = $("fgsHead"), bd = $("fgsBody");
+    if (hd) hd.textContent = ""; if (bd) bd.textContent = "";
+  }
+  function fgCanEdit() {
+    return !STALE && (!!window.__WF_SEED ||
+      (FG_READY && FG_SCOPE && FG_SCOPE === fgScopeKey() && fgOwner() === obUid()));
+  }
+  function fgRequireEdit() {
+    if (fgCanEdit()) return true;
+    toast(STALE ? "Update Weekly Focus before editing groups." : "Focus groups are not ready for this account and board. Sync once online to edit them.");
+    return false;
+  }
+  function fgIsOperation(op) {
+    return !!op && (op.table === "weekly_focus_groups" || op.table === "weekly_focus_group_apps");
+  }
+  function fgOperationInScope(op, owner, board) {
+    var row = op.method === "delete" ? op.match : op.row;
+    return !!row && row.board_id === board && (row.user_id == null || row.user_id === owner);
+  }
+  // Existing outboxes already have an account/board key. Overlay only those
+  // addressed to this scope, including deletes, without consuming any queue entry.
+  function fgOverlayPending(groups, map) {
+    var owner = fgOwner(), board = cloud.board, deleted = new Set();
+    Object.keys(outbox).forEach(function (qk) {
+      var op = outbox[qk];
+      if (!fgIsOperation(op) || !fgOperationInScope(op, owner, board) || op.table !== "weekly_focus_groups") return;
+      var row = op.method === "delete" ? op.match : op.row, gid = row.id;
+      if (!gid) return;
+      groups = groups.filter(function (g) { return g.id !== gid; });
+      if (op.method === "delete") deleted.add(gid);
+      else groups.push(Object.assign({}, row));
+    });
+    Object.keys(outbox).forEach(function (qk) {
+      var op = outbox[qk];
+      if (!fgIsOperation(op) || !fgOperationInScope(op, owner, board) || op.table !== "weekly_focus_group_apps") return;
+      var row = op.method === "delete" ? op.match : op.row, k = row.item_key, gid = row.group_id;
+      if (!k || !gid) return;
+      var ids = (map[k] || []).filter(function (x) { return x !== gid; });
+      if (op.method !== "delete" && !deleted.has(gid)) ids.push(gid);
+      if (ids.length) map[k] = ids; else delete map[k];
+    });
+    if (deleted.size) Object.keys(map).forEach(function (k) {
+      var ids = map[k].filter(function (gid) { return !deleted.has(gid); });
+      if (ids.length) map[k] = ids; else delete map[k];
+    });
+    return { groups: groups, map: map };
+  }
+  function fgLoadLocal() {
+    fgReset();
+    var key = fgScopeKey(); if (!key) return false;
+    FG_SCOPE = key;
+    try {
+      var c = load(key);
+      if (c.v === 1 && Array.isArray(c.groups)) {
+        FG.groups = c.groups; FG.map = fgNormMap(c.map);
+        FG_COLL = c.collapsed && typeof c.collapsed === "object" ? c.collapsed : {};
+        FG_READY = true;
+      }
+    } catch (e) {}
+    var pending = fgOverlayPending(FG.groups, FG.map);
+    FG.groups = pending.groups; FG.map = pending.map;
+    return FG_READY || FG.groups.length > 0 || Object.keys(FG.map).length > 0;
+  }
+  function fgSaveLocal() {
+    if (!FG_READY || !FG_SCOPE || FG_SCOPE !== fgScopeKey()) return;
+    try { localStorage.setItem(FG_SCOPE, JSON.stringify({ v: 1, groups: FG.groups, map: FG.map, collapsed: FG_COLL })); }
+    catch (e) { console.warn("[fg] could not store the scoped offline group cache", e && e.message); }
+  }
   function fgById(id) { for (var i = 0; i < FG.groups.length; i++) if (FG.groups[i].id === id) return FG.groups[i]; return null; }
   /* v91: an app can sit in several groups. FG.map[k] = [groupId, …]. It hides only when EVERY group it is in is archived. */
   function fgNormMap(m) { var o = {}; Object.keys(m || {}).forEach(function (k) { var v = m[k]; v = Array.isArray(v) ? v : v ? [v] : []; if (v.length) o[k] = v; }); return o; }
@@ -205,6 +284,7 @@
   function fgOf(k) { return fgLiveOf(k)[0] || null; }
   function fgArchived(k) { var gs = fgGroupsOf(k); return gs.length > 0 && gs.every(function (g) { return !!g.archived_at; }); }
   function fgSet(k, gid, on) {
+    if (!fgRequireEdit() || !itemById(k) || (on && !fgById(gid))) return false;
     var ids = fgIds(k).slice(), i = ids.indexOf(gid);
     if (on && i < 0) ids.push(gid); else if (!on && i >= 0) ids.splice(i, 1); else return false;
     if (ids.length) FG.map[k] = ids; else delete FG.map[k];
@@ -370,16 +450,19 @@
   }
   function syncRanks() { var nf = fiveApps().length; rankedApps().forEach(function (k, i) { var r = i < nf ? i + 1 : MAX_TARGETS + 1 + (i - nf); if (getEntry(k).rank !== r) patch(k, { rank: r }); }); }
   function fgCreate(name) {
+    if (!fgRequireEdit()) return null;
     var ord = FG.groups.reduce(function (m, g) { return Math.max(m, g.ord || 0); }, 0) + 1;
     var g = { id: "g_" + uid(), name: name, note: null, hue: null, ord: ord, focus: false, archived_at: null };
     FG.groups.push(g); fgPushGroup(g); return g;
   }
   function fgAssign(k, gid) {   // chip popover: toggle one group; "" = leave every group
+    if (!fgRequireEdit() || !itemById(k) || (gid && !fgById(gid))) return;
     if (!gid) { fgIds(k).slice().forEach(function (x) { fgSet(k, x, false); }); renderAll(); toast(labelFor(k).name + " → no group"); return; }
     var on = !fgHas(k, gid); fgSet(k, gid, on); renderAll();
     var g = fgById(gid); toast(labelFor(k).name + (on ? " → " : " out of ") + (g ? g.name : "group"));
   }
   function fgArchive(g, on) {
+    if (!fgRequireEdit() || fgById(g.id) !== g) return;
     var n = fgMembers(g.id).length;
     g.archived_at = on ? nowISO() : null; fgPushGroup(g);
     if (on) { pruneTargets(); save(); cloudPushBoard(); }
@@ -387,9 +470,11 @@
     toast(on ? "“" + g.name + "” archived — " + n + " app" + (n === 1 ? "" : "s") + " hidden. Restore from Archived groups." : "“" + g.name + "” restored — " + n + " app" + (n === 1 ? "" : "s") + " back.");
   }
   function fgDelete(g) {
+    if (!fgRequireEdit() || fgById(g.id) !== g) return;
+    FG_MUTATION++;
     Object.keys(FG.map).forEach(function (k) { if (fgHas(k, g.id)) { var ids = fgIds(k).filter(function (x) { return x !== g.id; }); if (ids.length) FG.map[k] = ids; else delete FG.map[k]; } delete outbox["fgm:" + k + "|" + g.id]; });
     FG.groups = FG.groups.filter(function (x) { return x.id !== g.id; }); fgSaveLocal();
-    if (cloudConfigured()) queue("fg:" + g.id, { method: "delete", table: "weekly_focus_groups", match: { board_id: cloud.board, id: g.id } });   // members cascade
+    if (FG_SCOPE && FG_SCOPE === fgScopeKey()) queue("fg:" + g.id, { method: "delete", table: "weekly_focus_groups", match: { user_id: fgOwner(), board_id: cloud.board, id: g.id } });   // members cascade
     renderAll(); toast("Group deleted — its apps are ungrouped.");
   }
   /* v90a · Assign sheet: pick a group, tap apps to add/remove. One list, search, "add all shown". */
@@ -403,10 +488,12 @@
     }).sort(function (a, b) { var ra = rankOf(a.id) || 999, rb = rankOf(b.id) || 999; return ra - rb || a.name.toLowerCase().localeCompare(b.name.toLowerCase()); });
   }
   function openFgSheet(gid) {
-    var live = fgLive(); if (!live.length) { var nm = prompt("Name your first group"); if (!nm || !nm.trim()) return; gid = fgCreate(nm.trim()).id; }
+    if (!fgRequireEdit()) return;
+    var live = fgLive(); if (!live.length) { var nm = prompt("Name your first group"); if (!nm || !nm.trim()) return; var created = fgCreate(nm.trim()); if (!created) return; gid = created.id; }
     FGS.open = true; FGS.gid = gid || (fgLive()[0] || {}).id; FGS.q = "";
     paintFgSheet(); var m = $("fgSheet"); if (m) m.classList.add("open");
-    setTimeout(function () { var i = $("fgsQ"); if (i && window.matchMedia("(pointer:fine)").matches) i.focus(); }, 60);
+    var sheetScope = boardScope;
+    setTimeout(function () { if (sheetScope !== boardScope || !FGS.open) return; var i = $("fgsQ"); if (i && window.matchMedia("(pointer:fine)").matches) i.focus(); }, 60);
   }
   function closeFgSheet() { FGS.open = false; var m = $("fgSheet"); if (m) m.classList.remove("open"); }
   function paintFgSheet() {
@@ -2502,9 +2589,10 @@
     var key = keyOf(act);
     if (a === "subreminder") { var reminderRow=act.closest('[data-sid]'); if(key && reminderRow) openSubReminder(key,reminderRow.getAttribute('data-sid')); return; }
     if (a === "rank") { RANK_OPEN = RANK_OPEN === key ? null : key; renderCols(); renderFive(); return; }
+    if (/^fg(pick|set|new|assign|stab|stog|sall|sung|focus|ren|arch|rest|del|add)$/.test(a) && !fgRequireEdit()) return;
     if (a === "fgpick") { FG_OPEN = FG_OPEN === key ? null : key; renderCols(); return; }
     if (a === "fgset") { FG_OPEN = null; fgAssign(key, act.getAttribute("data-fg")); return; }
-    if (a === "fgnew") { FG_OPEN = null; var fgn = prompt("New group name"); if (fgn && fgn.trim()) { var ng = fgCreate(fgn.trim()); if (FGS.open) { FGS.gid = ng.id; renderCols(); paintFgsTabs(); paintFgsList(); } else if (key) fgAssign(key, ng.id); else renderAll(); } else renderCols(); return; }
+    if (a === "fgnew") { FG_OPEN = null; var fgn = prompt("New group name"); if (fgn && fgn.trim()) { var ng = fgCreate(fgn.trim()); if (!ng) return; if (FGS.open) { FGS.gid = ng.id; renderCols(); paintFgsTabs(); paintFgsList(); } else if (key) fgAssign(key, ng.id); else renderAll(); } else renderCols(); return; }
     if (a === "fgassign") { openFgSheet(null); return; }
     if (a === "fgsclose") { closeFgSheet(); return; }
     if (a === "fgstab") { FGS.gid = act.getAttribute("data-fg"); paintFgsTabs(); paintFgsList(); return; }
@@ -2918,7 +3006,8 @@
     updateCloudStatus(); console.info("[wf] v105: offline open with an expired session — showing this device’s copy; sync resumes when the token refreshes online");
   }
   function loadLocal() {   // on open, before any pull: the last pulled copy + this device's unsent edits on top
-    var k = cacheKey(), hk = heldKey(); if (!k) return false;
+    var groupLocal = fgLoadLocal(); // scoped outbox is loaded before the group cache and the first render
+    var k = cacheKey(), hk = heldKey(); if (!k) return groupLocal;
     var c = null, h = null;
     try { c = JSON.parse(localStorage.getItem(k) || "null"); } catch (e) {}
     try { h = JSON.parse(localStorage.getItem(hk) || "null"); } catch (e) {}
@@ -2927,7 +3016,7 @@
       if (heldCount() || Object.keys(outbox).some(function (key) { return key.startsWith("entry:" + WEEK_PREFIX); })) {
         applyHeld(); applyOutboxLocal(); return true;
       }
-      return false;
+      return groupLocal;
     }
     var ce = c.entries || {};
     CONF.inv = deep(c.inv); CONF.tl = ce[TL_ITEM] ? deep(ce[TL_ITEM]) : null; CONF.ib = ce[IB_ITEM] ? deep(ce[IB_ITEM]) : null; CONF.meta = deep(c.meta || {}); CONF.t = deep(Array.isArray(c.t) ? c.t : []);
@@ -3270,6 +3359,10 @@
       var op = outbox[keys[i]];
       if (!op || (keys[i] === "entry:" + BOARD_ITEM && (!boardPulled || weekLegacyBlocked)) || (keys[i] === "inv" && !invPulled)) continue;   // v104 (R1): a whole-document write never goes up before its first pull
       if (STALE) continue;   // hold every queued write until this client updates
+      if ((op.table === "weekly_focus_groups" || op.table === "weekly_focus_group_apps") &&
+          (FG_SCOPE !== fgScopeKey() || !fgOperationInScope(op, uidv, cloud.board))) {
+        OB_ERR = "A Focus-group change has an unmatched account or board; kept unsent."; continue;
+      }
       // Inspect the remote task format before replaying offline task edits/deletes.
       if (!boardPulled && op.table === "weekly_focus_entries" && /^(app|study|office):/.test(op.row ? op.row.item_key : op.match.item_key)) continue;
       var taskIssue = op.table === "weekly_focus_entries" ? taskWriteIssue(op.row ? op.row.item_key : op.match.item_key, op.row && op.row.payload) : "";
@@ -3297,6 +3390,7 @@
           if (outbox[keys[i]] === op) { entries[op.row.item_key] = stored; weekRecent.set(op.row.item_key,stored); }
         }
         if (outbox[keys[i]] === op) delete outbox[keys[i]];   // v104: a newer edit queued while this one was in flight stays queued
+        if (op.table === "weekly_focus_groups" || op.table === "weekly_focus_group_apps") FG_MUTATION++; // invalidate reads begun before this acknowledgment
         if (keys[i] === "inv") { CONF.inv = { apps: deep(op.row.apps), study: deep(op.row.study), office: deep(op.row.office || []) }; if (!outbox.inv) heldClear("inv"); }   // v105: confirmed → it is the cloud copy now
         else if (keys[i] === "entry:" + TL_ITEM || keys[i] === "entry:" + IB_ITEM) { var hs2 = keys[i] === "entry:" + TL_ITEM ? "tl" : "ib"; CONF[hs2] = deep(op.row.payload); if (!outbox[keys[i]]) heldClear(hs2); }
         else if (keys[i] === "entry:" + BOARD_ITEM) { CONF.meta = deep((op.row.payload && op.row.payload.meta) || {}); CONF.t = deep((op.row.payload && op.row.payload.targetOrder) || []); }
@@ -3311,33 +3405,43 @@
 
   function boardSig() { return JSON.stringify({ e: entries, t: targetOrder, m: meta }); }
   function fgPushGroup(g) {
-    g.updated_at = nowISO(); fgSaveLocal(); if (!cloudConfigured()) return;
-    queue("fg:" + g.id, { table: "weekly_focus_groups", onConflict: "user_id,board_id,id", row: { board_id: cloud.board, id: g.id, name: g.name, note: g.note || null, hue: typeof g.hue === "number" ? g.hue : null, ord: g.ord || 0, focus: !!g.focus, archived_at: g.archived_at || null, updated_at: g.updated_at } });
+    if (!fgCanEdit()) return;
+    FG_MUTATION++; g.updated_at = nowISO();
+    if (FG_SCOPE && FG_SCOPE === fgScopeKey())
+      queue("fg:" + g.id, { table: "weekly_focus_groups", onConflict: "user_id,board_id,id", row: { user_id: fgOwner(), board_id: cloud.board, id: g.id, name: g.name, note: g.note || null, hue: typeof g.hue === "number" ? g.hue : null, ord: g.ord || 0, focus: !!g.focus, archived_at: g.archived_at || null, updated_at: g.updated_at } });
+    fgSaveLocal();
   }
   function fgPushMember(k, gid, on) {
-    fgSaveLocal(); if (!cloudConfigured()) return;
-    queue("fgm:" + k + "|" + gid, on ? { table: "weekly_focus_group_apps", onConflict: "user_id,board_id,item_key,group_id", row: { board_id: cloud.board, item_key: k, group_id: gid, updated_at: nowISO() } }
-                                     : { method: "delete", table: "weekly_focus_group_apps", match: { board_id: cloud.board, item_key: k, group_id: gid } });
+    if (!fgCanEdit()) return;
+    FG_MUTATION++;
+    if (FG_SCOPE && FG_SCOPE === fgScopeKey())
+      queue("fgm:" + k + "|" + gid, on ? { table: "weekly_focus_group_apps", onConflict: "user_id,board_id,item_key,group_id", row: { user_id: fgOwner(), board_id: cloud.board, item_key: k, group_id: gid, updated_at: nowISO() } }
+                                       : { method: "delete", table: "weekly_focus_group_apps", match: { user_id: fgOwner(), board_id: cloud.board, item_key: k, group_id: gid } });
+    fgSaveLocal();
   }
   async function cloudPullGroups() {
-    if (!syncReady()) return;
-    var scope = boardScope, board = cloud.board;
+    if (!syncReady() || !FG_SCOPE || FG_SCOPE !== fgScopeKey()) return;
+    var scope = boardScope, board = cloud.board, owner = fgOwner(), key = FG_SCOPE, client = sb;
+    var read = ++FG_READ, mutation = FG_MUTATION;
+    function current() {
+      return scope === boardScope && client === sb && signedIn() && key === FG_SCOPE && key === fgScopeKey() &&
+        read === FG_READ && mutation === FG_MUTATION;
+    }
     try {
-      var a = await sb.from("weekly_focus_groups").select("id,name,note,hue,ord,focus,archived_at,updated_at").eq("board_id", board);
-      if (scope !== boardScope) return;
+      var a = await client.from("weekly_focus_groups").select("id,name,note,hue,ord,focus,archived_at,updated_at").eq("user_id", owner).eq("board_id", board);
+      if (!current()) return;
       if (a.error) throw a.error;
-      var b = await sb.from("weekly_focus_group_apps").select("item_key,group_id").eq("board_id", board);
-      if (scope !== boardScope) return;
+      var b = await client.from("weekly_focus_group_apps").select("item_key,group_id").eq("user_id", owner).eq("board_id", board);
+      if (!current()) return;
       if (b.error) throw b.error;
-      var groups = a.data || [], map = {};
+      var map = {};
       (b.data || []).forEach(function (r) { (map[r.item_key] = map[r.item_key] || []).push(r.group_id); });
-      Object.keys(outbox).forEach(function (qk) {                 // pending local writes win
-        var op = outbox[qk];
-        if (qk.indexOf("fg:") === 0) { var gid = qk.slice(3); groups = groups.filter(function (g) { return g.id !== gid; }); if (op.method !== "delete") groups.push(Object.assign({}, op.row)); }
-        if (qk.indexOf("fgm:") === 0) { var pr = qk.slice(4).split("|"), ik = pr[0], gd = pr[1], arr = (map[ik] || []).filter(function (x) { return x !== gd; }); if (op.method !== "delete") arr.push(gd); if (arr.length) map[ik] = arr; else delete map[ik]; }
-      });
-      if (fgSigOf(groups, map) !== fgSigOf(FG.groups, FG.map)) { FG.groups = groups; FG.map = map; fgSaveLocal(); syncRender(); }
-    } catch (e) { if (!FG.warned) { FG.warned = true; console.warn("[fg] focus groups not synced — run docs/focus-groups.sql in Supabase", e && e.message); } }
+      var next = fgOverlayPending(a.data || [], map);
+      var changed = !FG_READY || fgSigOf(next.groups, next.map) !== fgSigOf(FG.groups, FG.map);
+      FG.groups = next.groups; FG.map = next.map; FG_READY = true;
+      fgSaveLocal(); // an empty successful pull is also an owned, usable cache
+      if (changed) syncRender();
+    } catch (e) { if (current() && !FG.warned) { FG.warned = true; console.warn("[fg] focus groups not synced — keeping this account/board's last copy", e && e.message); } }
   }
   // Preserve in-progress typing across a sync-driven re-render: the never-saved
   // "Add subtask" box, plus whatever field is focused (value + caret).
@@ -4176,7 +4280,7 @@
       if (n && !confirm(n + (n > 1 ? " changes haven\u2019t" : " change hasn\u2019t") + " reached the cloud yet" + (navigator.onLine ? "" : " (you\u2019re offline)") + ".\n\nSigning out now discards " + (n > 1 ? "them" : "it") + " on this device. Sign out anyway?")) {
         cloudSetStatus("Still signed in. " + n + " change" + (n > 1 ? "s" : "") + " waiting to upload \u2014 " + (navigator.onLine ? "retrying now." : "they go up when you\u2019re back online."), true); flushOutbox(); return;
       }
-      var gone = [obKey(), heldKey(), cacheKey()];   // v105: this account's local copy and queue leave with it
+      var gone = [obKey(), heldKey(), cacheKey(), fgScopeKey()];   // v105: this account's local copy and queue leave with it
       if (sb) { try { await sb.auth.signOut(); } catch (e) {} }
       gone.forEach(function (k) { try { if (k) localStorage.removeItem(k); } catch (e) {} });
       session = null; resetBoardState(); renderAll(); renderAuthUI(); updateCloudStatus();   // v100: never carry one account's board into the next
@@ -4424,6 +4528,7 @@
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
     boardScope++; flushing = false;
+    fgReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false;
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
     treeOpen.clear(); TASK_LOCKS = {}; entries = {}; targetOrder = []; meta = {}; detailOpen = {}; outbox = {}; invTs = ""; invPulled = false; firstPull = true; boardU = 0; lastCloudSig = ""; boardPulled = false; boardDirty = false; REC_SIG = {}; recMigrating = false; TRASH = {}; HELD = {}; CONF = { inv: null, tl: null, ib: null, meta: null, t: null }; localLoaded = false; STALE = false; SEEN = { ent: false, inv: false };   // v105 / v106
@@ -4437,6 +4542,7 @@
     resetBoardState();
     ENTER = true; updateBoardUI(); refreshGroupLists(); renderAll(); updateCloudStatus(); closeBoardMenu();
     if (syncReady()) initialSync();           // pulls THIS board's inventory + entries
+    else if (offlineKnown()) offlineLocalOpen(); // reopen only this owner/board's saved copy
   }
 
   function createBoard() {
