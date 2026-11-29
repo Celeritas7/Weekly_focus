@@ -765,7 +765,7 @@ scenario('C7 delete versus edit keeps remote file and local pre-delete history',
     for(const f of [a,b]){await f.ready('A');await f.saved(rows=>rows.some(r=>r.id==='delete-me'));}
     await a.context.setOffline(true);await a.page.locator('.wfc-file').click();
     await a.page.click('[data-wfa="more"]');
-    a.page.once('dialog',d=>d.accept());await a.page.click('[data-wfa="del"]');
+    await a.page.click('[data-wfa="del"]'); // fixture already accepts confirmation dialogs
     const deleted=(await a.saved(rows=>rows.some(r=>r.id==='delete-me'&&r.del&&!r.synced))).find(r=>r.id==='delete-me');
     assert.equal(deleted.code,'old text');assert.deepEqual(deleted.vers.map(v=>v.code),['older']);
     await offlineReplace(b,'delete-me.txt','remote edited');await online(b);
