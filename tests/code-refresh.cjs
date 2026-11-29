@@ -28,15 +28,15 @@ test("second device pages metadata, resumes downloads and protects local edits",
         then(resolve){assert.equal(filters.user_id,"fixture");
           if(filters.single){assert.equal(columns,"payload,updated_at");requests.push(filters.item_key);
             return resolve(filters.item_key===failKey?{error:new Error("timeout")}:{data:cloud.get(filters.item_key)});}
-          assert.equal(columns,"item_key,updated_at");
+          assert.equal(columns,"item_key,updated_at,code_revision:payload->>codeRevision");
           resolve({data:[...cloud.values()].filter(r=>r.item_key>(filters.after||"")).slice(0,filters.limit)
-            .map(({item_key,updated_at})=>({item_key,updated_at}))});},
+            .map(({item_key,updated_at,payload})=>({item_key,updated_at,code_revision:payload.codeRevision||null}))});},
         maybeSingle(){filters.single=true;return this;}
       };
     }};}
   };
   const c = {window:{__wfSb:client},document:{readyState:"loading",addEventListener(){},getElementById(){return null;}},
-    navigator:{onLine:true}, device,saved};
+    navigator:{onLine:true}, device,saved,Blob,TextEncoder,crypto:require("node:crypto").webcrypto};
   const source = fs.readFileSync("js/wf-code.js","utf8").replace("  if (document.readyState",`
     items=device; readyToRefresh=true; put=async r=>saved.set(r.id,r);
     authClient=window.__wfSb; ownerReady=true; currentScope={owner:"fixture",items,queue,deviceState};
@@ -49,4 +49,7 @@ test("second device pages metadata, resumes downloads and protects local edits",
   assert.deepEqual(requests,["code:002","code:100"]); assert.equal(device["100"].del,true);
   assert.equal(device["003"].code,"unchanged"); assert.ok(c.status()[0]>0);
   requests.length=0; await c.run(); assert.deepEqual(requests,[]);
+  // Identical timestamp, different token; a smaller device clock is not a stale cloud row.
+  const same=cloud.get("code:001");same.payload={...same.payload,code:"other device",u:100,codeRevision:"a".repeat(32)};
+  requests.length=0;await c.run();assert.deepEqual(requests,["code:001"]);assert.equal(device["001"].code,"other device");
 });

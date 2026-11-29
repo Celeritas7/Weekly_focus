@@ -54,7 +54,7 @@
     if (!record.synced) return null;
     if (record.syncBase) return record.syncBase;
     var stamp = record.remoteStamp || (Number.isFinite(record.u) ? new Date(record.u).toISOString() : null);
-    return confirmedBase({payload:payload(record),updated_at:stamp},!!record.remoteStamp);
+    return confirmedBase({payload:payload(record),updated_at:stamp},true);
   }
   async function matchesBase(base,row) {
     if (!base || !row || !row.payload || !sameStamp(base.stamp,row.updated_at)) return false;
@@ -243,11 +243,11 @@
       query = addressed(ctx.client.from("weekly_focus_entries").update(values),ctx.state.owner,key).eq("updated_at",remote.updated_at);
       if (snapshot.syncBase.token) query = query.eq("payload->>codeRevision",snapshot.syncBase.token);
       else {
-        // All C7 writers install a token in the first conditional mutation.
-        // Exact equality for small legacy payloads avoids a giant request URL.
-        query = query.is("payload->>codeRevision",null);
+        // Never weaken the legacy predicate for a large payload. Its first
+        // replacement is preserved separately rather than sent as a huge URL.
         var raw = JSON.stringify(remote.payload);
-        if (bytes(raw) <= 2048) query = query.eq("payload",raw);
+        if (bytes(raw) > 2048) return {conflict:true,row:remote};
+        query = query.is("payload->>codeRevision",null).eq("payload",raw);
       }
     }
     var res = await authorized(query.select("payload,updated_at").maybeSingle(),request);
@@ -256,7 +256,7 @@
     if (isConfirmed(res.data,sent)) return {row:res.data};
     remote = await readCodeRow(ctx,request,key);
     if (isConfirmed(remote,sent)) return {row:remote};
-    if (!remote && !snapshot.syncBase) throw new Error("Code create not confirmed");
+    if ((!remote && !snapshot.syncBase) || (remote && await matchesBase(snapshot.syncBase,remote))) throw new Error("Code write not confirmed");
     return {conflict:true,row:remote};
   }
   async function remoteRecord(row,id,owner,kind) {
@@ -280,7 +280,7 @@
   }
   // One device transaction preserves the draft before replacing the original.
   function putConflict(snapshot,copy,original) {
-    var saved = false;
+    var saved = null;
     return tx("readwrite",function(st){
       var get = st.get([snapshot.owner,snapshot.id]);
       get.onsuccess = function(){
@@ -292,7 +292,7 @@
             prior.result.codeConflict.editRevision !== snapshot.codeRevision ||
             prior.result.codeConflict.originId !== snapshot.id)) { st.transaction.abort(); return; }
           if (!prior.result) st.put(copy);
-          st.put(original); saved = true;
+          st.put(original); saved = prior.result || copy;
         };
       };
     }).then(function(){return saved;});
@@ -307,9 +307,10 @@
     if (state.items[copy.id] && (!state.items[copy.id].codeConflict ||
       state.items[copy.id].codeConflict.editRevision !== revision)) throw new Error("Conflict copy identity collision");
     state.deviceState.set(r.id,"Preserving conflict on device");
-    if (!(await putConflict(snapshot,copy,original))) throw new Error("Conflict draft changed before device commit");
+    var keptCopy = await putConflict(snapshot,copy,original);
+    if (!keptCopy) throw new Error("Conflict draft changed before device commit");
     // The originating account owns both rows, including across account switch.
-    if (!state.items[copy.id]) state.items[copy.id] = copy;
+    if (!state.items[copy.id]) state.items[copy.id] = keptCopy;
     enqueue(copy.id,state);
     if (currentEdit(state,r,revision)) {
       state.items[r.id] = original; state.queue.delete(r.id); state.deviceState.delete(r.id);
@@ -328,7 +329,8 @@
   async function acknowledgeCode(ctx,r,snapshot,row) {
     var state = ctx.state, base = await confirmedBase(row,true);
     if (!isCurrent(ctx)) { enqueue(r.id,state); return; }
-    if (!base || state.items[r.id] !== r) return;
+    if (!base) throw new Error("Code confirmation is missing its base");
+    if (state.items[r.id] !== r) { enqueue(r.id,state); return; }
     var latest = r.codeRevision, same = latest === snapshot.codeRevision;
     // Advance a newer in-flight descendant only on a confirmed own commit.
     if (!same && !sameJSON(r.syncBase,snapshot.syncBase)) { enqueue(r.id,state); return; }
@@ -370,9 +372,15 @@
       if (!validRevision(r.codeRevision)) { r.codeRevision = codeRevision(); r.syncBase = null; }
       var revision = r.codeRevision;
       if (needsSave) {
-        await put(r);
-        if (!isCurrent(ctx) || !currentEdit(state,r,revision)) { enqueue(id,state); return; }
+        state.deviceState.set(id,"Saving on device");
+        try { await put(r); }
+        catch(e) {
+          if (currentEdit(state,r,revision)) state.deviceState.set(id,"Device save failed");
+          throw e;
+        }
+        if (!currentEdit(state,r,revision)) { enqueue(id,state); return; }
         state.deviceState.delete(id);
+        if (!isCurrent(ctx)) { enqueue(id,state); return; }
       }
       var request = await connection(ctx);
       if (!request) { state.queue.add(id); if (isCurrent(ctx)) retryAt = Date.now() + 30000; return; }

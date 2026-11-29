@@ -6,9 +6,10 @@ const crypto = require('node:crypto');
 const { chromium } = require('playwright');
 
 const ROOT = path.resolve(__dirname, '..');
-const ORIGIN = 'http://code-ownership.test';
+const ORIGIN = 'http://localhost:41783';
 const WAIT = 10000;
 const clone = value => structuredClone(value);
+const canonical = value => Array.isArray(value) ? '['+value.map(canonical).join(',')+']' : value && typeof value==='object' ? '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')+'}' : JSON.stringify(value);
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const sorted = records => records.slice().sort((a, b) => (a.owner || '').localeCompare(b.owner || '') || a.id.localeCompare(b.id));
 const record = (owner, id, code, extra = {}) => ({
@@ -23,7 +24,7 @@ async function bounded(promise, message, ms = WAIT) {
 }
 
 class Cloud {
-  constructor() { this.rows = new Map(); this.shares = new Map(); this.requests = []; this.holds = []; }
+  constructor() { this.rows = new Map(); this.shares = new Map(); this.requests = []; this.holds = []; this.losses=[]; }
   key(owner, key) { return owner + ':' + key; }
   file(owner, id, code, extra = {}) {
     const r = record(owner, id, code, extra), { owner: _, id: __, synced: ___, ...payload } = r;
@@ -36,6 +37,7 @@ class Cloud {
     this.holds.push(hold);
     return { get seen() { return bounded(hit.promise, 'Expected held cloud request was not made'); }, release: () => release.resolve() };
   }
+  lose(predicate) { this.losses.push(predicate); }
   respond(req) {
     const owner = /^Bearer token-(.+)$/.exec(req.authorization || '')?.[1];
     if (!owner) return { error: { message: 'Synthetic missing authentication' } };
@@ -43,13 +45,29 @@ class Cloud {
       return { error: { message: 'Synthetic account mismatch' } };
     }
     if (req.table === 'weekly_focus_entries') {
-      if (req.method === 'upsert') { this.rows.set(this.key(owner, req.row.item_key), clone(req.row)); return {}; }
+      if (req.method === 'upsert') {
+        assert.equal(req.ignoreDuplicates,true,'Code creation must be insert-only');
+        assert.equal(req.row.board_id,'wf-code');
+        const key=this.key(owner,req.row.item_key);
+        if(this.rows.has(key))return {data:null};
+        this.rows.set(key,clone(req.row));return {data:clone(req.row)};
+      }
+      if(req.method==='update'){
+        assert.equal(req.filters.user_id,owner);assert.equal(req.filters.board_id,'wf-code');
+        const key=this.key(owner,req.filters.item_key),old=this.rows.get(key);
+        assert('updated_at' in req.filters && 'payload->>codeRevision' in req.filters,'Code update must be conditional');
+        if(!old||old.updated_at!==req.filters.updated_at||
+          (old.payload.codeRevision??null)!==req.filters['payload->>codeRevision']||
+          ('payload' in req.filters&&canonical(old.payload)!==canonical(JSON.parse(req.filters.payload))))return {data:null};
+        if(req.filters['payload->>codeRevision']===null)assert('payload' in req.filters,'Legacy update needs exact JSONB equality');
+        const next={...old,...clone(req.values)};this.rows.set(key,next);return {data:clone(next)};
+      }
       const rows = [...this.rows.values()].filter(r => r.user_id === owner && (!req.filters.board_id || r.board_id === req.filters.board_id))
         .filter(r => !req.filters.item_key || r.item_key === req.filters.item_key)
         .filter(r => !req.after || r.item_key > req.after).sort((a, b) => a.item_key.localeCompare(b.item_key));
       if (req.single) return { data: clone(rows[0] || null) };
-      return { data: clone(rows.slice(0, req.limit || 100).map(r => req.columns === 'item_key,updated_at'
-        ? { item_key: r.item_key, updated_at: r.updated_at } : r)) };
+      return { data: clone(rows.slice(0, req.limit || 100).map(r => req.columns === 'item_key,updated_at,code_revision:payload->>codeRevision'
+        ? { item_key: r.item_key, updated_at: r.updated_at, code_revision:r.payload.codeRevision??null } : r)) };
     }
     if (req.table === 'wf_code_shares') {
       if (req.method === 'upsert') { this.shares.set(this.key(owner, req.row.folder_id), clone(req.row)); return {}; }
@@ -64,7 +82,11 @@ class Cloud {
     const response = this.respond(req);
     const hold = this.holds.find(h => !h.used && h.predicate(req));
     if (hold) { hold.used = true; hold.hit.resolve(req); await hold.release.promise; }
-    try { await route.fulfill({ contentType: 'application/json', body: JSON.stringify(response) }); }
+    try {
+      const lost=this.losses.findIndex(p=>p(req));
+      if(lost>=0){this.losses.splice(lost,1);await route.abort('failed');return;}
+      await route.fulfill({ contentType: 'application/json', body: JSON.stringify(response) });
+    }
     catch (e) { if (!/closed|handled|canceled|cancelled|Invalid InterceptionId/i.test(e.message)) throw e; }
   }
   assertOwners() {
@@ -116,7 +138,9 @@ async function fixture(browser, { owner = 'A', holdInitial = false, legacy = [],
       let result;
       const builder = {
         select(columns) { q.columns = columns; return this; },
-        upsert(row) { q.method = 'upsert'; q.row = structuredClone(row); return this; },
+        upsert(row,options={}) { q.method = 'upsert'; q.row = structuredClone(row); q.ignoreDuplicates=!!options.ignoreDuplicates; return this; },
+        update(values) { q.method='update';q.values=structuredClone(values);return this; },
+        is(k,v) { q.filters[k]=v;return this; },
         eq(k, v) { q.filters[k] = v; return this; },
         order() { return this; },
         limit(n) { q.limit = n; return this; },
@@ -324,7 +348,8 @@ scenario('legacy records remain exact and recovery exports preserve versions and
 scenario('offline A to B to A keeps same-ID files, versions and pending uploads with their owner across reload', async browser => {
   const owned = [record('A', 'same', 'A original', { name: 'shared-name.txt', vers: [{ code: 'A older', u: 1, lang: 'Text' }] }),
     record('B', 'same', 'B original', { name: 'shared-name.txt', vers: [{ code: 'B older', u: 1, lang: 'Text' }] })];
-  const f = await fixture(browser, { owned });
+  const cloud=new Cloud();for(const row of owned)cloud.file(row.owner,row.id,row.code,{name:row.name,vers:row.vers});
+  const f = await fixture(browser, { owned,cloud });
   try {
     await f.ready('A'); await f.context.setOffline(true);
     await f.page.evaluate(() => { window.__pendingAdd = window.__wfCode.add('shared-name.txt', 'A offline revision'); });
@@ -339,9 +364,9 @@ scenario('offline A to B to A keeps same-ID files, versions and pending uploads 
     assert.equal(a.synced, false); assert.equal(b.code, 'B original'); assert.deepEqual(b.vers.map(v => v.code), ['B older']);
     await f.context.setOffline(false);
     await f.saved(rows => rows.some(r => r.owner === 'A' && r.id === 'same' && r.synced));
-    const writes = f.cloud.requests.filter(r => r.method === 'upsert');
-    assert(writes.some(r => r.row.user_id === 'A' && r.row.payload.code === 'A offline revision'));
-    assert(!writes.some(r => r.row.user_id === 'B'));
+    const writes = f.cloud.requests.filter(r => r.method === 'upsert'||r.method==='update');
+    assert(writes.some(r => r.method==='update'&&r.filters.user_id === 'A' && r.values.payload.code === 'A offline revision'));
+    assert(!writes.some(r => (r.row?.user_id||r.filters.user_id) === 'B'));
   } finally { await f.close(); }
 });
 
@@ -414,7 +439,7 @@ scenario('late A metadata and detail responses cannot overwrite B with colliding
     const cloud = new Cloud(); cloud.file('A', 'same', 'A cloud secret', { name: 'A-secret.txt', u: 2000 });
     cloud.file('B', 'same', 'B cloud content', { name: 'B-public-to-B.txt', u: 2000 });
     const hold = cloud.hold(r => r.table === 'weekly_focus_entries' && r.authorization === 'Bearer token-A'
-      && (stage === 'metadata' ? r.columns === 'item_key,updated_at' : r.single));
+      && (stage === 'metadata' ? r.columns === 'item_key,updated_at,code_revision:payload->>codeRevision' : r.single));
     const f = await fixture(browser, { cloud });
     try {
       await f.ready('A'); await hold.seen; await f.change('B');
@@ -666,6 +691,102 @@ scenario('same-account token refresh retains the offline draft and resumes its o
     await f.context.setOffline(false); await f.saved(rows => rows.some(r => r.owner === 'A' && r.synced));
     assert(f.cloud.requests.some(r => r.method === 'upsert' && r.row.user_id === 'A' && r.row.payload.code === 'A refresh draft'));
   } finally { await f.close(); }
+});
+
+async function offlineReplace(f,name,code) {
+  await f.context.setOffline(true);
+  await f.page.waitForFunction(()=>navigator.onLine===false);
+  await f.page.evaluate(({name,code})=>{window.pendingReplace=window.__wfCode.add(name,code);},{name,code});
+  await f.page.click('[data-dup="replace"]');await f.page.evaluate(()=>window.pendingReplace);
+  return (await f.saved(rows=>rows.some(r=>r.code===code&&!r.synced))).find(r=>r.code===code);
+}
+async function online(f) {await f.context.setOffline(false);await f.page.waitForFunction(()=>navigator.onLine===true);}
+scenario('C7 two offline devices preserve both code bodies, histories and stable conflict identity after reload', async browser=>{
+  const cloud=new Cloud();cloud.file('A','shared','base',{name:'shared.txt',codeRevision:'1'.repeat(32),vers:[{code:'older',u:1,lang:'Text'}]});
+  const a=await fixture(browser,{cloud,width:1100}),b=await fixture(browser,{cloud});
+  try{
+    await a.ready('A');await b.ready('A');
+    await a.saved(rows=>rows.some(r=>r.id==='shared'&&r.syncBase?.token==='1'.repeat(32)));
+    await b.saved(rows=>rows.some(r=>r.id==='shared'&&r.syncBase?.token==='1'.repeat(32)));
+    const x=await offlineReplace(a,'shared.txt','desktop change'),y=await offlineReplace(b,'shared.txt','phone change');
+    assert.equal(x.syncBase.token,'1'.repeat(32));assert.equal(y.syncBase.token,x.syncBase.token);
+    assert.notEqual(x.codeRevision,y.codeRevision);
+    await b.page.reload();await b.ready('A');assert.equal((await b.read()).find(r=>r.id==='shared').codeRevision,y.codeRevision);
+    await online(a);await a.saved(rows=>rows.some(r=>r.id==='shared'&&r.synced&&r.code==='desktop change'));
+    const winner=clone(cloud.rows.get(cloud.key('A','code:shared')));
+    cloud.lose(req=>req.method==='upsert'&&req.row.item_key==='code:conflict-'+y.codeRevision);
+    await online(b);
+    const id='conflict-'+y.codeRevision;
+    await b.saved(rows=>rows.some(r=>r.id===id&&r.synced));
+    assert.deepEqual(cloud.rows.get(cloud.key('A','code:shared')),winner);
+    const both=(await b.read()).filter(r=>r.owner==='A');assert.equal(both.length,2);
+    const conflict=both.find(r=>r.id===id);assert.equal(conflict.code,'phone change');
+    assert.deepEqual(conflict.vers.map(v=>v.code),['base','older']);assert.equal(conflict.codeConflict.originId,'shared');
+    assert.equal(both.find(r=>r.id==='shared').code,'desktop change');
+    assert.deepEqual(cloud.rows.get(cloud.key('A','code:'+id)).payload.vers,conflict.vers);
+    assert.equal(cloud.requests.filter(q=>q.method==='upsert'&&q.row.item_key==='code:'+id).length,1,'lost acknowledgment is recognized by original token');
+    assert.match(await b.page.locator('#wfcOwnerStatus').textContent(),/1 preserved conflict copy/);
+    await a.page.evaluate(()=>window.__wfCode.pull());
+    await a.saved(rows=>rows.some(r=>r.id===id&&r.code==='phone change'));
+    await b.context.setOffline(true);await b.page.reload();await b.ready('A');
+    assert.equal((await b.read()).filter(r=>r.owner==='A').length,2);
+    await b.change('B');await noFiles(b.page);await b.change('A');
+    assert.equal(await b.page.evaluate(()=>window.__wfCode.files()),2);
+  }finally{await a.close();await b.close();}
+});
+scenario('C7 simultaneous stale reads use atomic revision predicate, even with identical timestamps',async browser=>{
+  const cloud=new Cloud();cloud.file('A','race','base',{name:'race.txt',codeRevision:'2'.repeat(32)});
+  const a=await fixture(browser,{cloud}),b=await fixture(browser,{cloud});
+  try{
+    for(const f of [a,b]){await f.ready('A');await f.saved(rows=>rows.some(r=>r.id==='race'));}
+    const x=await offlineReplace(a,'race.txt','first edit'),y=await offlineReplace(b,'race.txt','second edit');
+    // Hold a stale row snapshot after the cloud has read it. The other
+    // device then commits; resuming must get a zero-row conditional update.
+    const stale=cloud.hold(req=>req.method==='select'&&req.single&&req.filters.item_key==='code:race');
+    await online(b);await stale.seen;
+    await online(a);await a.saved(rows=>rows.some(r=>r.id==='race'&&r.synced&&r.code==='first edit'));
+    const winner=cloud.rows.get(cloud.key('A','code:race'));
+    // A distinct revision is authoritative even if its timestamp equals the
+    // original timestamp (legacy wall-clock collisions or skew).
+    winner.updated_at=new Date(1000).toISOString();
+    stale.release();
+    await b.saved(rows=>rows.some(r=>r.id==='conflict-'+y.codeRevision&&r.synced));
+    assert.equal(winner.payload.code,'first edit');
+    assert.equal(cloud.rows.get(cloud.key('A','code:race')).payload.codeRevision,x.codeRevision);
+    const rejected=cloud.requests.find(req=>req.method==='update'&&req.values.payload.code==='second edit');
+    assert(rejected);assert.equal(rejected.filters['payload->>codeRevision'],'2'.repeat(32));
+    assert.equal(cloud.rows.get(cloud.key('A','code:conflict-'+y.codeRevision)).payload.code,'second edit');
+  }finally{await a.close();await b.close();}
+});
+scenario('C7 delete versus edit keeps remote file and local pre-delete history',async browser=>{
+  const cloud=new Cloud();cloud.file('A','delete-me','old text',{name:'delete-me.txt',codeRevision:'3'.repeat(32),vers:[{code:'older',u:1,lang:'Text'}]});
+  const a=await fixture(browser,{cloud,width:1100}),b=await fixture(browser,{cloud,width:1100});
+  try{
+    for(const f of [a,b]){await f.ready('A');await f.saved(rows=>rows.some(r=>r.id==='delete-me'));}
+    await a.context.setOffline(true);await a.page.locator('.wfc-file').click();
+    await a.page.click('[data-wfa="more"]');
+    a.page.once('dialog',d=>d.accept());await a.page.click('[data-wfa="del"]');
+    const deleted=(await a.saved(rows=>rows.some(r=>r.id==='delete-me'&&r.del&&!r.synced))).find(r=>r.id==='delete-me');
+    assert.equal(deleted.code,'old text');assert.deepEqual(deleted.vers.map(v=>v.code),['older']);
+    await offlineReplace(b,'delete-me.txt','remote edited');await online(b);
+    await b.saved(rows=>rows.some(r=>r.id==='delete-me'&&r.synced&&r.code==='remote edited'));
+    await online(a);await a.saved(rows=>rows.some(r=>r.codeConflict?.action==='delete'&&r.synced));
+    assert.equal(cloud.rows.get(cloud.key('A','code:delete-me')).payload.code,'remote edited');
+    const preserved=(await a.read()).find(r=>r.codeConflict?.action==='delete');
+    assert.equal(preserved.code,'old text');assert.deepEqual(preserved.vers.map(v=>v.code),['older']);assert(!preserved.del);
+    assert.equal(preserved.id,'conflict-'+deleted.codeRevision);
+  }finally{await a.close();await b.close();}
+});
+scenario('C7 old pending edit without a base is preserved rather than overwriting a cloud row',async browser=>{
+  const cloud=new Cloud();cloud.file('A','legacy','cloud latest',{name:'legacy.txt'});
+  const f=await fixture(browser,{cloud,owned:[record('A','legacy','old unsent draft',{name:'legacy.txt',synced:false,vers:[{code:'old base',u:1,lang:'Text'}]})]});
+  try{
+    await f.ready('A');await f.saved(rows=>rows.some(r=>r.codeConflict?.originId==='legacy'&&r.synced));
+    assert.equal(cloud.rows.get(cloud.key('A','code:legacy')).payload.code,'cloud latest');
+    const preserved=(await f.read()).find(r=>r.codeConflict?.originId==='legacy');
+    assert.equal(preserved.code,'old unsent draft');assert.deepEqual(preserved.vers.map(v=>v.code),['old base']);
+    assert(!cloud.requests.some(q=>q.method==='update'&&q.filters.item_key==='code:legacy'));
+  }finally{await f.close();}
 });
 
 (async () => {
