@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v189", BUILD_N = 189;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v190", BUILD_N = 190;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -2199,7 +2199,7 @@
   }
   function setSelectedWeek(value) {
     rememberWeek(value);
-    renderWeekDraft();
+    renderWeekDraft(); renderWeekRefs();
   }
   function legacyWeekDraft() {
     return {wins:String(meta.eowDone || ""), carry:String(meta.eowCarry || ""), notes:String(meta.eowNotes || "")};
@@ -2372,12 +2372,140 @@
       } else if (!weekValidRow(key,remote)) map[key]=local;
     });
   }
+  /* F1: explicit weekly goal scope uses original project/task addresses.
+     Existing app-level goals, target ranks and draft writer identities stay
+     unchanged. A week is the existing Monday-based civil-date identity. */
+  function weekRefId(week,goal,item,task) { return JSON.stringify([week,goal,item,task]); }
+  function weekRefRows() {
+    var rows=meta.weekGoalRefs;
+    if (rows===undefined) return [];
+    if (!Array.isArray(rows)) return null;
+    var ids=new Set();
+    for (var r of rows) {
+      if (!r || typeof r!=="object" || !["week","goal","itemKey","taskId"].every(function(k){return typeof r[k]==="string" && !!r[k];}) ||
+          canonicalWeek(r.week)!==r.week || !/^(app|study|office):/.test(r.itemKey) ||
+          r.id!==weekRefId(r.week,r.goal,r.itemKey,r.taskId) || ids.has(r.id)) return null;
+      ids.add(r.id);
+    }
+    return rows;
+  }
+  function weekRefProjects() {
+    return Object.keys(itemIndex).filter(function(k){return /^(app|study|office):/.test(k);}).map(function(k){
+      var it=itemById(k);
+      return {itemKey:k,entry:entries[k],name:it.name,inactive:!isActive(it)||fgArchived(k)};
+    });
+  }
+  function weekRefProgress(week,rows,projects) {
+    var groups=new Map();
+    rows.filter(function(r){return r.week===week;}).forEach(function(r){
+      if (!groups.has(r.goal)) groups.set(r.goal,[]);
+      groups.get(r.goal).push(r);
+    });
+    return Array.from(groups,function(pair){
+      var goal=goalById(pair[0]), p=TaskEngine.referenceSummary(projects,pair[1]);
+      var names=new Map(projects.map(function(x){return [x.itemKey,x.name];}));
+      p.refs=p.refs.map(function(r){return Object.assign({},r,{project:names.get(r.itemKey)||r.itemKey});});
+      p.remaining=p.remaining.map(function(r){return Object.assign({},r,{project:names.get(r.itemKey)||r.itemKey});});
+      if (!goal) { p.kind="unresolved"; p.pct=null; }
+      p.format=1;
+      return {id:pair[0],name:goal?goal.name:"Unavailable goal ("+pair[0]+")",taskProgress:p};
+    });
+  }
+  function weekRefEditable(week) {
+    return !!week && weekEditorAvailable() && !previewSync && weekRefRows()!==null;
+  }
+  function weekRefSave(rows) {
+    meta.weekGoalRefs=rows; save(); cloudPushBoard(); renderWeekRefs();
+  }
+  function weekRefAdd(goal,item,task) {
+    var week=canonicalWeek(selectedWeek()),rows=weekRefRows();
+    if (!weekRefEditable(week) || !goalById(goal)) return false;
+    var project=weekRefProjects().find(function(p){return p.itemKey===item && !p.inactive;});
+    if (!project || !TaskEngine.referenceChoices(project.entry).some(function(x){return x.id===task;})) return false;
+    var id=weekRefId(week,goal,item,task);
+    if (rows.some(function(r){return r.id===id;})) return false;
+    weekRefSave(rows.concat([{id:id,week:week,goal:goal,itemKey:item,taskId:task}]));
+    return true;
+  }
+  function weekRefRemove(id) {
+    var week=canonicalWeek(selectedWeek()),rows=weekRefRows();
+    if (!weekRefEditable(week) || !rows.some(function(r){return r.id===id&&r.week===week;})) return false;
+    weekRefSave(rows.filter(function(r){return r.id!==id;})); return true;
+  }
+  function weekRefCarryCandidates(review,week,rows,projects) {
+    if (!review || !Array.isArray(review.goals) || !canonicalWeek(review.week) || canonicalWeek(review.week)>=week) return [];
+    var result=[],seen=new Set(rows.map(function(r){return r.id;}));
+    review.goals.forEach(function(g){
+      if (!g || !goalById(g.id) || !g.taskProgress || g.taskProgress.format!==1 || !Array.isArray(g.taskProgress.refs)) return;
+      g.taskProgress.refs.forEach(function(r){
+        if (!r || r.pending!==true || typeof r.itemKey!=="string" || typeof r.taskId!=="string") return;
+        var current=TaskEngine.referenceSummary(projects,[r]).refs[0];
+        if (!current || current.kind!=="checklist" || !current.pending) return;
+        var id=weekRefId(week,g.id,r.itemKey,r.taskId);
+        if (seen.has(id)) return;
+        seen.add(id); result.push({id:id,week:week,goal:g.id,itemKey:r.itemKey,taskId:r.taskId});
+      });
+    });
+    return result;
+  }
+  function weekRefCarry(key) {
+    var week=canonicalWeek(selectedWeek()),rows=weekRefRows(),review=entries[key];
+    if (!weekRefEditable(week) || !isWeekReview(key,review)) return 0;
+    var additions=weekRefCarryCandidates(review,week,rows,weekRefProjects());
+    if (additions.length) weekRefSave(rows.concat(additions));
+    return additions.length;
+  }
+  function weekRefProgressText(p) {
+    if (p.kind==="unresolved") return "References need review";
+    if (!Number.isSafeInteger(p.total) || !Number.isSafeInteger(p.done) || p.done<0 || p.total<p.done) return "References need review";
+    if (!p.total) return "No active checklist items";
+    return p.done+" of "+p.total+" complete · "+Math.round(p.done/p.total*100)+"%";
+  }
+  function renderWeekRefs() {
+    var host=$("weekRefPanel"); if (!host) return;
+    var week=canonicalWeek(selectedWeek()),rows=weekRefRows(),projects=weekRefProjects();
+    var editable=weekRefEditable(week), goal=$("weekRefGoal"), project=$("weekRefProject"), task=$("weekRefTask"), carry=$("weekRefSource");
+    function options(el,items,label) {
+      var old=el.value;
+      el.innerHTML='<option value="">'+esc(label)+'</option>'+items.map(function(x){return '<option value="'+esc(x.id)+'">'+esc(x.name)+'</option>';}).join("");
+      if (items.some(function(x){return x.id===old;})) el.value=old;
+      el.disabled=!editable || !items.length;
+    }
+    options(goal,goalList(),"Choose goal");
+    options(project,projects.filter(function(p){return !p.inactive && TaskEngine.referenceChoices(p.entry).length;}).map(function(p){return {id:p.itemKey,name:p.name};}),"Choose project");
+    var selected=projects.find(function(p){return p.itemKey===project.value;});
+    options(task,selected?TaskEngine.referenceChoices(selected.entry).map(function(x){return {id:x.id,name:(x.depth?"—".repeat(Math.min(x.depth,8))+" ":"")+x.text};}):[],"Choose task or branch");
+    $("weekRefAdd").disabled=!editable || !goal.value || !project.value || !task.value;
+    var choices=Object.keys(entries).filter(function(k){
+      return editable && isWeekReview(k,entries[k]) && weekRefCarryCandidates(entries[k],week,rows,projects).length;
+    }).sort(function(a,b){return String(entries[b].savedAt).localeCompare(String(entries[a].savedAt));}).map(function(k){
+      return {id:k,name:"Week of "+canonicalWeek(entries[k].week)+" · "+new Date(entries[k].savedAt).toLocaleString()};
+    });
+    options(carry,choices,"Choose saved review");
+    $("weekRefCarry").disabled=!editable || !carry.value;
+    $("weekRefStatus").textContent=rows===null?"Stored weekly references need review; original data retained.":
+      !week?"Enter a valid week date above.":!editable?"Weekly references are read-only until the board is ready.":
+      "Week of "+week+". Linked goals use their selected task scope; other goals keep whole-project progress.";
+    var groups=week && rows!==null?weekRefProgress(week,rows,projects):[];
+    $("weekRefList").innerHTML=groups.length?groups.map(function(g){
+      var p=g.taskProgress, bar=p.pct===null?"":'<progress max="100" value="'+Math.round(p.pct*100)+'" aria-label="'+esc(g.name+' linked task progress')+'"></progress>';
+      return '<article class="week-ref-card"><strong>'+esc(g.name)+'</strong><div class="week-ref-count">'+esc(weekRefProgressText(p))+'</div>'+bar+
+        (p.kind==="checklist" && p.done===p.total && p.remaining.length?' <small>All linked leaves complete; parent closure is still open.</small>':'')+
+        (p.remaining.length?' <small>'+p.remaining.length+' unfinished task or branch'+(p.remaining.length===1?"":"es")+' (including parent blockers)</small>':'')+
+        '<ul>'+p.refs.map(function(r){
+          var id=weekRefId(week,g.id,r.itemKey,r.taskId), status=r.kind==="unresolved"?"Unavailable":r.kind==="inactive"?"Inactive / archived":r.pending?"Open":"Complete";
+          return '<li><span>'+esc(r.project+' · '+r.title)+' <small>'+status+'</small></span><button type="button" class="tbtn" data-week-ref-remove="'+esc(id)+'"'+(editable?"":" disabled")+' aria-label="'+esc("Unlink "+r.title)+'">Unlink</button></li>';
+        }).join("")+'</ul></article>';
+    }).join(""):'<p class="week-ref-empty">No explicit task references for this week. Add existing tasks without copying them.</p>';
+  }
   async function saveWeeklyReview() {
     var week = canonicalWeek(selectedWeek());
     if (!week || !weekEditorAvailable()) {
       toast("Enter a valid week and wait for your board to load."); $("weekInput").focus(); return;
     }
     if (weekSaving) return;
+    var refRows=weekRefRows();
+    if (refRows===null) { toast("Weekly task references need review. Your draft is kept."); return; }
     var scope = boardScope;
     var ids = new Set(targetOrder);
     sdRows().forEach(function (r) { if (r.goals.length) ids.add(r.id); });
@@ -2389,9 +2517,13 @@
           return { id: progress.blockerIds[i], text: b.text };
         }) };
     });
-    var snapshot = { format: 1, week: week, savedAt: nowISO(), goals: goalList().map(function (g) {
-      return { id: g.id, name: g.name };
-    }), items: items, wins: $("eowDone").value, carry: $("eowCarry").value, notes: $("eowNotes").value };
+    var goals=goalList().map(function(g){return {id:g.id,name:g.name};});
+    weekRefProgress(week,refRows,weekRefProjects()).forEach(function(scoped){
+      var g=goals.find(function(x){return x.id===scoped.id;});
+      if (g) g.taskProgress=scoped.taskProgress; else goals.push(scoped);
+    });
+    var snapshot = { format: 1, week: week, savedAt: nowISO(), goals: goals,
+      items: items, wins: $("eowDone").value, carry: $("eowCarry").value, notes: $("eowNotes").value };
     weekSaving = true;
     try {
       var group = weekHistoryGroups(entries).find(function (g) { return g.id === weekIdentity(week); });
@@ -2403,7 +2535,7 @@
       if (!existing && !entries[saved] && !storeWeekRow(saved,snapshot,true)) {
         toast("Review is in this open page but could not be stored on this device. Keep your draft before closing.");
       }
-      renderWeekHistory(weekIdentity(week),saved);
+      renderWeekHistory(weekIdentity(week),saved); renderWeekRefs();
       $("weekHistory").open = true;
     } catch (e) { if (scope === boardScope) toast("Could not save this review. Your draft is kept; try again."); }
     finally { if (scope === boardScope) weekSaving = false; }
@@ -2439,7 +2571,14 @@
     var targets = items.filter(function (x) { return x.rank; }).sort(function (a,b) { return a.rank-b.rank; });
     function list(rows) { return '<ul>' + rows.join("") + '</ul>'; }
     function section(name, rows) { return rows.length ? '<h4>' + name + '</h4>' + list(rows) : ""; }
+    var linkedRemaining=[];
     var goals = r.goals.filter(Boolean).map(function (g) {
+      var p=g.taskProgress;
+      if (p && p.format===1 && Array.isArray(p.refs) && Array.isArray(p.remaining)) {
+        p.remaining.forEach(function(b){if(b)linkedRemaining.push('<li>'+esc(g.name+' · '+b.project+' · '+b.text)+'</li>');});
+        return '<li>'+esc(g.name+' · '+weekRefProgressText(p)+' (linked tasks)')+'</li>';
+      }
+      if (p!==undefined) return '<li>'+esc(g.name+' · Linked-task history needs a compatible app')+'</li>';
       return '<li>' + esc(g.name) + ' · ' + historyCount(items.filter(function (x) { return x.goals.includes(g.id); })) + '</li>';
     });
     var remaining = items.filter(function (x) { return x.remaining.length; }).map(function (x) {
@@ -2447,7 +2586,7 @@
     });
     $("weekHistoryBody").innerHTML = section("Goal progress", goals) + section("Weekly targets",targets.map(function (x) {
       return '<li>' + esc(x.name) + ' · ' + (x.targetDone ? 'Marked done' : 'Open') + '</li>';
-    })) + section("Unfinished at review", remaining) + [["What got done",r.wins],["Carry over",r.carry],["Notes and decisions",r.notes]].map(function (pair) {
+    })) + section("Unfinished linked tasks at review",linkedRemaining) + section("Unfinished at review", remaining) + [["What got done",r.wins],["Carry over",r.carry],["Notes and decisions",r.notes]].map(function (pair) {
       return pair[1] ? '<h4>' + pair[0] + '</h4><p>' + esc(pair[1]) + '</p>' : '';
     }).join("");
   }
@@ -2455,7 +2594,7 @@
     renderWeekHistory();
     var value = selectedWeek();
     if ($("weekInput").value !== value) $("weekInput").value = value;
-    renderWeekDraft();
+    renderWeekDraft(); renderWeekRefs();
   }
 
   /* ============================================================
@@ -7805,6 +7944,13 @@
       if (button.hasAttribute("data-due-settings")) openTaskSheet(address[0],address[1]);
       else openSubReminder(address[0],address[1]);
     });
+    ["weekRefGoal","weekRefTask","weekRefSource"].forEach(function(id){$(id).addEventListener("change",renderWeekRefs);});
+    $("weekRefProject").addEventListener("change",function(){$("weekRefTask").value="";renderWeekRefs();});
+    $("weekRefAdd").addEventListener("click",function(){
+      if (!weekRefAdd($("weekRefGoal").value,$("weekRefProject").value,$("weekRefTask").value)) toast("This reference is already linked or unavailable.");
+    });
+    $("weekRefCarry").addEventListener("click",function(){var n=weekRefCarry($("weekRefSource").value);toast(n?n+" unfinished reference"+(n===1?"":"s")+" carried forward.":"No unfinished references to carry.");});
+    $("weekRefList").addEventListener("click",function(e){var b=e.target.closest("[data-week-ref-remove]");if(b)weekRefRemove(b.getAttribute("data-week-ref-remove"));});
     $("saveWeekProgress").addEventListener("click", saveWeeklyReview);
     $("weekHistoryChoice").addEventListener("change", function () { renderWeekHistory(); });
     $("weekHistoryVersion").addEventListener("change", function () { renderWeekHistory(); });

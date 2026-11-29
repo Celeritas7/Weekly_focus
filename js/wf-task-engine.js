@@ -90,6 +90,70 @@
     });
     return result;
   }
+  // Weekly goal references address existing tasks; they do not copy tasks,
+  // change completion, or relax the guarded production checklist writer.
+  function refId(value) {
+    return (typeof value==="string" && value.length>0) ||
+      (typeof value==="number" && Number.isSafeInteger(value));
+  }
+  function referenceGraph(entry) {
+    if (!entry || (entry.taskSchemaVersion!=null &&
+        (!Number.isInteger(entry.taskSchemaVersion) || entry.taskSchemaVersion<1 ||
+          entry.taskSchemaVersion>Data.writerVersion))) return null;
+    var graph=analyze(entry.subtasks), stable=new Set();
+    (Array.isArray(entry.subtasks)?entry.subtasks:[]).forEach(function(node) {
+      if (node && refId(node.id) && node.id) stable.add(String(node.id));
+    });
+    return graph.issues.length ? null : {graph:graph,stable:stable};
+  }
+  function referenceChoices(entry) {
+    var source=referenceGraph(entry); if (!source) return [];
+    var g=source.graph, depths=new Map(), out=[];
+    g.order.forEach(function(id) {
+      var node=g.byId.get(id), depth=node.parentId==null?0:depths.get(String(node.parentId))+1;
+      depths.set(id,depth);
+      if (g.active.has(id) && source.stable.has(id)) out.push({id:id,text:node.t||"Untitled task",depth:depth});
+    });
+    return out;
+  }
+  function referenceSummary(projects,references) {
+    var index=new Map((projects||[]).map(function(p){return [p.itemKey,p];}));
+    var graphs=new Map(), covered=new Set(), leaves=new Set(), blockers=new Map(), refSeen=new Set();
+    var result={kind:"none",done:0,total:0,pct:null,refs:[],remaining:[],inactive:0,unresolved:0};
+    (references||[]).forEach(function(ref) {
+      var item=ref.itemKey, id=String(ref.taskId), address=JSON.stringify([item,id]);
+      if (refSeen.has(address)) return;
+      refSeen.add(address);
+      var project=index.get(item), state={itemKey:item,taskId:id,title:id,kind:"unresolved",pending:false};
+      if (project && !graphs.has(item)) graphs.set(item,referenceGraph(project.entry));
+      var source=graphs.get(item), g=source && source.graph, node=g && g.byId.get(id);
+      if (!node || !source.stable.has(id)) {
+        result.unresolved++;
+      } else {
+        state.title=node.t||"Untitled task";
+        if (project.inactive || !g.active.has(id)) { state.kind="inactive"; result.inactive++; }
+        else {
+          var ids=[id].concat(descendants(g,id));
+          state.kind="checklist"; state.pending=ids.some(function(k){return !g.byId.get(k).done;});
+          ids.forEach(function(k){
+            var t=g.byId.get(k), key=JSON.stringify([item,k]);
+            if (covered.has(key)) return;
+            covered.add(key);
+            if (!g.children.get(k).length && !leaves.has(key)) {
+              leaves.add(key); result.total++; if (t.done) result.done++;
+            }
+            if (!t.done) blockers.set(key,{itemKey:item,taskId:k,text:t.t||"Untitled task",
+              parent:g.children.get(k).length>0,parked:!g.actionable.has(k)});
+          });
+        }
+      }
+      result.refs.push(state);
+    });
+    result.remaining=Array.from(blockers.values());
+    result.kind=result.unresolved?"unresolved":result.total?"checklist":result.refs.length?"empty-active":"none";
+    result.pct=result.kind==="checklist"?result.done/result.total:null;
+    return result;
+  }
   function failed(items, reason, blockers, issues) {
     return { ok: false, items: Data.copy(items), changedIds: [], reason: reason, blockerIds: blockers || [], issues: issues || [] };
   }
@@ -151,5 +215,5 @@
     } else return failed(items, "Unknown task action.");
     return transition(items, g.nodes.map(function (n) { return String(n.id) === key ? Object.assign(n, patch) : n; }), options);
   }
-  return Object.freeze({ analyze: analyze, completion: completion, progress: progress, checklistSummary: checklistSummary, transition: transition, command: command });
+  return Object.freeze({ analyze: analyze, completion: completion, progress: progress, checklistSummary: checklistSummary, referenceChoices: referenceChoices, referenceSummary: referenceSummary, transition: transition, command: command });
 });
