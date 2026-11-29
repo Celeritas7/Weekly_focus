@@ -789,6 +789,78 @@ scenario('C7 old pending edit without a base is preserved rather than overwritin
   }finally{await f.close();}
 });
 
+
+scenario('R1E cloud truncation and metadata refresh preserve full owned history across offline reopen',async browser=>{
+  const cloud=new Cloud(),large='H'.repeat(8*1024*1024+1),version={code:large,u:1,lang:'Text',extension:{preserved:true}};
+  const current=record('A','history','small current',{name:'history.txt',u:1000,codeRevision:'a'.repeat(32),vers:[version,{code:'small old',u:2,lang:'Text'}]});
+  cloud.file('A','history','small current',{name:'history.txt',codeRevision:'a'.repeat(32),vers:[]});
+  cloud.file('B','history','B current',{name:'B.txt',codeRevision:'b'.repeat(32)});
+  const f=await fixture(browser,{cloud,owned:[current],width:1100});
+  try{
+    await f.ready('A');
+    await eventually(()=>cloud.requests.some(q=>q.table==='wf_code_shares'),'initial refresh did not finish');
+    cloud.file('A','history','small current',{name:'renamed.txt',u:2000,codeRevision:'c'.repeat(32),vers:[]});
+    await f.page.evaluate(()=>window.__wfCode.pull());
+    let a=(await f.saved(rows=>rows.some(r=>r.owner==='A'&&r.name==='renamed.txt'))).find(r=>r.owner==='A');
+    assert.equal(a.vers.length,2);assert.equal(a.vers[0].code.length,large.length);assert(a.vers[0].extension.preserved);
+    assert.equal(a.syncBase.token,'c'.repeat(32));
+    assert(!cloud.requests.some(q=>q.method==='update'||q.method==='upsert'),'refresh must not publish local-only history');
+    await f.context.setOffline(true);await f.page.reload();await f.ready('A');
+    a=(await f.read()).find(r=>r.owner==='A');assert.equal(digest(a.vers[0]),digest(version));
+    await f.change('B');await noFiles(f.page);await f.change('A');
+    assert.equal((await f.read()).find(r=>r.owner==='A').vers.length,2);
+    const edited=await offlineReplace(f,'renamed.txt','replacement small');
+    assert.equal(edited.vers.length,3);assert.equal(digest(edited.vers[1]),digest(version));
+    await online(f);
+    a=(await f.saved(rows=>rows.some(r=>r.owner==='A'&&r.synced&&r.code==='replacement small'))).find(r=>r.owner==='A');
+    assert.equal(a.vers.length,3);assert.equal(digest(a.vers[1]),digest(version));
+    const remote=cloud.rows.get(cloud.key('A','code:history'));
+    assert.equal(remote.payload.code,'replacement small');assert(Buffer.byteLength(JSON.stringify(remote.payload))<=8*1024*1024);
+    assert(remote.payload.vers.length<a.vers.length);
+    remote.payload.name='moved.txt';remote.payload.codeRevision='d'.repeat(32);
+    remote.updated_at=new Date(Date.parse(remote.updated_at)+1).toISOString();
+    await f.page.evaluate(()=>window.__wfCode.pull());
+    a=(await f.saved(rows=>rows.some(r=>r.owner==='A'&&r.name==='moved.txt'))).find(r=>r.owner==='A');
+    assert(a.vers.some(v=>v.extension?.preserved));assert.equal(a.syncBase.token,'d'.repeat(32));
+    cloud.assertOwners();
+  }finally{await f.close();}
+});
+
+
+scenario('R1E shrinking a device-only file retains large history through conflict-copy refresh',async browser=>{
+  const cloud=new Cloud(),large='D'.repeat(8*1024*1024+1);
+  const owned=[record('A','large','current large placeholder',{name:'large.txt',code:large,synced:false,
+    cloudErr:'Over 8 MB · device only',vers:[{code:'earlier version',u:1,lang:'Text'}]})];
+  const f=await fixture(browser,{cloud,owned});
+  try{
+    await f.ready('A');
+    await eventually(()=>cloud.requests.some(q=>q.table==='wf_code_shares'),'initial refresh did not finish');
+    assert(!cloud.requests.some(q=>q.method==='upsert'||q.method==='update'));
+    const draft=await offlineReplace(f,'large.txt','small replacement');
+    assert.equal(draft.vers[0].code.length,large.length);assert.equal(draft.vers[1].code,'earlier version');
+    // Another device independently claimed this ID. C7 must preserve the
+    // complete available local history, not adopt or overwrite that row.
+    cloud.file('A','large','server winner',{name:'large.txt',u:2000,codeRevision:'e'.repeat(32)});
+    await online(f);
+    const id='conflict-'+draft.codeRevision;
+    let copy=(await f.saved(rows=>rows.some(r=>r.id===id&&r.synced))).find(r=>r.id===id);
+    assert.equal(copy.code,'small replacement');assert.equal(copy.vers[0].code.length,large.length);
+    const row=cloud.rows.get(cloud.key('A','code:'+id));
+    assert.equal(row.payload.code,'small replacement');assert.equal(row.payload.vers.length,0);
+    assert.equal(cloud.rows.get(cloud.key('A','code:large')).payload.code,'server winner');
+    row.payload.name='renamed conflict.txt';row.payload.codeRevision='f'.repeat(32);
+    row.updated_at=new Date(Date.parse(row.updated_at)+1).toISOString();
+    await f.page.evaluate(()=>window.__wfCode.pull());
+    copy=(await f.saved(rows=>rows.some(r=>r.id===id&&r.name==='renamed conflict.txt'))).find(r=>r.id===id);
+    assert.equal(copy.codeConflict.originId,'large');assert.equal(copy.vers[0].code.length,large.length);
+    assert.equal(copy.vers[1].code,'earlier version');assert.equal(copy.syncBase.token,'f'.repeat(32));
+    await f.context.setOffline(true);await f.page.reload();await f.ready('A');
+    copy=(await f.read()).find(r=>r.id===id);
+    assert.equal(copy.vers[0].code.length,large.length);assert.equal(copy.vers[1].code,'earlier version');
+    cloud.assertOwners();
+  }finally{await f.close();}
+});
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, args: ['--no-sandbox'] });
   let completed = 0;

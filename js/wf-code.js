@@ -2,11 +2,11 @@
    Drop files or whole folders (names kept), paste as a fallback. Colours for files up to 3,000 lines.
    Storage: IndexedDB on this device first, then the cloud — one row per file/folder in weekly_focus_entries,
    board_id "wf-code", item_key "code:<id>" (files, same as v98.5) or "fold:<id>" (folders).
-   Same name + same folder → Replace (old copy kept in History, last 5) / Keep both / Skip. Deletes are tombstones. */
+   Same name + same folder → Replace (old copy kept in device History) / Keep both / Skip. Deletes are tombstones. */
 (function () {
   "use strict";
   var BOARD = "wf-code", DB = "wf-code", STORE = "snips", OWNED_STORE = "owned-snips";
-  var CLOUD_MAX = 8 * 1024 * 1024, HL_LINES = 3000, HL_BYTES = 400 * 1024, CHUNK = 1500, MAX_VERS = 5, MAX_FILE = 20 * 1024 * 1024;
+  var CLOUD_MAX = 8 * 1024 * 1024, HL_LINES = 3000, HL_BYTES = 400 * 1024, CHUNK = 1500, CLOUD_VERS = 5, MAX_FILE = 20 * 1024 * 1024;
   var LANGS = ["Text", "JavaScript", "TypeScript", "Python", "SQL", "HTML", "CSS", "JSON", "Shell", "Java", "C#"];
   var EXT = { JavaScript: "js", TypeScript: "ts", Python: "py", SQL: "sql", HTML: "html", CSS: "css", JSON: "json", Shell: "sh", Java: "java", "C#": "cs", Text: "txt" };
   var SKIP_DIRS = { ".git": 1, "node_modules": 1, ".next": 1, "__pycache__": 1 };
@@ -183,6 +183,7 @@
     // Later offline edits change the intent, never the observed base.
     if (!Object.prototype.hasOwnProperty.call(r,"syncBase")) r.syncBase = null;
     r.codeRevision = codeRevision();
+    if (r.kind === "file") r.historyProjection = 1;
     delete r.cloudErr;
     state.items[r.id] = r;
     var revision = r.codeRevision;
@@ -259,11 +260,42 @@
     if ((!remote && !snapshot.syncBase) || (remote && await matchesBase(snapshot.syncBase,remote))) throw new Error("Code write not confirmed");
     return {conflict:true,row:remote};
   }
-  async function remoteRecord(row,id,owner,kind) {
+  // R1E: the wire payload is only a projection of the device's history.
+  // Keep distinct full snapshots, including unknown version extensions.
+  function historyUnion(groups) {
+    var versions=[], seen=new Set();
+    groups.forEach(function (group) {
+      (Array.isArray(group) ? group : []).forEach(function (v) {
+        var key=canonical(v);
+        if (!seen.has(key)) { seen.add(key); versions.push(jsonCopy(v)); }
+      });
+    });
+    return versions;
+  }
+  function retainHistory(record,local) {
+    if (!local || local.owner!==record.owner || local.id!==record.id ||
+        local.kind!=="file" || record.kind!=="file") return record;
+    var previous=[];
+    // Metadata-only changes don't manufacture a version of identical text.
+    // A remote deletion hides the file, without erasing device history.
+    if (!local.del && (record.del || local.code!==record.code || local.lang!==record.lang)) {
+      var old={code:local.code,u:local.u,lang:local.lang};
+      if (!(record.vers || []).some(function(v){
+        return v && v.code===old.code && v.u===old.u && (v.lang || local.lang)===old.lang;
+      })) previous.push(old);
+    }
+    record.vers=historyUnion([record.vers,previous,local.vers]);
+    return record;
+  }
+  function rememberCurrent(r) {
+    r.vers=historyUnion([[{code:r.code,u:r.u,lang:r.lang}],r.vers]);
+  }
+  async function remoteRecord(row,id,owner,kind,local) {
     var record = norm(Object.assign({},row.payload,{id:id,owner:owner,kind:kind,synced:true,remoteStamp:row.updated_at}));
     record.syncBase = await confirmedBase(row,true);
     delete record.cloudErr;
-    return record;
+    // Fingerprint the exact remote row before enriching local history.
+    return retainHistory(record,local);
   }
   function conflictName(s) {
     var suffix = " (" + (s.del ? "delete conflict " : "conflict ") + s.codeRevision.slice(0,12) + ")";
@@ -517,6 +549,8 @@
   function payload(r) {
     var p = r.kind === "folder" ? {kind:"folder",name:r.name,parent:r.parent || "",c:r.c,u:r.u,del:!!r.del} :
       {kind:"file",name:r.name,folder:r.folder || "",lang:r.lang,code:r.del ? "" : r.code,vers:r.del ? [] : r.vers.slice(),c:r.c,u:r.u,del:!!r.del};
+    // Preserve pre-R1E pending wire projections for exact lost-reply matching.
+    if (p.vers && r.historyProjection === 1) p.vers = p.vers.slice(0,CLOUD_VERS);
     if (validRevision(r.codeRevision)) p.codeRevision = r.codeRevision;
     if (r.codeConflict) p.codeConflict = r.codeConflict;
     while (p.vers && p.vers.length && bytes(JSON.stringify(p)) > CLOUD_MAX) p.vers.pop();
@@ -563,7 +597,7 @@
           if (!detail.data) continue;
           if (items[id] !== local || (local && (!local.synced || activeId === id || local.u !== localClock || local.codeRevision !== localRevision))) continue;
           var row = detail.data;
-          var record = await remoteRecord(row,id,ctx.state.owner,key.startsWith("fold:") ? "folder" : "file");
+          var record = await remoteRecord(row,id,ctx.state.owner,key.startsWith("fold:") ? "folder" : "file",local);
           if (!isCurrent(ctx) || items[id] !== local || (local && (!local.synced || activeId === id || local.u !== localClock || local.codeRevision !== localRevision))) continue;
           await put(record);
           if (!isCurrent(ctx)) return;
@@ -635,7 +669,7 @@
         if (!isCurrent(ctx)) act = { a: "both" };
         if (act.all) remember = act;
         if (act.a === "skip") { res.skip++; continue; }
-        if (act.a === "replace") { ex.vers.unshift({ code: ex.code, u: ex.u, lang: ex.lang }); ex.vers = ex.vers.slice(0, MAX_VERS); ex.code = text; save(ex, state); res.rep++; lastId = ex.id; continue; }
+        if (act.a === "replace") { rememberCurrent(ex); ex.code = text; save(ex, state); res.rep++; lastId = ex.id; continue; }
         name = uniqueName(name, fid, null, state);
       }
       lastId = newFile(name, text, fid, state).id; res.add++;
@@ -819,6 +853,7 @@
       '<div class="wfc-acts"><button class="tbtn primary" type="button" data-wfa="copy">Copy</button><button class="tbtn' + (showFind ? " on" : "") + '" type="button" data-wfa="find">Find</button><button class="tbtn' + (wrapOn() ? " on" : "") + '" type="button" data-wfa="wrap">Wrap</button>' +
       (r.vers.length ? '<button class="tbtn' + (showHist ? " on" : "") + '" type="button" data-wfa="hist">History · ' + r.vers.length + '</button>' : "") +
       '<button class="tbtn' + (showMore ? " on" : "") + '" type="button" data-wfa="more">More</button></div></div>';
+    if (showHist && r.vers.length) h += '<div class="wfc-sub"><span>History includes versions kept on this device. Large histories may not be fully uploaded.</span></div>';
     if (r.codeConflict) h += '<div class="wfc-sub wfc-old" role="status"><span>' +
       (r.codeConflict.action === "delete" ? "Delete was not applied. " : "Both versions were preserved. ") +
       'Conflict copy of <b>' + esc(r.codeConflict.originName) + '</b>. Review before replacing or deleting either copy.</span></div>';
@@ -1070,7 +1105,7 @@
       else if (k === "hist") { showHist = !showHist; paintTop(); }
       else if (k === "more") { showMore = !showMore; paintTop(); }
       else if (k === "current") { ver = -1; var kh = showHist; paintViewer(); showHist = kh; paintTop(); }
-      else if (k === "restore") { var old = r.vers.splice(ver, 1)[0]; r.vers.unshift({ code: r.code, u: r.u, lang: r.lang }); r.vers = r.vers.slice(0, MAX_VERS); r.code = old.code; r.lang = old.lang || r.lang; save(r); ver = -1; paintViewer(); paintTree(); toast("Restored that copy. The previous one is in History."); }
+      else if (k === "restore") { var old = r.vers[ver]; rememberCurrent(r); r.code = old.code; r.lang = old.lang || r.lang; save(r); ver = -1; paintViewer(); paintTree(); toast("Restored that copy. The previous one is in History."); }
       else if (k === "dl") { var u = URL.createObjectURL(new Blob([viewCode(r)], { type: "text/plain" })), l = document.createElement("a"); l.href = u; l.download = r.name; document.body.appendChild(l); l.click(); setTimeout(function () { URL.revokeObjectURL(u); l.remove(); }, 800); }
       else if (k === "del") { if (confirm("Delete “" + r.name + "”? This removes it from every device.")) { r.del = true; save(r); sel.file = ""; saveSel(); paintTree(); paintViewer(); } }
     });
