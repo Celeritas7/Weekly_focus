@@ -123,7 +123,7 @@ function appContext(items,allowNested=true){
   const c={TaskData:allowNested?{...D,writeIssue:()=>''}:D,TaskEngine:E,TASK_LOCKS:{},STALE:false,
     entries:{'app:test':{subtasks:D.copy(items),notes:'notes'}},toast:m=>messages.push(m),save:()=>{},cloudPushEntry:(...args)=>writes.push(args),
     renderCols:()=>{},renderPulse:()=>{},renderFive:()=>{},renderAll:()=>{},renderTodayScreen:()=>{},renderCalScreen:()=>{},
-    key:'app:test',k:'app:test',LAT_OPEN:{},esc:s=>String(s).replace(/"/g,'&quot;'),
+    key:'app:test',k:'app:test',LAT_OPEN:{},SP_OPEN:null,paintLifeSheet:()=>{},esc:s=>String(s).replace(/"/g,'&quot;'),
     akNotReady:()=>'',cloud:{board:'test'},nowISO:()=> '2026-11-15T00:00:00Z',rmItemKey:()=>true,akLog:()=>{},akRender:()=>{}};
   c.subs=k=>c.entries[k].subtasks;c.normSubs=D.normalize;
   vm.createContext(c);
@@ -145,7 +145,23 @@ test('list/details, parked and Today/Calendar completion handlers all enforce th
     const {c,writes}=appContext(tree());c.a=a;handler(c,start,end);
     assert.equal(writes.length,0,a);assert.equal(by(c.entries[c.k].subtasks,'root').done,false,a);
     c.entries[c.k].subtasks=tree().map(n=>({...n,done:true}));handler(c,start,end,'b');
-    if(a!=='latdone'){assert.equal(by(c.entries[c.k].subtasks,'root').done,false,a);assert.equal(writes.length,1,a);}
+    assert.equal(by(c.entries[c.k].subtasks,'root').done,false,a);assert.equal(writes.length,1,a);
+  }
+});
+test('each completion handler uses only the revision-aware preview adapter with an explicit desired value',()=>{
+  for(const [a,start,end] of [
+    ['subtoggle','    if (a === "subtoggle") {','    if (a === "subdel")'],
+    ['latdone','    if (a === "latpark" || a === "latback" || a === "latdone") {','    if (a === "medadd")'],
+    ['sub2','      if (a === "sub2") {','      if (a === "tray")']]){
+    const {c,writes}=appContext(tree(),false), calls=[];
+    c.previewSync={supportsCompletion:key=>key===c.k,complete:(...args)=>calls.push(args)};
+    c.a=a;handler(c,start,end,'root');assert.deepEqual(calls,[]);assert.equal(writes.length,0);
+    handler(c,start,end,'b');assert.deepEqual(calls,[[c.k,'b',true]]);
+    c.entries[c.k].subtasks=tree().map(n=>({...n,done:true}));
+    handler(c,start,end,'b');assert.deepEqual(calls,[[c.k,'b',true],[c.k,'b',false]]);
+    assert.equal(writes.length,0);assert(c.entries[c.k].subtasks.every(n=>n.done));
+    c.STALE=true;handler(c,start,end,'b');assert.equal(calls.length,2);
+    c.STALE=false;c.previewSync.supportsCompletion=()=>false;handler(c,start,end,'b');assert.equal(calls.length,2);
   }
 });
 test('Roadmap does not acknowledge a blocked completion, and accepts an eligible one',()=>{

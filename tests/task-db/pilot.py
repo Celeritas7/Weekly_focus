@@ -18,15 +18,25 @@ BOARD = "pilot"
 
 
 @contextmanager
-def serve(connect, port=0):
+def serve(connect, port=0, completion_fixture=False):
     instance = str(uuid4())
+    board = "pilot-completion" if completion_fixture else BOARD
     payload = {"repeatChecklist":True,"active":True,"notes":"Synthetic test board","ccActive":False,
                "subtasks":[{"id":"leaf","t":"Review the sample checklist","done":False,"parentId":"review"},
                           {"id":"review","t":"Weekly review","done":False},
                           {"id":"saved","t":"Archived idea","parentId":"review","archived":True}]}
+    if completion_fixture:
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).date().isoformat()
+        for task in payload["subtasks"][:2]:
+            task.update(when=today, urg=True, md="b", history=[{"at":123}])
+        payload["subtasks"] += [
+            {"id":"park-leaf","t":"Parked child","done":False,"parentId":"park-root","lat":True,"latAt":100,"rv":today},
+            {"id":"park-root","t":"Parked parent","done":False,"lat":True,"latAt":100,"rv":today},
+        ]
     with connect("fixture_admin") as admin:
         admin.execute("insert into wf_demo.entries(owner_id,board,item,revision,payload) values(%s,%s,%s,1,%s)",
-                      (OWNER,BOARD,ITEM,json.dumps(payload)))
+                      (OWNER,board,ITEM,json.dumps(payload)))
     shell = (ROOT / "index.html").read_text()
     allowed = {"wf-login.js","wf-task-data.js","wf-task-engine.js","weekly-focus-app.js",
                "wf-detail-ui.js","wf-sphere-draft.js","wf-revision-outbox.mjs"}
@@ -45,7 +55,7 @@ def serve(connect, port=0):
         <output id="pilot-due"></output> <output id="pilot-history"></output>
         <span hidden id="pilot-review"><button data-choice="keep">Keep saved task</button>
         <button data-choice="retry">Apply my edit</button></span></aside>"""
-    shell = re.sub(r"<body\b([^>]*)>",lambda m:f'<body{m[1]} data-pilot="{instance}">'+toolbar,shell,count=1)
+    shell = re.sub(r"<body\b([^>]*)>",lambda m:f'<body{m[1]} data-pilot="{instance}" data-pilot-board="{board}">'+toolbar,shell,count=1)
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):
             pass
@@ -70,7 +80,7 @@ def serve(connect, port=0):
             if path == "/pilot/entry":
                 with connect("wf_demo_gateway") as db, request(db,json.dumps({"sub":OWNER})):
                     server_ms = db.execute("select (extract(epoch from statement_timestamp())*1000)::bigint").fetchone()[0]
-                    revision, data = db.execute("select * from wf_demo.read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
+                    revision, data = db.execute("select * from wf_demo.read_entry(%s,%s)",(board,ITEM)).fetchone()
                 return self.send(json.dumps(dict(revision=revision,payload=data,serverMs=server_ms)).encode(),"application/json")
             if path == "/pilot.mjs": file = Path(__file__).with_name("pilot.mjs")
             elif path in {"/js/"+name for name in allowed}: file = ROOT / path[1:]
@@ -88,7 +98,7 @@ def serve(connect, port=0):
                 if not 0<size<=8192: return self.send_error(400)
                 op=json.loads(self.rfile.read(size))
                 intent=op["intent"]
-                if (op["owner"]!=instance or op["board"]!=BOARD or op["item"]!=ITEM or
+                if (op["owner"]!=instance or op["board"]!=board or op["item"]!=ITEM or
                     not ((intent["field"] in ("done","archived") and isinstance(intent["sub"],str))
                          or (intent["field"]=="weeklySchedule" and intent["sub"] is None)
                          or (intent["field"] in ("nextRun","scheduledRun") and intent["sub"] is None and intent["value"] is True)) or type(intent["value"]) is not bool or
@@ -97,7 +107,7 @@ def serve(connect, port=0):
             except (KeyError,TypeError,ValueError): return self.send_error(400)
             with connect("wf_demo_gateway") as db, request(db,json.dumps({"sub":OWNER})):
                 status,version=db.execute("select * from wf_demo.apply(%s,%s,%s,%s,%s,%s,%s)",
-                    (BOARD,ITEM,op["id"],op["base"],intent["field"],intent["sub"],intent["value"])).fetchone()
+                    (board,ITEM,op["id"],op["base"],intent["field"],intent["sub"],intent["value"])).fetchone()
             self.send(json.dumps(dict(status=status,version=version)).encode(),"application/json")
     with ThreadingHTTPServer(("127.0.0.1",port),Handler) as server:
         thread=Thread(target=server.serve_forever,daemon=True)
@@ -279,6 +289,119 @@ def check_pilot(connect, browser):
         assert not other.locator("#pilot-due").inner_text()
         for ctx,_ in devices: ctx.close()
     print("PASS real Weekly Focus checklist: held reconnect preserves unsent revision and intent; offline conflict and review in both directions")
+
+
+def check_completion_views(connect, browser):
+    """Every actual checklist surface uses one observed-revision command."""
+    from playwright.sync_api import expect
+    with serve(connect, completion_fixture=True) as url:
+        board = "pilot-completion"
+        def read():
+            with connect("fixture_admin") as db:
+                row = db.execute("select revision,payload from wf_demo.entries where owner_id=%s and board=%s and item=%s",
+                                 (OWNER,board,ITEM)).fetchone()
+                count = db.execute("select count(*) from wf_demo.receipts where owner_id=%s and board=%s and item=%s",
+                                   (OWNER,board,ITEM)).fetchone()[0]
+            return row[0],row[1],count
+
+        revision, original, receipts = read()
+        assert revision == 1 and receipts == 0
+        def untouched(payload):
+            assert {k:v for k,v in payload.items() if k!="subtasks"} == {k:v for k,v in original.items() if k!="subtasks"}
+            clean = lambda row: {k:v for k,v in row.items() if k not in ("done","u")}
+            assert [clean(x) for x in payload["subtasks"]] == [clean(x) for x in original["subtasks"]]
+
+        for width in (1280,390):
+            context = browser.new_context(viewport={"width":width,"height":800}, timezone_id="UTC")
+            page = context.new_page()
+            page.goto(url)
+            def synced():
+                expect(page.locator("#pilot-status")).to_have_text(f"Synced · revision {revision}")
+                expect(page.locator("#pilot-input-status")).to_have_text("")
+            synced()
+            def go(screen):
+                page.locator(f'.htab[data-screen="{screen}"]').evaluate("b=>b.click()")
+                expect(page.locator(f'#{screen}')).to_have_class(re.compile(r"\bon\b"))
+            def detail(parked=False):
+                page.locator("#pilot-open").click()
+                if parked:
+                    strip=page.locator("#bsBody .lat-strip")
+                    if " open" not in strip.get_attribute("class"):
+                        strip.locator('[data-act="latstrip"]').click()
+                    expect(strip.locator('[data-act="latback"]').first).to_be_disabled()
+                    expect(strip.locator('[data-latrv]').first).to_be_disabled()
+                selector='[data-act="latdone"]' if parked else '[data-act="subtoggle"]'
+                return lambda sid:page.locator(f'#bsBody [data-sid="{sid}"] {selector}')
+            def close_detail():
+                page.locator('#buildSheet [data-hact="bclose"]').click()
+            def flow():
+                go("scrSphere")
+                page.locator('[data-sphere-view="scrWeek"]').evaluate("b=>b.click()")
+                page.locator("#spViewFlow").evaluate("b=>b.click()")
+                return lambda sid:page.locator(f'#specialHost .fl-step[data-sid="{sid}"] [data-act="subtoggle"]')
+            def home(screen):
+                go(screen)
+                return lambda sid:page.locator(f'#{screen} [data-hact="sub2"][data-hsid="{sid}"]')
+
+            def assert_rows(child, parent, child_done, parent_done):
+                current, payload, count = read()
+                assert (current,count)==(revision,revision-1)
+                tasks={t["id"]:t for t in payload["subtasks"]}
+                assert tasks[child]["done"] is child_done and tasks[parent]["done"] is parent_done
+                assert tasks["saved"]==original["subtasks"][2]
+                untouched(payload)
+
+            def exercise(label, control, child="leaf", parent="review", parked=False):
+                nonlocal revision
+                # All fixtures start with both child and parent open.
+                expect(control(child)).to_be_visible()
+                expect(control(parent)).to_be_disabled()
+                before=read()
+                control(parent).evaluate("b=>b.click()")
+                assert read()==before
+                # Hold an actual pull and verify C3 covers this entry point.
+                held=[]
+                page.route("**/pilot/entry", lambda route:held.append(route), times=1)
+                with page.expect_request("**/pilot/entry"):
+                    page.locator("#pilot-refresh").click()
+                expect(page.locator("#pilot-input-status")).to_have_text("Synchronizing… editing is temporarily unavailable.")
+                expect(control(child)).to_be_disabled()
+                control(child).evaluate("b=>b.click()")
+                assert read()==before
+                assert held
+                held[0].continue_()
+                synced()
+                expect(control(child)).to_be_enabled()
+                expect(control(parent)).to_be_disabled()
+                control(child).click()
+                revision+=1
+                synced()
+                assert_rows(child,parent,True,False)
+                expect(control(parent)).to_be_enabled()
+                control(parent).click()
+                revision+=1
+                synced()
+                assert_rows(child,parent,True,True)
+                if parked:
+                    expect(control(child)).to_have_text("Reopen")
+                control(child).click()
+                revision+=1
+                synced()
+                assert_rows(child,parent,False,False)
+                expect(control(parent)).to_be_disabled()
+                if parked:
+                    expect(control(child)).to_have_text("Done")
+                print(f"PASS {label} at {width}px: blocked parent, held sync, complete and reopen ancestry")
+
+            exercise("detail", detail())
+            close_detail()
+            exercise("Special flow list", flow())
+            exercise("Today", home("scrToday"))
+            exercise("Calendar", home("scrCal"))
+            exercise("For later", detail(True),"park-leaf","park-root",True)
+            close_detail()
+            context.close()
+    print("PASS all completion entry points preserve the original task identity, parked flags, history and unrelated fields")
 
 
 def check_shared_writers(connect):
