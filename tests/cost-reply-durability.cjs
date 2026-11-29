@@ -18,18 +18,20 @@ function fixture(storage=new Map(),scope={owner,board},seed=true){
   const initialMeta={wish:[firstWish],places:[{id:"place",name:"Keep place"}],unrelated:{keep:true}};
   remote.set(remoteKey(scope.owner,scope.board),copy(initialMeta));
   const db={from(table){assert.equal(table,"weekly_focus_entries");const q={method:"read",filters:{}};
-    const b={select(){return b;},eq(k,v){q.filters[k]=v;return b;},match(p){Object.assign(q.filters,p);return b;},order(){return b;},range(){return b;},
+    const b={select(columns,opts){q.columns=columns;q.count=opts?.count;return b;},eq(k,v){q.filters[k]=v;return b;},match(p){Object.assign(q.filters,p);return b;},order(k,opts){q.order=[k,{ascending:opts?.ascending}];return b;},range(from,to){q.range=[from,to];return b;},
       upsert(row){q.method="write";q.row=copy(row);return b;},
       setHeader(k,v){assert.equal(k,"Authorization");q.token=v;return b;},
       then(resolve,reject){return Promise.resolve().then(async()=>{
         const stage=q.method==="write"?"write":"pull";
-        const o=q.row?.user_id||c.session.user.id,b=q.row?.board_id||q.filters.board_id;
+        const o=q.row?.user_id||q.filters.user_id,b=q.row?.board_id||q.filters.board_id;
+        assert.equal(q.token,"Bearer token-"+o);
+        if(q.method==="read"){assert.equal(q.count,"exact");assert.equal(q.columns,"user_id,board_id,item_key,payload");assert.deepEqual(q.order,["item_key",{ascending:true}]);}
         const payload=q.method==="read"?{meta:copy(remote.get(remoteKey(o,b))||{}),targetOrder:[],u:1,b:184}:null;
         (q.method==="read"?reads:writes).push(copy(q));
         if(hold?.stage===stage){const gate=hold;hold=null;gate.hit();await gate.wait;}
         if(fault?.stage===stage){const f=fault;fault=null;if(f.mode==="lost"){if(q.method==="write")remote.set(remoteKey(o,b),copy(q.row.payload.meta));throw Error("response lost");}return {error:{message:"temporary failure"},data:null};}
         if(q.method==="write"){assert.equal(q.row.item_key,"__board");if(q.token)assert.equal(q.token,"Bearer token-"+o);remote.set(remoteKey(o,b),copy(q.row.payload.meta));return {error:null};}
-        return {data:[{item_key:"__board",payload}],error:null};
+        return {data:[{user_id:o,board_id:b,item_key:"__board",payload}],count:1,error:null};
       }).then(resolve,reject);}
     };return b;
   }};
@@ -529,4 +531,19 @@ test("R3A board reads started during an active send do not rewrite its pending s
   g.release();await send;assert.equal(f.reopen().getWish().t,"In flight");
   const remote=f.getRemote();remote.wish[0].t="Fresh after acknowledgment";f.remote(remote);
   await f.c.cloudPullEntries();assert.equal(f.getWish().t,"Fresh after acknowledgment");
+});
+
+test("R3C an interrupted counted board read cannot change a durable Wishlist confirmation or Cost reply journal",async()=>{
+  const f=fixture();f.seedCache();f.replies([reply()]);await f.c.akPollReplies();await uploadBoard(f);
+  f.getWish().done=false;f.getWish().doneAt=null;f.c.saveWish();await uploadBoard(f);
+  const before=copy(Object.fromEntries(f.storage)),local=copy(f.c.meta),ack=boardCheckpoint(f);
+  const original=f.c.sb.from;let calls=0;f.c.sb.from=table=>{
+    if(table!=="weekly_focus_entries")return original(table);
+    const q={select(){return q},eq(){return q},order(){return q},setHeader(){return q},range(){
+      calls++;return Promise.resolve(calls===1?{data:[{user_id:owner,board_id:board,item_key:"__board",payload:{meta:{wish:[]},targetOrder:[]}}],count:2,error:null}:{error:Error("interrupted")});
+    }};return q;
+  };
+  f.enableNetwork();assert.equal(await f.c.cloudPullEntries(),false);
+  assert.deepEqual(copy(f.c.meta),local);assert.deepEqual(Object.fromEntries(f.storage),before);
+  assert.deepEqual(boardCheckpoint(f),ack);assert.equal(f.reopen().getWish().done,false);
 });

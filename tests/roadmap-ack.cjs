@@ -16,8 +16,9 @@ const addr=(user_id=owner,board_id=board,item_key=key)=>({user_id,board_id,item_
 const id=a=>JSON.stringify([a.user_id,a.board_id,a.item_key]);
 function database() {
   const rows=new Map(),requests=[],acks=[],defers=[],events=[];
-  let fault=null,hold=null,pending=[];
+  let fault=null,hold=null,pending=[],pageCap=1000,pageHook=null;
   const db={rows,requests,acks,defers,events,
+    pageLimit(n){pageCap=n;},pageHook(fn){pageHook=fn;},
     seed(a,payload,updated_at=OLD){rows.set(id(a),{...a,payload:copy(payload),updated_at});},
     get(a=addr()){return rows.get(id(a));},
     fail(stage,mode){fault={stage,mode};},
@@ -25,16 +26,20 @@ function database() {
     deliver(r){pending=[r];},
     from(table){assert.equal(table,"weekly_focus_entries");
       const q={method:"read",filters:{},header:""};
-      const b={select(){return b;},match(x){Object.assign(q.filters,x);return b;},eq(k,v){q.filters[k]=v;return b;},maybeSingle(){return b;},
-        order(k){assert.equal(k,"item_key");return b;},range(from,to){q.range=[from,to];return b;},
+      const b={select(columns,opts){if(opts){q.columns=columns;q.count=opts.count;}return b;},match(x){Object.assign(q.filters,x);return b;},eq(k,v){q.filters[k]=v;return b;},maybeSingle(){return b;},
+        order(k,opts){assert.equal(k,"item_key");q.order=[k,{ascending:opts?.ascending}];return b;},range(from,to){q.range=[from,to];return b;},
         setHeader(k,v){assert.equal(k,"Authorization");q.header=v;return b;},
         update(p){q.method="update";q.payload=copy(p);return b;},
         upsert(row,options){q.method="insert";q.row=copy(row);q.options=options;return b;},
         delete(){q.method="delete";return b;},
         then(resolve,reject){return Promise.resolve().then(async()=>{
           const a=q.row||q.filters;
-          if(q.range){assert.equal(q.method,"read");assert.equal(a.board_id,board);assert.equal(q.header,"");}
-          else assert.equal(q.header,"Bearer token-"+a.user_id);
+          if(q.range){
+            assert.equal(q.method,"read");assert.equal(typeof a.board_id,"string");assert.equal(typeof a.user_id,"string");
+            assert.equal(q.count,"exact");assert.equal(q.columns,"user_id,board_id,item_key,payload");
+            assert.deepEqual(q.order,["item_key",{ascending:true}]);
+          }
+          assert.equal(q.header,"Bearer token-"+a.user_id);
           const stage=q.range?"pull":q.method==="update"?"task-update":q.method==="delete"?"task-delete":q.method==="insert"?(a.item_key.endsWith(":intent")?"intent-insert":a.item_key.endsWith(":receipt")?"receipt-insert":"task-insert"):"read";
           const snapshot=copy(q);requests.push(snapshot);
           const f=fault&&fault.stage===stage?fault:null;if(f)fault=null;
@@ -44,10 +49,13 @@ function database() {
           const k=id(a),old=rows.get(k);
           let result={error:null,data:null};
           if(q.method==="read")result.data=old?copy(old):null;
-          // Board pulls use the fixture's signed-in A session; point writes
-          // continue to require the explicitly captured Authorization header.
-          if(q.range)result.data=Array.from(rows.values()).filter(r=>r.user_id===owner&&r.board_id===a.board_id)
-            .sort((a,b)=>a.item_key.localeCompare(b.item_key)).slice(q.range[0],q.range[1]+1).map(copy);
+          if(q.range){
+            const all=Array.from(rows.values()).filter(r=>r.user_id===a.user_id&&r.board_id===a.board_id)
+              .sort((a,b)=>a.item_key.localeCompare(b.item_key));
+            result.count=all.length;
+            result.data=all.slice(q.range[0],Math.min(q.range[1]+1,q.range[0]+pageCap)).map(copy);
+            if(pageHook){const override=await pageHook(copy(q),result);if(override!==undefined)result=override;}
+          }
           if(q.method==="insert"){
             assert.equal(q.options.ignoreDuplicates,true);assert.equal(q.options.onConflict,"user_id,board_id,item_key");
             if(!old){rows.set(k,copy(q.row));events.push(stage);}
@@ -487,8 +495,9 @@ function durableLocalContext(db,storage=new Map(),scope={owner,board}) {
     akPurchaseRepliesAvailable:()=>false,akRestorePurchaseReplies:()=>false, // no Cost receipts in this task fixture
     recKey:k=>k.startsWith("__v:")||k.startsWith("__c:"),rebuildIndex(){},
     setTimeout:()=>1,clearTimeout(){},console:{...console,info(){}},
-    weekAcceptRemote(){},recoverLegacyWeekIntent:()=>true,boardKnown:()=>false,emptyWarn(){},
+    weekAcceptRemote(){},recoverLegacyWeekIntent:()=>true,boardKnown:()=>false,emptyWarn(){},noteBoardBuild(){},
     recApply(){c.meta.cvault=[];c.meta.cchats=[];},recSync(){},$:()=>null,paintTrash(){},
+    blobField:k=>k===c.TL_ITEM?"notes":"items",
     mergeSubs:TaskData.merge,subsDiffer:(a,b)=>TaskData.signature(a)!==TaskData.signature(b),
     save(){},autoExport(){},boardDirty:false,firstPull:false,lastCloudSig:"",syncRender(){},
     cloudPushEntry(){assert.fail("A confirmed snapshot must not be republished as an automatic task edit");}
@@ -1060,4 +1069,168 @@ test("R3B receipt confirmation waits for an in-flight ordinary writer, then pres
   assert((await c.rmApply(intent(),"done")).defer);hold.release();await sending;
   assert.deepEqual(copy((await c.rmApply(intent(),"done")).reply),copy(first.reply));
   assert.deepEqual(copy(reopenedOffline(c).entries[key]),db.get().payload);assert.equal(db.get().payload.subtasks[0].done,false);
+});
+
+/* R3C: validate all pages before the shipped refresh can alter confirmations,
+   weekly records, task locks, board metadata or existing offline work. */
+function seedLargeBoard(db,n=600){
+  for(let i=0;i<n;i++)db.seed(addr(owner,board,"app:"+String(i).padStart(5,"0")),{notes:"filler "+i,subtasks:[]});
+}
+const pulls=db=>db.requests.filter(q=>q.range);
+const sameBytes=c=>copy(Object.fromEntries(c.storage));
+function pullState(c){
+  return copy({entries:c.entries,meta:c.meta,targetOrder:c.targetOrder,locks:c.TASK_LOCKS,
+    seen:c.SEEN,boardPulled:c.boardPulled,readApplied:c.entryReadApplied,queue:c.outbox,held:c.HELD});
+}
+function laterPage(db,fn){db.pageHook((q,r)=>q.range[0]>0?fn(q,r):r);}
+function pausePage(db,offset=500){
+  let hit,release;const started=new Promise(r=>hit=r),wait=new Promise(r=>release=r);
+  db.pageHook(async(q,r)=>{if(q.range[0]===offset){hit();await wait;}return r;});return {started,release};
+}
+test("R3C a shorter server cap cannot retire an existing confirmed task beyond the first page",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  db.seed(addr(owner,board,"__board"),{meta:{wish:[],unrelated:{keep:true}},targetOrder:["goal"],u:1,b:"v188"});
+  seedLargeBoard(db,600);db.pageLimit(500);
+  const before=copy(db.get().payload),writes=db.events.length;
+  assert.equal(await c.cloudPullEntries(),true);
+  assert.equal(Object.keys(c.entries).length,601);assert.deepEqual(copy(c.entries[key]),before);
+  assert.deepEqual(checkpoint(c).payload,before);assert.deepEqual(copy(reopenedOffline(c).entries[key]),before);
+  assert.deepEqual(pulls(db).map(q=>q.range),[[0,499],[500,999]]);
+  assert.equal(c.meta.unrelated.keep,true);assert.deepEqual(copy(c.targetOrder),["goal"]);
+  assert.equal(db.events.length,writes);
+});
+test("R3C complete retrieval handles more than 1000 rows and smaller caps with exact PK order and pinned scope",async()=>{
+  for(const cap of [500,137]){
+    const {db}=fixture(),c=durableLocalContext(db);seedLargeBoard(db,1200);
+    db.seed(addr("B",board,"app:foreign"),{notes:"other owner",subtasks:[]});
+    db.seed(addr(owner,"other","app:foreign"),{notes:"other board",subtasks:[]});db.pageLimit(cap);
+    assert.equal(await c.cloudPullEntries(),true);
+    assert.equal(Object.keys(c.entries).length,1201);assert(!c.entries["app:foreign"]);
+    assert.deepEqual(pulls(db).map(q=>q.range[0]),Array.from({length:Math.ceil(1201/cap)},(_,i)=>i*cap));
+    for(const q of pulls(db)){
+      assert.deepEqual(q.filters,{user_id:owner,board_id:board});assert.equal(q.header,"Bearer token-A");
+      assert.equal(q.count,"exact");assert.deepEqual(q.order,["item_key",{ascending:true}]);assert.equal(q.range[1]-q.range[0],499);
+    }
+  }
+});
+test("R3C exact multiples and zero rows on a genuinely new board are valid complete results",async()=>{
+  for(const count of [0,1000]){
+    const {db}=fixture(),c=durableLocalContext(db);db.rows.clear();c.entries={};c.boardPulled=false;
+    seedLargeBoard(db,count);db.pageLimit(250);
+    assert.equal(await c.cloudPullEntries(),true);assert.equal(c.boardPulled,true);
+    assert.equal(Object.keys(c.entries).length,count);
+    assert.equal(pulls(db).length,count===0?1:4);
+  }
+});
+test("R3C interrupted later page leaves all live state, durable checkpoint, cache and queue unchanged",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  c.enqueue({...copy(c.entries[key]),notes:"pending offline edit"});
+  c.TASK_LOCKS={"app:old":"retained lock"};c.HELD.dk={wish:{v:[{id:"pending"}],base:[]}};c.saveHeld();
+  seedLargeBoard(db,1100);const before=pullState(c),bytes=sameBytes(c),writes=db.events.length;
+  laterPage(db,()=>({error:Error("interrupted"),data:null,count:null}));
+  assert.equal(await c.cloudPullEntries(),false);assert.deepEqual(pullState(c),before);assert.deepEqual(sameBytes(c),bytes);
+  assert.equal(db.events.length,writes);assert.match(c.OB_ERR,/refresh incomplete/i);
+  db.pageHook(null);assert.equal(await c.cloudPullEntries(),true);
+  assert.equal(c.entries[key].notes,"pending offline edit");assert.equal(checkpoint(c).payload.notes,"ordinary confirmation");
+  assert.equal(c.outbox[taskSlot].row.payload.notes,"pending offline edit");
+});
+test("R3C malformed counts, nonprogress, overlong pages and duplicate identities never install a partial board",async()=>{
+  const corruptions=[
+    r=>({...r,count:null}),r=>({...r,count:"1101"}),r=>({...r,count:NaN}),r=>({...r,count:-1}),
+    r=>({...r,count:r.count+1}),r=>({...r,data:null}),r=>({...r,data:[]}),
+    r=>({...r,data:[...r.data,...r.data]}),
+    r=>({...r,data:[{...r.data[0],item_key:"app:00000"},...r.data.slice(1)]})
+  ];
+  for(const corrupt of corruptions){
+    const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);seedLargeBoard(db,1100);
+    const before=pullState(c),bytes=sameBytes(c);laterPage(db,(q,r)=>corrupt(r));
+    assert.equal(await c.cloudPullEntries(),false);assert.deepEqual(pullState(c),before);assert.deepEqual(sameBytes(c),bytes);
+  }
+});
+test("R3C invalid payloads, row identities and mismatched scope fail before any checkpoint or lock mutation",async()=>{
+  for(const patch of [{payload:null},{payload:[]},{item_key:""},{item_key:"__proto__"},{user_id:"B"},{board_id:"other"}]){
+    const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);seedLargeBoard(db,600);
+    const before=pullState(c),bytes=sameBytes(c);
+    laterPage(db,(q,r)=>({...r,data:[{...r.data[0],...patch},...r.data.slice(1)]}));
+    assert.equal(await c.cloudPullEntries(),false);assert.deepEqual(pullState(c),before);assert.deepEqual(sameBytes(c),bytes);
+  }
+});
+test("R3C first cold refresh failure cannot establish board readiness or release pending task uploads",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);c.boardPulled=false;c.invPulled=false;c.entries={};c.enqueue(entry(),entry());
+  seedLargeBoard(db,600);const before=pullState(c),bytes=sameBytes(c);
+  laterPage(db,()=>({error:Error("offline")}));
+  assert.equal(await c.cloudPullEntries(),false);assert.deepEqual(pullState(c),before);assert.deepEqual(sameBytes(c),bytes);
+  const writes=db.events.length;await c.flushOutbox();assert.equal(db.events.length,writes);assert(c.outbox[taskSlot]);
+});
+test("R3C exact empty results on known or checkpoint-only boards remain held, not interpreted as deletions",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);c.invPulled=false;c.enqueue({...entry(),notes:"checkpoint only"});await c.flushOutbox();
+  assert.equal(c.storage.has(c.cacheKey()),false);
+  const n=reopenedOffline(c);n.navigator.onLine=true;db.rows.clear();
+  let warnings=0;n.emptyWarn=()=>warnings++;const before=pullState(n),bytes=sameBytes(n);
+  assert.equal(await n.cloudPullEntries(),false);assert.equal(warnings,1);
+  assert.deepEqual(pullState(n),before);assert.deepEqual(sameBytes(n),bytes);
+  assert.deepEqual(copy(n.entries[key]),checkpoint(c).payload);
+});
+test("R3C complete nonempty remote result can confirm a genuine deletion without resurrecting it",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);seedLargeBoard(db,600);
+  db.rows.delete(id(addr()));db.pageLimit(100);
+  assert.equal(await c.cloudPullEntries(),true);assert.equal(checkpoint(c).payload,null);
+  assert.equal(c.entries[key],undefined);assert.equal(reopenedOffline(c).entries[key],undefined);
+});
+test("R3C newer unsupported object format remains raw and read-only even beyond a short page",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  const pending=c.enqueue({...copy(c.entries[key]),notes:"pending local intent"});
+  const future={...entry(),taskSchemaVersion:99,future:{opaque:[{x:1}]},notes:"future raw"};
+  db.seed(addr(),future,NOW);seedLargeBoard(db,600);db.pageLimit(137);
+  assert.equal(await c.cloudPullEntries(),true);assert.deepEqual(copy(c.entries[key]),future);
+  assert.deepEqual(checkpoint(c).payload,future);assert.equal(c.outbox[taskSlot],pending);
+  const n=reopenedOffline(c);assert.deepEqual(copy(n.entries[key]),future);assert(n.taskWriteIssue(key));
+  assert.deepEqual(copy(n.outbox[taskSlot]),copy(pending));
+});
+test("R3C an ordinary confirmation during a later page invalidates the entire older board read",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);seedLargeBoard(db,600);
+  const hold=pausePage(db),pending=c.cloudPullEntries();await hold.started;
+  c.enqueue({...copy(c.entries[key]),notes:"accepted while reading"});await c.flushOutbox();
+  const accepted=copy(db.get().payload),bytes=sameBytes(c);hold.release();assert.equal(await pending,false);
+  assert.deepEqual(copy(c.entries[key]),accepted);assert.deepEqual(sameBytes(c),bytes);assert.deepEqual(checkpoint(c).payload,accepted);
+});
+test("R3C an incoming Roadmap confirmation during a later page fences the older refresh",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);seedLargeBoard(db,600);
+  const hold=pausePage(db),pending=c.cloudPullEntries();await hold.started;
+  assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");
+  const accepted=copy(db.get().payload),bytes=sameBytes(c);hold.release();assert.equal(await pending,false);
+  assert.deepEqual(copy(c.entries[key]),accepted);assert.deepEqual(sameBytes(c),bytes);
+  assert.deepEqual(copy(reopenedOffline(c).entries[key]),accepted);
+});
+test("R3C account, board or client switch on a later page cannot apply or persist the old scope",async()=>{
+  for(const change of ["owner","board","client"]){
+    const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);seedLargeBoard(db,600);
+    const hold=pausePage(db),pull=c.cloudPullEntries();await hold.started;const bytes=sameBytes(c);
+    if(change==="owner")c.session={user:{id:"B"},access_token:"token-B"};
+    else if(change==="board")c.cloud={board:"other"};
+    else c.sb=database();
+    c.entries={[key]:{notes:"new scope"}};c.outbox={};c.TASK_LOCKS={};
+    hold.release();assert.equal(await pull,false);assert.equal(c.entries[key].notes,"new scope");
+    assert.deepEqual(sameBytes(c),bytes);assert.equal(pulls(db).length,2);
+  }
+});
+test("R3C an older multi-page read cannot apply after a newer complete read, but a failed newer read need not discard a valid older one",async()=>{
+  for(const newerSucceeds of [true,false]){
+    const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);seedLargeBoard(db,600);
+    const hold=pausePage(db),old=c.cloudPullEntries();await hold.started;
+    if(newerSucceeds){const p=copy(db.get().payload);p.notes="newer complete read";db.seed(addr(),p,NOW);db.pageHook(null);}
+    else db.pageHook(()=>({error:Error("offline")}));
+    const newer=await c.cloudPullEntries();assert.equal(newer,newerSucceeds);
+    hold.release();assert.equal(await old,!newerSucceeds);
+    assert.equal(c.entries[key].notes,newerSucceeds?"newer complete read":"ordinary confirmation");
+  }
+});
+test("R3C journal rows count toward completeness but never become editable tasks or cached board entries",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");
+  seedLargeBoard(db,600);db.pageLimit(137);
+  const expected=copy(db.get().payload),journal=copy(db.get(addr(owner,board,receiptKey(1))));
+  assert.equal(await c.cloudPullEntries(),true);c.saveCacheNow();
+  assert.equal(Object.keys(c.entries).length,601);assert(!Object.keys(c.entries).some(k=>k.startsWith("__rm_request:")));
+  assert(!Object.keys(JSON.parse(c.storage.get(c.cacheKey())).entries).some(k=>k.startsWith("__rm_request:")));
+  assert.deepEqual(checkpoint(c).payload,expected);assert.deepEqual(db.get(addr(owner,board,receiptKey(1))),journal);
 });
