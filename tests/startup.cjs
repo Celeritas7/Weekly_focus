@@ -94,12 +94,16 @@ test('startup UI is in the page before dependency downloads and changed assets a
   for(const file of ['wf-login.js','wf-login.css'])for(const text of [html,sw])assert(text.includes(file+'?v='+release));
 });
 
+// Derive the cache fixture's current version from the application, not the
+// worker under test. Keep all earlier builds and unrelated app caches represented.
+const currentBuild = Number(fs.readFileSync('js/weekly-focus-app.js','utf8').match(/APP_BUILD = "v(\d+)"/)[1]);
+const oldCaches = Array.from({length:currentBuild-159},(_,i)=>'weekly-focus-v'+(159+i));
 function worker(fetchImpl){
   const listeners={},deleted=[],writes=[],timers=[],cached=new Response('<h1>Saved app</h1>',{headers:{'content-type':'text/html'}});
   const cache={match:async()=>cached.clone(),put:async(k,v)=>{writes.push({key:k,status:v.status})}};
   const c={URL,Response,Promise,setTimeout:(fn)=>{timers.push(fn)},fetch:fetchImpl,
     self:{location:{origin:'https://fixture.test'},registration:{scope:'https://fixture.test/Weekly_focus/'},clients:{claim:async()=>{}},addEventListener:(k,fn)=>{listeners[k]=fn}},
-    caches:{keys:async()=>['weekly-focus-v159','weekly-focus-v160','weekly-focus-v161','weekly-focus-v162','weekly-focus-v163','weekly-focus-v164','weekly-focus-v165','weekly-focus-v166','weekly-focus-v167','weekly-focus-v168','weekly-focus-v169','weekly-focus-v170','weekly-focus-v171','weekly-focus-v172','weekly-focus-v173','weekly-focus-v174','weekly-focus-v175','weekly-focus-v176','weekly-focus-v177','weekly-focus-v178','weekly-focus-v179','wf-logos-v1','arrow-v10','commonplace-v1'],
+    caches:{keys:async()=>[...oldCaches,'weekly-focus-v'+currentBuild,'wf-logos-v1','arrow-v10','commonplace-v1'],
       delete:async k=>{deleted.push(k)},open:async()=>cache,match:async()=>undefined}};
   vm.createContext(c);vm.runInContext(fs.readFileSync('sw.js','utf8'),c);
   return {listeners,deleted,writes,timers,request(mode='navigate'){
@@ -108,7 +112,7 @@ function worker(fetchImpl){
 }
 test('activation removes only old Weekly Focus builds, keeping other apps and logos',async()=>{
   const w=worker();let done;w.listeners.activate({waitUntil:p=>{done=p}});await done;
-  assert.deepEqual(w.deleted,['weekly-focus-v159','weekly-focus-v160','weekly-focus-v161','weekly-focus-v162','weekly-focus-v163','weekly-focus-v164','weekly-focus-v165','weekly-focus-v166','weekly-focus-v167','weekly-focus-v168','weekly-focus-v169','weekly-focus-v170','weekly-focus-v171','weekly-focus-v172','weekly-focus-v173','weekly-focus-v174','weekly-focus-v175','weekly-focus-v176','weekly-focus-v177','weekly-focus-v178']);
+  assert.deepEqual(w.deleted,oldCaches);
 });
 test('navigation failures and non-HTML responses cannot poison the offline page',async()=>{
   for(const fn of [async()=>{throw Error('network')},async()=>new Response('Unavailable',{status:503}),async()=>new Response('wrong type')]){

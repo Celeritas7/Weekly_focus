@@ -29,10 +29,11 @@ function database() {
         setHeader(k,v){assert.equal(k,"Authorization");q.header=v;return b;},
         update(p){q.method="update";q.payload=copy(p);return b;},
         upsert(row,options){q.method="insert";q.row=copy(row);q.options=options;return b;},
+        delete(){q.method="delete";return b;},
         then(resolve,reject){return Promise.resolve().then(async()=>{
           const a=q.row||q.filters;
           assert.equal(q.header,"Bearer token-"+a.user_id);
-          const stage=q.method==="update"?"task-update":q.method==="insert"?(a.item_key.endsWith(":intent")?"intent-insert":"receipt-insert"):"read";
+          const stage=q.method==="update"?"task-update":q.method==="delete"?"task-delete":q.method==="insert"?(a.item_key.endsWith(":intent")?"intent-insert":a.item_key.endsWith(":receipt")?"receipt-insert":"task-insert"):"read";
           const snapshot=copy(q);requests.push(snapshot);
           const f=fault&&fault.stage===stage?fault:null;if(f)fault=null;
           if(f&&f.mode==="reject")return {error:{message:"denied"},data:null};
@@ -47,6 +48,7 @@ function database() {
           if(q.method==="update"&&old&&old.updated_at===q.filters.updated_at&&canon(old.payload)===canon(JSON.parse(q.filters.payload))){
             const next={...old,...q.payload};rows.set(k,next);events.push(stage);result.data=copy(next);
           }
+          if(q.method==="delete"&&old&&old.updated_at===q.filters.updated_at&&canon(old.payload)===canon(JSON.parse(q.filters.payload))){rows.delete(k);events.push(stage);result.data={item_key:a.item_key};}
           if(hold&&hold.stage===stage){const h=hold;hold=null;h.seen();await h.wait;}
           if(f&&f.mode==="lost")throw Error("response lost");
           return result;
@@ -73,7 +75,7 @@ function database() {
 function context(db,opts={}){
   const c={TaskData:opts.allowNested?{...TaskData,writeIssue:()=>""}:TaskData,TaskEngine,
     crypto:webcrypto,TextEncoder,session:{user:{id:owner},access_token:"token-A"},sb:db,
-    boardScope:0,cloud:{board},entries:{[key]:entry()},outbox:{},STALE:false,previewSync:null,
+    boardScope:0,entryReadStarted:0,entryReadApplied:0,cloud:{board},entries:{[key]:entry()},outbox:{},STALE:false,previewSync:null,
     signedIn:()=>!!c.session,akNotReady:()=>"",rmItemKey:k=>typeof k==="string"&&k.startsWith("app:"),
     taskWriteIssue:k=>c.TaskData.writeIssue(c.entries[k]),normSubs:TaskData.normalize,nowISO:()=>NOW,
     saveCache(){},akRender(){},rmSoon(){},akLog(){},console,localStorage:{getItem:()=>null,setItem(){}},
@@ -217,4 +219,103 @@ test("lost commit marker before receipt finalization never causes a second task 
   db.seed(addr(),later,"2026-11-29T00:00:01Z");
   const fresh=context(db);assert.equal(await fresh.consume(),0);assert.equal(db.acks.length,0);
   assert.equal(db.events.filter(x=>x==="task-update").length,1);assert.deepEqual(db.get().payload,later);
+});
+
+
+/* R1D: the shipped ordinary outbox writer and C6 handler share the same
+   synthetic atomic table, not an independently implemented writer. */
+function localContext(db){
+  const c=context(db);
+  Object.assign(c,{flushing:false,boardPulled:true,invPulled:true,BOARD_ITEM:"__board",TL_ITEM:"__tl",IB_ITEM:"__ib",
+    OB_ERR:null,recMigrating:false,syncReady:()=>true,saveOutbox:()=>true,updateCloudStatus(){},deep:copy,obUid:()=>c.session.user.id});
+  vm.runInContext(source.slice(source.indexOf("  async function flushOutbox()"),source.indexOf("  function boardSig()")),c);
+  c.enqueue=(payload,base=c.entries[key],auto=false)=>{
+    const op={table:"weekly_focus_entries",onConflict:"user_id,board_id,item_key",row:{board_id:board,item_key:key,payload:copy(payload),updated_at:NOW}};
+    c.taskQueueIntent(op,key,base,auto);
+    c.entries[key]=copy(payload);c.outbox["entry:"+key]=op;return op;
+  };
+  return c;
+}
+test("R1D stale ordinary note save preserves a confirmed completion and marker",async()=>{
+  const {db,c}=fixture(),local=localContext(db);
+  local.enqueue({...entry(),notes:"offline edit"});
+  const reply=await c.rmApply(intent(),"done");assert.equal(reply.reply.status,"applied");
+  const marker=copy(db.get().payload.wfRoadmapCommits);
+  await local.flushOutbox();
+  assert.equal(db.get().payload.notes,"offline edit");assert.equal(db.get().payload.subtasks[0].done,true);
+  assert.deepEqual(db.get().payload.wfRoadmapCommits,marker);assert.equal(Object.keys(local.outbox).length,0);
+  assert.equal(local.entries[key].subtasks[0].done,true);
+  assert.deepEqual((await context(db).rmApply(intent(),"done")).reply,reply.reply);
+});
+test("R1D local edit during receipt finalization preserves marker and both task changes",async()=>{
+  const {db,c}=fixture(),local=localContext(db);
+  const h=db.hold("receipt-insert"),request=c.rmApply(intent(2,"task.skipped"),"lat");
+  await h.hit;
+  const p=entry();p.subtasks[0].t="Rename while parking";p.subtasks[0].u=Date.parse(NOW)+2;p.subtasks[1].done=true;p.subtasks[1].u=Date.parse(NOW)+3;
+  local.enqueue(p);await local.flushOutbox();h.release();
+  assert.equal((await request).reply.status,"applied");
+  const stored=db.get().payload;
+  assert.equal(stored.subtasks[0].lat,true);assert.equal(stored.subtasks[0].t,"Rename while parking");assert.equal(stored.subtasks[1].done,true);
+  assert(stored.wfRoadmapCommits["2"]);assert.equal(Object.keys(local.outbox).length,0);
+});
+test("R1D ordinary CAS loses safely to concurrent Roadmap mutation, then retries",async()=>{
+  const {db,c}=fixture(),local=localContext(db);
+  local.enqueue({...entry(),notes:"local"});const hold=db.hold("read"),flush=local.flushOutbox();await hold.hit;
+  assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");
+  hold.release();await flush;
+  assert.equal(local.outbox["entry:"+key].row.payload.notes,"local");assert.equal(db.get().payload.subtasks[0].done,true);
+  await local.flushOutbox();assert.equal(db.get().payload.notes,"local");assert(db.get().payload.wfRoadmapCommits["1"]);
+  assert.equal(Object.keys(local.outbox).length,0);
+});
+test("R1D deliberate reopen from a known completion preserves immutable receipt",async()=>{
+  const {db,c}=fixture();const reply=await c.rmApply(intent(),"done"),local=localContext(db);
+  const before=copy(db.get().payload),p=copy(before);p.subtasks[0].done=false;p.subtasks[0].u=Date.parse(NOW)+10;
+  local.entries[key]=before;local.enqueue(p);await local.flushOutbox();
+  assert.equal(db.get().payload.subtasks[0].done,false);assert(db.get().payload.wfRoadmapCommits["1"]);
+  assert.deepEqual((await c.rmApply(intent(),"done")).reply,reply.reply);
+});
+test("R1D conflicting explicit field, unsupported row and legacy queue remain unsent",async()=>{
+  const {db,c}=fixture(),local=localContext(db);
+  const p=entry();p.notes="local";const op=local.enqueue(p);
+  db.seed(addr(),{...entry(),notes:"remote"},NOW);await local.flushOutbox();
+  assert.equal(local.outbox["entry:"+key],op);assert.equal(db.get().payload.notes,"remote");
+  delete op.taskBase;await local.flushOutbox();assert.equal(local.outbox["entry:"+key],op);
+  db.seed(addr(),{...entry(),taskSchemaVersion:99},NOW);await local.flushOutbox();
+  assert.equal(local.outbox["entry:"+key],op);assert.equal(db.get().payload.taskSchemaVersion,99);
+});
+test("R1D lost local update response and newer in-flight edit preserve pending intent",async()=>{
+  const {db,c}=fixture(),local=localContext(db);await c.rmApply(intent(),"done");
+  const before=entry(),first={...before,notes:"first"};local.enqueue(first);db.fail("task-update","lost");
+  await local.flushOutbox();assert.equal(Object.keys(local.outbox).length,1);
+  await local.flushOutbox();assert.equal(Object.keys(local.outbox).length,0);
+  const next={...copy(local.entries[key]),notes:"second"};local.enqueue(next);
+  const hold=db.hold("task-update"),flush=local.flushOutbox();await hold.hit;
+  const last={...copy(next),notes:"third",objective:"new goal"};local.enqueue(last);
+  hold.release();await flush;assert.equal(Object.keys(local.outbox).length,1);
+  await local.flushOutbox();assert.equal(db.get().payload.notes,"third");assert.equal(db.get().payload.objective,"new goal");
+  assert.equal(db.get().payload.subtasks[0].done,true);assert(db.get().payload.wfRoadmapCommits["1"]);
+});
+test("R1D stale convergence cannot overwrite Roadmap and scope switch keeps the other board intact",async()=>{
+  const {db,c}=fixture(),local=localContext(db),p=entry();p.subtasks[0].t="cached title";p.subtasks[0].u=999;
+  const op=local.enqueue(p,entry(),true);await c.rmApply(intent(),"done");await local.flushOutbox();
+  assert.equal(local.outbox["entry:"+key],op);assert.equal(db.get().payload.subtasks[0].done,true);
+  local.session={user:{id:"B"},access_token:"token-B"};db.seed(addr("B"),{...entry(),notes:"B"});
+  await local.flushOutbox();assert.equal(db.get(addr("B")).payload.notes,"B");assert.equal(local.outbox["entry:"+key],op);
+});
+test("R1D new task uses insert-ignore and cannot recreate a remotely deleted task",async()=>{
+  const db=database(),local=localContext(db);delete local.entries[key];
+  local.enqueue(entry(),null);await local.flushOutbox();assert.equal(Object.keys(local.outbox).length,0);
+  assert.equal(db.events.filter(x=>x==="task-insert").length,1);
+  local.enqueue({...entry(),notes:"pending"});db.rows.delete(id(addr()));await local.flushOutbox();
+  assert(!db.get());assert.equal(Object.keys(local.outbox).length,1);
+});
+test("R1D explicit deletion waits for durable Roadmap receipt",async()=>{
+  const {db,c}=fixture(),local=localContext(db);db.fail("receipt-insert","reject");
+  assert((await c.rmApply(intent(),"done")).defer);
+  const current=copy(db.get().payload),op={method:"delete",table:"weekly_focus_entries",match:{board_id:board,item_key:key}};
+  local.taskQueueIntent(op,key,current,false);local.outbox["del:"+key]=op;
+  await local.flushOutbox();assert(db.get());assert.equal(local.outbox["del:"+key],op);
+  assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");await local.flushOutbox();
+  assert(!db.get());assert.equal(Object.keys(local.outbox).length,0);
+  assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");
 });
