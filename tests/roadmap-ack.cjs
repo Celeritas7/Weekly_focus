@@ -40,6 +40,7 @@ function database() {
           const f=fault&&fault.stage===stage?fault:null;if(f)fault=null;
           if(f&&f.mode==="reject")return {error:{message:"denied"},data:null};
           if(f&&f.mode==="zero")return {error:null,data:null};
+          if(f&&f.mode==="malformed")return {error:null};
           const k=id(a),old=rows.get(k);
           let result={error:null,data:null};
           if(q.method==="read")result.data=old?copy(old):null;
@@ -79,15 +80,19 @@ function database() {
   };return db;
 }
 function context(db,opts={}){
+  const storage=new Map();
   const c={TaskData:opts.allowNested?{...TaskData,writeIssue:()=>""}:TaskData,TaskEngine,
     crypto:webcrypto,TextEncoder,session:{user:{id:owner},access_token:"token-A"},sb:db,
     boardScope:0,entryReadStarted:0,entryReadApplied:0,cloud:{board},entries:{[key]:entry()},outbox:{},STALE:false,previewSync:null,
     signedIn:()=>!!c.session,akNotReady:()=>"",rmItemKey:k=>typeof k==="string"&&k.startsWith("app:"),
     taskWriteIssue:k=>c.TaskData.writeIssue(c.entries[k]),normSubs:TaskData.normalize,nowISO:()=>NOW,
-    saveCache(){},akRender(){},rmSoon(){},akLog(){},console,localStorage:{getItem:()=>null,setItem(){}},
+    saveCache(){},akRender(){},rmSoon(){},akLog(){},console,storage,
+    localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)},
+    flushing:false,BOARD_ITEM:"__board",TL_ITEM:"__tl",IB_ITEM:"__ib",deep:copy,
     navigator:{onLine:true},window:{addEventListener(){}},document:{addEventListener(){}}};
   vm.createContext(c);
   vm.runInContext(source.slice(source.indexOf("  var RM_JOURNAL ="),source.indexOf("  function pendingCount(")),c);
+  vm.runInContext(source.slice(source.indexOf("  var OB_ERR ="),source.indexOf("  var HELD =")),c);
   vm.runInContext(hubSource,c);
   c.hub=c.window.Akatsuki(db,"wf",{consumeContext:c.rmScope,consumeCurrent:c.rmCurrent});
   c.consume=()=>c.hub.consume({"task.done":r=>c.rmApply(r,"done"),"task.skipped":r=>c.rmApply(r,"lat")});
@@ -884,4 +889,175 @@ test("R2B total storage outage during an in-flight acknowledgment preserves newe
   assert.deepEqual(db.get(),accepted);
   assert.equal(db.events.filter(e=>e==="task-update").length,writes);
   assert.deepEqual(copy(reopened.reopen().outbox["entry:"+key].row.payload),second);
+});
+
+/* R3B — use the real C6 receipt, R2B checkpoint, loader and writer together. */
+const taskSlot="entry:"+key, deleteSlot="del:"+key;
+const checkpoint=c=>JSON.parse(c.storage.get(c.taskConfirmedKey())).rows[key];
+const reopenedOffline=c=>{
+  const n=durableLocalContext(c.sb,c.storage,{owner:c.session.user.id,board:c.cloud.board});
+  n.entries={};n.boardPulled=false;n.invPulled=false;n.navigator.onLine=false;n.loadOutbox();n.loadLocal();return n;
+};
+async function ordinaryCheckpoint(c){
+  c.saveCacheNow();c.enqueue({...entry(),notes:"ordinary confirmation"});await c.flushOutbox();
+  assert.equal(checkpoint(c).payload.subtasks[0].done,false);
+}
+test("R3B incoming completion supersedes an older ordinary checkpoint even before board cache debounce",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  const oldCache=c.storage.get(c.cacheKey());db.deliver(intent());assert.equal(await c.consume(),1);
+  assert.equal(db.acks[0].p_reply.status,"applied");assert.equal(c.storage.get(c.cacheKey()),oldCache);
+  assert.deepEqual(checkpoint(c).payload,db.get().payload);assert.deepEqual(copy(reopenedOffline(c).entries[key]),db.get().payload);
+  c.saveCacheNow();assert.deepEqual(copy(reopenedOffline(c).entries[key]),db.get().payload);
+});
+test("R3B incoming skip creates a durable raw checkpoint without an earlier ordinary write or inventory cache",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);c.invPulled=false;db.deliver(intent(2,"task.skipped"));
+  assert.equal(await c.consume(),1);assert.equal(c.storage.has(c.cacheKey()),false);
+  const task=reopenedOffline(c).entries[key];assert.equal(task.subtasks[0].lat,true);assert.equal(task.subtasks[0].done,false);
+  assert.equal(task.subtasks[0].latAt,Date.parse(NOW));assert.deepEqual(copy(task),db.get().payload);assertPreserved(task);
+});
+test("R3B checkpoint is durable before successful hub acknowledgement; storage failure defers without another mutation",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  const ck=c.taskConfirmedKey(),old=c.storage.get(ck),put=c.localStorage.setItem;
+  c.localStorage.setItem=(k,v)=>{if(k===ck)throw Error("checkpoint quota");return put(k,v)};
+  db.deliver(intent());assert.equal(await c.consume(),0);assert.equal(db.acks.length,0);
+  assert.equal(db.get().payload.subtasks[0].done,true);assert.equal(c.storage.get(ck),old);
+  const receipt=copy(db.get(addr(owner,board,receiptKey(1))).payload),writes=db.events.filter(x=>x==="task-update").length;
+  c.localStorage.setItem=put;const n=reopenedOffline(c);n.navigator.onLine=true;
+  const rpc=db.rpc;db.rpc=(fn,args)=>{if(fn==="akatsuki_ack")assert.deepEqual(checkpoint(n).payload,db.get().payload);return rpc.call(db,fn,args)};
+  assert.equal(await n.consume(),1);assert.deepEqual(db.acks[0].p_reply,receipt.reply);
+  assert.equal(db.events.filter(x=>x==="task-update").length,writes);assert.deepEqual(copy(reopenedOffline(n).entries[key]),db.get().payload);
+});
+test("R3B a lost task response and a lost receipt response recover the current task checkpoint exactly once",async()=>{
+  for(const stage of ["task-update","receipt-insert"]){
+    const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+    db.deliver(intent());db.fail(stage,"lost");assert.equal(await c.consume(),0);assert.equal(db.acks.length,0);
+    const accepted=copy(db.get()),writes=db.events.filter(x=>x==="task-update").length;
+    const n=reopenedOffline(c);n.navigator.onLine=true;assert.equal(await n.consume(),1);
+    assert.deepEqual(copy(reopenedOffline(n).entries[key]),accepted.payload);
+    assert.equal(db.events.filter(x=>x==="task-update").length,writes);
+  }
+});
+test("R3B original receipt replay observes a later deliberate reopen or deletion, never reapplies the completion",async()=>{
+  for(const deletion of [false,true]){
+    const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+    const first=await c.rmApply(intent(),"done");assert.equal(first.reply.status,"applied");
+    const count=db.events.filter(x=>x==="task-update").length;
+    if(deletion)db.rows.delete(id(addr()));else{
+      const newer=copy(db.get().payload);newer.subtasks[0].done=false;newer.subtasks[0].u++;newer.notes="later remote edit";db.seed(addr(),newer,NOW);
+    }
+    assert.deepEqual(copy((await c.rmApply(intent(),"done")).reply),copy(first.reply));
+    assert.equal(db.events.filter(x=>x==="task-update").length,count);
+    const n=reopenedOffline(c);
+    if(deletion){assert.equal(checkpoint(c).payload,null);assert.equal(n.entries[key],undefined);}
+    else{assert.equal(n.entries[key].subtasks[0].done,false);assert.deepEqual(copy(n.entries[key]),db.get().payload);}
+  }
+});
+test("R3B an already-completed observation also refreshes an older local checkpoint",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  const p=copy(db.get().payload);p.subtasks[0].done=true;db.seed(addr(),p,NOW);
+  db.deliver(intent());assert.equal(await c.consume(),1);assert.equal(db.acks[0].p_reply.status,"already");
+  assert.deepEqual(copy(reopenedOffline(c).entries[key]),p);assert.equal(db.events.filter(x=>x==="task-update").length,1);
+});
+test("R3B nonmutating unknown and stale outcomes do not fabricate a checkpoint",async()=>{
+  for(const status of ["unknown","stale"]){
+    const {db}=fixture(),c=durableLocalContext(db),p=entry();
+    if(status==="unknown")p.subtasks.shift();else p.subtasks[0].del=true;
+    db.seed(addr(),p);db.deliver(intent());assert.equal(await c.consume(),1);
+    assert.equal(db.acks[0].p_reply.status,status);assert.equal(c.storage.has(c.taskConfirmedKey()),false);
+  }
+});
+test("R3B later pending ordinary intent keeps its exact payload and baseline through incoming receipt finalization",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  const hold=db.hold("receipt-insert"),request=c.rmApply(intent(),"done");await hold.hit;
+  const p=copy(c.entries[key]);p.notes="newer local typing";p.objective="retain this";
+  // Fail the successor's actual queue persistence attempt, after the
+  // earlier ordinary confirmation has already drained its queue.
+  const put=c.localStorage.setItem;
+  c.localStorage.setItem=(k,v)=>{if(k===c.obKey())throw Error("outbox quota");return put(k,v)};
+  const op=c.enqueue(p),before=copy(op);assert.equal(c.storage.has(c.obKey()),false);
+  hold.release();assert.equal((await request).reply.status,"applied");
+  assert.equal(c.outbox[taskSlot],op);assert.deepEqual(copy(op),before);
+  assert.equal(checkpoint(c).payload.subtasks[0].done,true);assert.deepEqual(checkpoint(c).after.entry,before);
+  const n=reopenedOffline(c);assert.deepEqual(copy(n.outbox[taskSlot]),before);assert.equal(n.entries[key].notes,"newer local typing");
+  n.navigator.onLine=true;await n.cloudPullEntries();await n.flushOutbox();assert.equal(db.get().payload.notes,"newer local typing");
+  assert.equal(db.get().payload.objective,"retain this");assert.equal(db.get().payload.subtasks[0].done,true);
+  assert.deepEqual(copy(reopenedOffline(n).entries[key]),db.get().payload);
+});
+test("R3B incoming confirmation preserves an ordinary failed-dequeue proof instead of replaying the old operation",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);c.saveCacheNow();c.enqueue({...entry(),notes:"first"});
+  const remove=c.localStorage.removeItem;c.localStorage.removeItem=k=>{if(k===c.obKey())throw Error("dequeue interrupted");return remove(k)};
+  await c.flushOutbox();assert(c.storage.has(c.obKey()));assert.equal(c.outbox[taskSlot],undefined);
+  const proof=copy(checkpoint(c).before);db.deliver(intent());assert.equal(await c.consume(),1);
+  assert.deepEqual(checkpoint(c).before,proof);assert.equal(checkpoint(c).after.entry,null);
+  const n=reopenedOffline(c);assert.equal(n.outbox[taskSlot],undefined);assert.equal(n.entries[key].subtasks[0].done,true);
+  const writes=db.events.filter(x=>x==="task-update").length;n.navigator.onLine=true;await n.flushOutbox();
+  assert.equal(db.events.filter(x=>x==="task-update").length,writes);
+});
+test("R3B malformed or foreign checkpoint and unmatched durable intent remain unchanged and defer acknowledgment",async()=>{
+  for(const problem of ["checkpoint","foreign","durable"]){
+    const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+    if(problem==="checkpoint")c.storage.set(c.taskConfirmedKey(),"{broken");
+    else if(problem==="foreign"){const bad=JSON.parse(c.storage.get(c.taskConfirmedKey()));bad.owner="B";c.storage.set(c.taskConfirmedKey(),JSON.stringify(bad));}
+    else {const op=c.enqueue({...copy(c.entries[key]),notes:"unmatched durable"});assert(op);delete c.outbox[taskSlot];}
+    const before=c.storage.get(c.taskConfirmedKey()),q=c.storage.get(c.obKey());db.deliver(intent());
+    assert.equal(await c.consume(),0);assert.equal(db.acks.length,0);
+    assert.equal(c.storage.get(c.taskConfirmedKey()),before);assert.equal(c.storage.get(c.obKey()),q);
+  }
+});
+test("R3B delayed board read begun before an incoming confirmation cannot roll back the checkpoint",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  const hold=db.hold("pull"),pull=c.cloudPullEntries();await hold.hit;
+  assert.equal((await c.rmApply(intent(),"done")).reply.status,"applied");
+  const accepted=copy(db.get().payload);hold.release();await pull;
+  assert.deepEqual(copy(c.entries[key]),accepted);assert.deepEqual(copy(reopenedOffline(c).entries[key]),accepted);
+});
+test("R3B a point read overtaken by a newer ordinary confirmation defers rather than persisting its stale response",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  const first=await c.rmApply(intent(),"done");assert.equal(first.reply.status,"applied");
+  // Hold only the strict point read used by the receipt checkpoint, not
+  // the preceding receipt lookup. The underlying fixture still executes it.
+  const read=c.rmRead;let hit,release;const started=new Promise(r=>hit=r),wait=new Promise(r=>release=r);
+  c.rmRead=async(...args)=>{const r=await read(...args);if(args[2]){hit();await wait;}return r};
+  const replay=c.rmApply(intent(),"done");await started;
+  const p=copy(c.entries[key]);p.notes="later ordinary confirmation";p.subtasks[0].done=false;p.subtasks[0].u++;
+  c.enqueue(p);await c.flushOutbox();const accepted=copy(db.get().payload);release();
+  assert((await replay).defer);assert.deepEqual(checkpoint(c).payload,accepted);
+  c.rmRead=read;assert.deepEqual(copy((await c.rmApply(intent(),"done")).reply),copy(first.reply));
+  assert.deepEqual(copy(reopenedOffline(c).entries[key]),accepted);
+});
+test("R3B delayed receipt confirmation across account or board switch never stores into the new scope",async()=>{
+  for(const next of [{owner:"B",board},{owner,board:"other"}]){
+    const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+    const ck=c.taskConfirmedKey(),before=c.storage.get(ck),hold=db.hold("receipt-insert"),request=c.rmApply(intent(),"done");await hold.hit;
+    c.boardScope++;c.session={user:{id:next.owner},access_token:"token-"+next.owner};c.cloud={board:next.board};c.entries={[key]:{notes:"new scope"}};c.outbox={};
+    hold.release();assert((await request).defer);assert.equal(c.storage.get(ck),before);
+    assert.equal(c.storage.has(c.taskConfirmedKey()),false);assert.equal(c.entries[key].notes,"new scope");
+  }
+});
+test("R3B receipt replay of a newer unsupported raw task preserves read-only data and pending local intent",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  const first=await c.rmApply(intent(),"done");assert.equal(first.reply.status,"applied");
+  const pending=c.enqueue({...copy(c.entries[key]),notes:"local pending"});
+  const newer={...entry(),taskSchemaVersion:99,future:{keep:[1,2]},notes:"future schema"};db.seed(addr(),newer,NOW);
+  assert.deepEqual(copy((await c.rmApply(intent(),"done")).reply),copy(first.reply));
+  assert.deepEqual(copy(c.entries[key]),newer);assert.equal(c.outbox[taskSlot],pending);
+  const n=reopenedOffline(c);assert.deepEqual(copy(n.entries[key]),newer);assert(n.taskWriteIssue(key));assert.deepEqual(copy(n.outbox[taskSlot]),copy(pending));
+});
+test("R3B malformed or failed authoritative point reads cannot retire a confirmed task or change the original receipt",async()=>{
+  for(const mode of ["reject","malformed"]){
+    const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+    const first=await c.rmApply(intent(),"done"),before=c.storage.get(c.taskConfirmedKey()),read=c.rmRead;
+    c.rmRead=async(...args)=>{if(args[2])db.fail("read",mode);return read(...args)};
+    assert((await c.rmApply(intent(),"done")).defer);assert.equal(c.storage.get(c.taskConfirmedKey()),before);
+    assert.deepEqual(db.get(addr(owner,board,receiptKey(1))).payload.reply,copy(first.reply));
+    c.rmRead=read;assert.deepEqual(copy((await c.rmApply(intent(),"done")).reply),copy(first.reply));
+  }
+});
+test("R3B receipt confirmation waits for an in-flight ordinary writer, then preserves the later accepted state",async()=>{
+  const {db}=fixture(),c=durableLocalContext(db);await ordinaryCheckpoint(c);
+  const first=await c.rmApply(intent(),"done"),p=copy(c.entries[key]);p.notes="later accepted";p.subtasks[0].done=false;p.subtasks[0].u++;
+  c.enqueue(p);const hold=db.hold("task-update"),sending=c.flushOutbox();await hold.hit;
+  assert((await c.rmApply(intent(),"done")).defer);hold.release();await sending;
+  assert.deepEqual(copy((await c.rmApply(intent(),"done")).reply),copy(first.reply));
+  assert.deepEqual(copy(reopenedOffline(c).entries[key]),db.get().payload);assert.equal(db.get().payload.subtasks[0].done,false);
 });
