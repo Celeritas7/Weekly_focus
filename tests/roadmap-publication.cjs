@@ -408,3 +408,38 @@ test("R2C an inconsistent accepted hash cannot suppress a different current sour
   assert.throws(()=>f.c.rmSeen(f.c.rmScope()),/history|publication|hash/i);
   await f.c.rmSync();assert.equal(f.calls.length,0);assert.equal(f.storage.get(key),bytes);
 });
+
+/* R3D: planning fairness must not bypass the R2C transport proof. */
+function fairnessBacklog(f,count=50){
+  const p={subtasks:Array.from({length:count},(_,i)=>({id:"early-"+String(i).padStart(3,"0"),t:"Early task "+i,u:10}))};
+  f.db.seed(item,p);f.c.entries[item]=copy(p);
+  const other="study:later",later={subtasks:[{id:"later",t:"Later valid task",u:20}]};
+  f.db.seed(other,later);f.c.entries[other]=copy(later);
+  return other;
+}
+test("R3D repeated unaccepted prefix cannot starve a later valid address",async()=>{
+  const f=fixture(),other=fairnessBacklog(f),hub=f.c.akHub,attempts=[];
+  const publish=hub.publish.bind(hub);
+  hub.publish=async p=>{attempts.push(p.addr.item_key);return p.addr.item_key===item?{status:"queued"}:publish(p);};
+  await f.c.rmSync();assert.equal(attempts.length,50);assert.equal(f.calls.length,0);
+  await f.c.rmSync();assert.equal(attempts.length,100);assert.equal(f.calls.length,1);
+  assert.equal(f.calls[0].p.src_addr.item_key,other);
+  await f.c.rmSync();assert.equal(attempts.length,150);assert.equal(f.calls.length,1);
+});
+test("R3D contract-blocked category does not exhaust budget for other categories",async()=>{
+  const f=fixture(),other=fairnessBacklog(f,60),hub=f.c.akHub,attempts=[];
+  const publish=hub.publish.bind(hub);
+  hub.publish=async p=>{attempts.push(p.addr.item_key);if(p.addr.item_key===item)throw Object.assign(Error("no route"),{contract:true});return publish(p);};
+  await f.c.rmSync();assert.deepEqual(attempts,[item,other]);assert.equal(f.calls.length,1);
+  await f.c.rmSync();assert.deepEqual(attempts,[item,other]);
+});
+test("R3D cursor resets when board generation changes",async()=>{
+  const f=fixture();fairnessBacklog(f);f.c.akHub.publish=async()=>({status:"queued"});
+  await f.c.rmSync();assert(f.c.rmFairness.last);
+  f.switch("B");fairnessBacklog(f);
+  const attempted=[];f.c.akHub.publish=async p=>{attempted.push(p.addr.item_key);return {status:"queued"};};
+  // Seed B explicitly; helper seeds default fixture owner A.
+  f.db.seed(item,f.c.entries[item],"B");f.db.seed("study:later",f.c.entries["study:later"],"B");
+  await f.c.rmSync();assert.equal(attempted.length,50);assert(attempted.every(k=>k===item));
+  assert.equal(f.c.rmFairness.ctx.owner,"B");
+});
