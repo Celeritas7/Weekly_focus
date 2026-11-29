@@ -1,5 +1,6 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("node:vm");
 const hubSource=fs.readFileSync("js/akatsuki-client.js","utf8"),appSource=fs.readFileSync("js/weekly-focus-app.js","utf8");
+const TaskData=require("../js/wf-task-data.js");
 const copy=x=>JSON.parse(JSON.stringify(x));
 const key=(prefix,owner,board)=>prefix+":scope:"+JSON.stringify([owner,board]);
 const publish=(id,board="same")=>({to:"cost",kind:"purchase_request",addr:{board_id:board,sub_id:id},key:"wf:"+id,payload:{id,items:[{name:id}]}});
@@ -62,11 +63,20 @@ test("refused replay preserves the owned request instead of silently dropping it
 function appFixture(storage=new Map()){
   const requests=[],wishes=[];const c={console:{info(){},warn(){}},localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))},
     navigator:{onLine:true},session:{user:{id:"A"},access_token:"token-A"},cloud:{board:"same"},boardScope:0,sb:{},STALE:false,
-    entries:{},outbox:{},window:{},signedIn:()=>!!c.session,offlineKnown:()=>false,storedUid:()=>null,akNotReady:()=>"",
-    akHub:{async publish(p){requests.push(copy(p));return {status:"pending",seq:1}},async reply(...args){requests.push(copy(args));return 1}},
+    entries:{},outbox:{},window:{},entryReadApplied:0,previewSync:null,TaskData,deep:copy,
+    signedIn:()=>!!c.session,offlineKnown:()=>false,storedUid:()=>null,akNotReady:()=>"",
+    akHub:{async publish(p){
+      const ctx=c.rmScope(),message={from_app:"wf",to_app:p.to,kind:p.kind,src_addr:p.addr,src_clock:String(p.clock),payload:p.payload};
+      if(p.to==="rm") {const ready=await c.rmValidatePublication(ctx,message);if(!ready || !ready())return {status:"queued"};}
+      requests.push(copy(p));const result={status:"pending",seq:1};
+      if(p.to==="rm")c.rmAcceptPublication(ctx,message,result);return result;
+    },async reply(...args){requests.push(copy(args));return 1}},
     AK_KEY:"app:cost-requests",AK_REPLY_BOX:"wf_ak_reply_outbox",AK_PR_CUR:"wf_ak_pr_cursor",AK_FROM:"cost",AK_KIND:"request.created",AK_PR:"purchase_request",
     akReplyBusy:null,akPollBusy:null,akPushBusy:new Set(),akLog(){},toast(){},saveWish(){},akRender(){},akWish:id=>wishes.find(x=>x.id===id),wishArr:()=>wishes,
-    normSubs:x=>x||[],taskWriteIssue:()=>"",patch(){},renderCols(){},renderPulse(){},renderFive(){},setTimeout(){},clearTimeout(){},nowISO:()=>new Date().toISOString()};
+    normSubs:x=>x||[],taskWriteIssue:()=>"",patch(){},renderCols(){},renderPulse(){},renderFive(){},setTimeout(){},clearTimeout(){},nowISO:()=>new Date().toISOString(),
+    taskObject:x=>!!x&&typeof x==="object"&&!Array.isArray(x),rmSame:(a,b)=>TaskData.canonical(a)===TaskData.canonical(b),
+    rmPending:k=>!!(c.outbox["entry:"+k]||c.outbox["del:"+k]),taskReadStoredQueue:()=>({}),
+    async rmRead(ctx,k){return c.entries[k]?{payload:copy(c.entries[k])}:null;}};
   vm.createContext(c);const part=(a,b)=>appSource.slice(appSource.indexOf(a),appSource.indexOf(b,appSource.indexOf(a)+a.length));
   for(const [a,b] of [["  function akLocalScope()","  /* ---- OUT:"],["  function akReqId(w)","  function akEdit(w)"],["  async function akPollReplies()","  /* ---- badges"],["  var RM_SKIP =","  /* C6:"],["  function rmScope()","  function rmDefer("]])vm.runInContext(part(a,b),c);
   return {c,storage,requests,wishes,switch(owner,board="same"){c.boardScope++;c.session={user:{id:owner},access_token:"token-"+owner};c.cloud.board=board;c.rmBusy=false;c.akReplyBusy=null;c.akPollBusy=null;}};
@@ -83,8 +93,9 @@ test("Roadmap legacy seen history is never used to invent another owner's deleti
 });
 test("late Roadmap publish cannot mark another owner's history or continue old jobs",async()=>{
   const f=appFixture();f.c.entries={"app:shared":{subtasks:[{id:"one",t:"A",u:1},{id:"two",t:"A2",u:2}]}};
-  let release;const gate=new Promise(r=>release=r);f.c.akHub.publish=p=>{f.requests.push(copy(p));return gate};
-  const run=f.c.rmSync();f.switch("B");release({status:"pending",seq:1});await run;
+  let release,started;const gate=new Promise(r=>release=r),sent=new Promise(r=>started=r);
+  f.c.akHub.publish=p=>{f.requests.push(copy(p));started();return gate};
+  const run=f.c.rmSync();await sent;f.switch("B");release({status:"pending",seq:1});await run;
   assert.equal(f.requests.length,1);assert.equal(f.storage.has(key("wf_rm_task_seen_v3","B","same")),false);
 });
 test("legacy reply queue is retained; new offline reply is written to the originating scope and replayed there",async()=>{

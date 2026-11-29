@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v183", BUILD_N = 183;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v184", BUILD_N = 184;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -4063,7 +4063,8 @@
     var origin=rmScope();
     if (akStop || typeof window.Akatsuki !== "function" || !origin) return;
     var capture=function () { return rmCurrent(origin) ? rmScope() : null; };
-    akHub = window.Akatsuki(sb, "wf", { log: akLog, consumeContext: capture, consumeCurrent: rmCurrent, outboundContext:capture, outboundCurrent:rmCurrent });
+    akHub = window.Akatsuki(sb, "wf", { log: akLog, consumeContext: capture, consumeCurrent: rmCurrent, outboundContext:capture, outboundCurrent:rmCurrent,
+      outboundValidate:rmValidatePublication, outboundAccepted:rmAcceptPublication });
     var hub=akHub;
     window.wf = window.wf || {}; window.wf.hub = hub;
     if (typeof window.WfPurchases === "function") window.wf.purchases = window.WfPurchases(sb, hub, {context:capture,current:rmCurrent});
@@ -4102,7 +4103,12 @@
   /* v98.3 (R022 after STEP2b): title only, trimmed. A legacy hash (old {t,title} shape) counts as already sent,
      so dropping t does not resend the backfill. A blank title is never published: skipped, or del:true if it went out before. */
   function rmLegacyHash(p) { var o = { id: p.id, t: p.title, title: p.title }; Object.keys(p).forEach(function (k) { if (k !== "id" && k !== "title") o[k] = p[k]; }); return JSON.stringify(o); }
-  function rmDelPayload(old) { var p = Object.assign({}, old, { del: true, u: Date.now() }); if (p.title == null) p.title = String(p.t || "").trim(); delete p.t; return p; }
+  function rmDelPayload(old) {
+    var clock=Number(old.u || 0);
+    if (!Number.isSafeInteger(clock) || clock<0 || clock===Number.MAX_SAFE_INTEGER) throw new Error("Roadmap deletion clock needs review");
+    var p = Object.assign({}, old, { del: true, u: clock+1 });
+    if (p.title == null) p.title = String(p.t || "").trim(); delete p.t; return p;
+  }
   window.__wfSub = function (itemKey, subId) { var hit = null; normSubs((entries[itemKey] || {}).subtasks).forEach(function (s) { if (s.id === subId) hit = s; }); return hit ? { item: (entries[itemKey] || {}).name || itemKey, sub: hit } : "not found"; };
   /* v98.4: a subtask with nothing in it (no text, date, place, tag, context, source) is a leftover — delete it. */
   function rmSweepBlank() {
@@ -4119,7 +4125,90 @@
     if (any) { try { renderCols(); renderPulse(); renderFive(); } catch (e) {} }
   }
   function rmPayload(s) { return { id: s.id, title: String(s.t || "").trim(), done: !!s.done, ctx: s.ctx || [], urg: !!s.urg, dl: !!s.dl, lat: !!s.lat, latAt: s.latAt || 0, when: s.when ? String(s.when).slice(0, 10) : "", del: !!s.del, u: s.u || 0 }; }
-  function rmSeen(ctx) { try { return ctx ? JSON.parse(localStorage.getItem(akStorageKey(RM_SEEN,ctx)) || "{}") : {}; } catch (e) { return {}; } }
+  function rmSeenKey(ctx,key,id) { return JSON.stringify([ctx.board,key,String(id)]); }
+  function rmPublicationPayload(p) {
+    return taskObject(p) && (typeof p.id==="string" || typeof p.id==="number" && Number.isFinite(p.id)) && !!String(p.id) &&
+      (typeof p.title==="string" || p.title==null && typeof p.t==="string") && (p.t==null || typeof p.t==="string") &&
+      ["done","urg","dl","lat","del"].every(function (k) { return typeof p[k]==="boolean"; }) &&
+      Array.isArray(p.ctx) && p.ctx.every(function (x) { return typeof x==="string"; }) && typeof p.when==="string" &&
+      Number.isSafeInteger(p.u) && p.u>=0 && Number.isSafeInteger(p.latAt) && p.latAt>=0 &&
+      Object.keys(p).every(function (k) { return ["id","title","t","done","ctx","urg","dl","lat","latAt","when","del","u"].includes(k); });
+  }
+  function rmReadSeen(ctx) {
+    rmAssertScope(ctx);
+    var raw=localStorage.getItem(akStorageKey(RM_SEEN,ctx)), saved=JSON.parse(raw===null ? "{}" : raw), rows={};
+    if (!taskObject(saved)) throw new Error("Roadmap publication history could not be read; preserved for recovery");
+    Object.keys(saved).forEach(function (key) {
+      var o=saved[key], p=o && (o.source || o.p);
+      if (!taskObject(o) || !rmItemKey(o.k) || !rmPublicationPayload(p) ||
+          (o.source!=null && !rmPublicationPayload(o.source)) ||
+          (o.p!=null && (!rmPublicationPayload(o.p) || String(o.p.id)!==String(p.id))) ||
+          (o.h!=null && (typeof o.h!=="string" || !o.p || o.h!==JSON.stringify(o.p) && o.h!==rmLegacyHash(o.p)))) throw new Error("Invalid Roadmap publication history; preserved for recovery");
+      var address=rmSeenKey(ctx,o.k,p.id);
+      if (key!==address && key!==ctx.board+"|"+o.k+"|"+p.id) throw new Error("Roadmap publication address mismatch");
+      // Read old scoped delimiter keys, but never remove or overwrite them.
+      // Tuple keys cannot collide when an item/subtask ID itself contains '|'.
+      if (!rows[address] || key===address) rows[address]=o;
+    });
+    return {saved:saved,rows:rows};
+  }
+  function rmSeen(ctx) { return rmReadSeen(ctx).rows; }
+  function rmRecordPublication(ctx,key,p,accepted) {
+    var state=rmReadSeen(ctx), address=rmSeenKey(ctx,key,p.id), old=state.rows[address] || {k:key};
+    var next=Object.assign({},old,accepted ? {h:JSON.stringify(p),p:deep(p)} : {source:deep(p)});
+    if (!rmSame(state.saved[address],next)) {
+      state.saved[address]=next;
+      localStorage.setItem(akStorageKey(RM_SEEN,ctx),JSON.stringify(state.saved));
+    }
+    return true;
+  }
+  function rmPublicationPending(key) {
+    var stored=taskReadStoredQueue(); // malformed/unreadable queues hold publication too
+    return rmPending(key) || !!(stored["entry:"+key] || stored["del:"+key]);
+  }
+  async function rmReadPublication(ctx,key) {
+    var fence=entryReadApplied;
+    function current() { return rmCurrent(ctx) && !STALE && !previewSync && !akNotReady() &&
+      entryReadApplied===fence && !taskWriteIssue(key) && !rmPublicationPending(key); }
+    if (!rmItemKey(key) || !current()) return null;
+    var row=await rmRead(ctx,key);
+    if (!current()) return null;
+    if (row && (!taskObject(row.payload) || TaskData.writeIssue(row.payload))) throw new Error("Roadmap source needs a supported task format");
+    return {row:row,current:current};
+  }
+  function rmProjection(ctx,key,id,row,seen) {
+    var found=normSubs(row && row.payload.subtasks).find(function (s) { return String(s.id)===String(id); });
+    if (found && String(found.t || "").trim()) return rmPayload(found);
+    var old=seen[rmSeenKey(ctx,key,id)], previous=old && (old.source || old.p);
+    if (!previous) return null;
+    return previous.del ? deep(previous) : rmDelPayload(previous);
+  }
+  async function rmValidatePublication(ctx,p) {
+    var a=p && p.src_addr;
+    if (!a || p.from_app!=="wf" || p.to_app!=="rm" || p.kind!=="task.upsert" || a.board_id!==ctx.board ||
+        !rmItemKey(a.item_key) || !rmPublicationPayload(p.payload) || String(a.sub_id)!==String(p.payload.id) ||
+        p.src_clock!==String(p.payload.u)) return false;
+    var source=await rmReadPublication(ctx,a.item_key);
+    if (!source || !rmSame(p.payload,rmProjection(ctx,a.item_key,a.sub_id,source.row,rmSeen(ctx)))) return false;
+    // The transport calls this synchronously in its address lane immediately
+    // before RPC. A task commit/read or queued edit during the await invalidates
+    // the proof. Persist the confirmed source before a possibly lost first reply.
+    return function () {
+      if (!source.current() || !rmSame(p.payload,rmProjection(ctx,a.item_key,a.sub_id,source.row,rmSeen(ctx)))) return false;
+      return rmRecordPublication(ctx,a.item_key,p.payload,false);
+    };
+  }
+  function rmAcceptedPublication(result) {
+    return !!(result && ["pending","skipped","closed"].includes(result.status) &&
+      (typeof result.seq==="number" ? Number.isSafeInteger(result.seq) && result.seq>0 : typeof result.seq==="string" && /^[1-9]\d{0,18}$/.test(result.seq)));
+  }
+  function rmAcceptPublication(ctx,p,result) {
+    rmAssertScope(ctx);
+    if (!rmAcceptedPublication(result)) return false;
+    // Actual acceptance remains history even if a newer edit appeared while
+    // sending. Merge into fresh storage before the exact transport row drains.
+    return rmRecordPublication(ctx,p.src_addr.item_key,p.payload,true);
+  }
   function rmSoon() { clearTimeout(rmT); rmT = setTimeout(rmSync, 1500); }
   async function rmSync() {
     var ctx=rmScope(),hub=akHub;
@@ -4127,24 +4216,22 @@
     rmBusy = ctx;
     try {
       rmSweepBlank();
-      var board = ctx.board, seen = rmSeen(ctx), live = {}, jobs = [], n = 0, q = 0;
-      Object.keys(entries).forEach(function (k) {
-        if (!rmItemKey(k)) return;
-        normSubs((entries[k] || {}).subtasks).forEach(function (s) {
-          var key = board + "|" + k + "|" + s.id, p = rmPayload(s), h = JSON.stringify(p), o = seen[key];
-          live[key] = 1;
-          if (taskWriteIssue(k)) return;
-          if (!p.title) { if (o && o.p && !o.p.del) { var dp = rmDelPayload(o.p); jobs.push({ key: key, k: k, p: dp, h: JSON.stringify(dp) }); } return; }
-          if (!o || (o.h !== h && o.h !== rmLegacyHash(p))) jobs.push({ key: key, k: k, p: p, h: h });
-        });
-      });
-      Object.keys(seen).forEach(function (key) {
-        var o = seen[key];
-        if (o && taskWriteIssue(o.k)) return;
-        if (live[key] || key.indexOf(board + "|") !== 0 || !o || !o.p || o.p.del) return;
-        var p = rmDelPayload(o.p);
-        jobs.push({ key: key, k: o.k, p: p, h: JSON.stringify(p) });
-      });
+      var board = ctx.board, seen = rmSeen(ctx), jobs = [], n = 0, q = 0;
+      var keys=new Set(Object.keys(entries).filter(rmItemKey));
+      Object.keys(seen).forEach(function (key) { keys.add(seen[key].k); });
+      for (var k of keys) {
+        if (!rmCurrent(ctx) || hub!==akHub) return;
+        try {
+          var source=await rmReadPublication(ctx,k);
+          if (!source) continue;
+          var ids=new Set(normSubs(source.row && source.row.payload.subtasks).map(function (s) { return String(s.id); }));
+          Object.keys(seen).forEach(function (key) { var o=seen[key]; if (o.k===k) ids.add(String((o.source || o.p).id)); });
+          ids.forEach(function (id) {
+            var key=rmSeenKey(ctx,k,id), p=rmProjection(ctx,k,id,source.row,seen), o=seen[key];
+            if (p && (!o || (o.h!==JSON.stringify(p) && o.h!==rmLegacyHash(p)))) jobs.push({k:k,p:p});
+          });
+        } catch (e) { if (!rmCurrent(ctx) || hub!==akHub) return; console.warn("[rm] task source held for confirmation",k,e.message); }
+      }
       for (var i = 0; i < jobs.length && i < 50; i++) {
         if (!rmCurrent(ctx) || hub!==akHub) return;
         var j = jobs[i], pre = j.k.split(":")[0];
@@ -4152,9 +4239,8 @@
         try {
           var res = await hub.publish({ to: "rm", kind: "task.upsert", addr: { board_id: board, item_key: j.k, sub_id: j.p.id }, clock: j.p.u, payload: j.p });
           if (!rmCurrent(ctx) || hub!==akHub) return;
-          if (res && res.status === "queued") { if (!q++) console.warn("[rm] task.upsert not accepted — held in the hub outbox, retried next tick", res.error || "(offline)"); continue; }
-          seen[j.key] = { k: j.k, h: j.h, p: j.p }; n++;
-          try { localStorage.setItem(akStorageKey(RM_SEEN,ctx),JSON.stringify(seen)); } catch (e) {}
+          if (!rmAcceptedPublication(res)) { if (!q++) console.warn("[rm] task.upsert not accepted — held in the hub outbox, retried next tick", res && res.error || "(unconfirmed)"); continue; }
+          n++; // the transport durably recorded acceptance before dequeue
         } catch (e) {
           if (!rmCurrent(ctx) || hub!==akHub) return;
           if (e.contract || /unknown kind|does not declare|no route|missing required/.test(e.message || "")) { rmBlocked[pre] = 1; rmErr[e.code || "contract"] = (rmErr[e.code || "contract"] || 0) + 1; console.warn("[rm] task.upsert for " + pre + ": refused by the hub (contract) — retried next load", e.code, e.message); }
@@ -4165,7 +4251,8 @@
       if (!rmCurrent(ctx) || hub!==akHub) return;
       if (!jobs.length && !rmDoneLogged) { rmDoneLogged = true; console.info("[rm] backfill done \u00b7 " + Object.keys(seen).length + " task.upsert rows sent from this device" + (Object.keys(rmErr).length ? " \u00b7 errors " + JSON.stringify(rmErr) : " \u00b7 no errors")); }
       if (n) console.info("[rm] published " + n + " task.upsert" + (jobs.length > 50 ? " (" + (jobs.length - 50) + " left for the next tick)" : ""));
-    } finally { if (rmBusy===ctx) rmBusy=false; }
+    } catch (e) { if (rmCurrent(ctx) && hub===akHub) console.warn("[rm] publication held; history preserved",e.message); }
+    finally { if (rmBusy===ctx) rmBusy=false; }
   }
   /* C6: a hub reply is a durable outcome, never a local optimistic patch.
      The existing flat-task writer remains in use. Journal rows use the
