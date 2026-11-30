@@ -329,9 +329,37 @@
     if (SP_OPEN === k) paintLifeSheet();
     return true;
   }
-  function pilotParkingAttrs() {
-    return previewSync ? ' disabled aria-disabled="true"' : '';
+  // Only the isolated enrolled view can submit typed edits. A refusal
+  // must never fall through to the legacy whole-payload patch.
+  function previewEditBase(k) {
+    return previewSync && typeof previewSync.editRevision === "function" ? previewSync.editRevision(k) : null;
   }
+  function previewEditAttrs(k) {
+    return previewSync && previewEditBase(k) === null ? ' disabled aria-disabled="true"' : '';
+  }
+  function previewBaseFor(k, source) {
+    var base=previewEditBase(k), detail=source && source.closest("[data-preview-edit-base]");
+    return detail && String(base)!==detail.getAttribute("data-preview-edit-base") ? null : base;
+  }
+  async function previewEdit(k, base, sub, change) {
+    try {
+      if (previewSync && base !== null && typeof previewSync.edit === "function" &&
+          await previewSync.edit(k,base,sub,change)) return true;
+    } catch(e) { console.warn("[revision preview]", e); }
+    toast("Edit not saved. Refresh or review the pending edit first.");
+    return false;
+  }
+  function previewMove(k, base, ids) {
+    // Reorder visible slots; preserve parked rows and tombstones in place.
+    // The server requires the complete authoritative permutation.
+    var all = subs(k).map(function (x) { return x.id; });
+    var seen = new Set(ids), cursor = 0;
+    var next = all.map(function (id) { return seen.has(id) ? ids[cursor++] : id; });
+    if (cursor !== ids.length || seen.size !== ids.length) return;
+    if (next.every(function (id,i) { return id === all[i]; })) return;
+    return previewEdit(k,base,null,{kind:"reorder",ids:next});
+  }
+  function pilotParkingAttrs(k) { return previewEditAttrs(k); }
   function taskReadOnlyHtml(k) {
     if (!STALE && previewSync && previewSync.supportsRepeat && previewSync.supportsRepeat(k))
       return '<p class="task-readonly">Complete each branch after finishing its subtasks. Parking, bringing back and revisit-date changes are unavailable in the sync preview.</p>';
@@ -955,11 +983,11 @@
     var markup = html ? '<ul>' + html + '</ul>' : '<p>No urgent deadlines due today or overdue.</p>';
     if (host._deadlineMarkup !== markup) { host.innerHTML = markup; host._deadlineMarkup = markup; }
   }
-  function whenChipHtml(x) {
-    if (!x.when) return '<button class="sub-when add" data-act="whenedit" title="Add a date">' + IC.cal + '</button>';
+  function whenChipHtml(x,k) {
+    if (!x.when) return '<button class="sub-when add" data-act="whenedit"' + previewEditAttrs(k) + ' title="Add a date">' + IC.cal + '</button>';
     var v = whenView(x);
-    if (!v) return '<button class="sub-when add" data-act="whenedit" title="Add a date">' + IC.cal + '</button>';
-    return '<button class="sub-when' + (x.done ? " done" : v.cls) + '" data-act="whenedit" title="' + esc(v.w.full) + ' \u2014 click to change">' + esc(v.label) + '</button>';
+    if (!v) return '<button class="sub-when add" data-act="whenedit"' + previewEditAttrs(k) + ' title="Add a date">' + IC.cal + '</button>';
+    return '<button class="sub-when' + (x.done ? " done" : v.cls) + '" data-act="whenedit"' + previewEditAttrs(k) + ' title="' + esc(v.w.full) + ' \u2014 click to change">' + esc(v.label) + '</button>';
   }
   /* ---- task metadata (build 17): mode tag + urgent flag ---- */
   var spReveal = {};   // per-card: temporarily reveal tasks hidden by the mode filter
@@ -981,17 +1009,17 @@
      task chips, chat sections, chat chips, and the Week tag-filter bar (built from this list). */
   var SUB_TAGS = { ca: "Claude AI", cd: "Claude Design", cw: "Cowork", td: "3D Model" };
   var TAG_KEYS = Object.keys(SUB_TAGS);
-  function subTagBtn(x) {
+  function subTagBtn(x,k) {
     var tg = x.tag && SUB_TAGS[x.tag] ? x.tag : "";
-    return '<button class="sub-tag ' + (tg || "none") + '" data-act="tagcycle" title="' + (tg ? SUB_TAGS[tg] + " \u2014 tap to change / clear" : "Tag this task: " + TAG_KEYS.map(function (k) { return SUB_TAGS[k]; }).join(" / ")) + '">' + (tg ? SUB_TAGS[tg] : "+ tag") + "</button>";
+    return '<button class="sub-tag ' + (tg || "none") + '" data-act="tagcycle"' + previewEditAttrs(k) + ' title="' + (tg ? SUB_TAGS[tg] + " \u2014 tap to change / clear" : "Tag this task: " + TAG_KEYS.map(function (k) { return SUB_TAGS[k]; }).join(" / ")) + '">' + (tg ? SUB_TAGS[tg] : "+ tag") + "</button>";
   }
-  function subCtxBtn(x) {
+  function subCtxBtn(x,k) {
     var c = x.ctx || [];
-    return '<button class="sub-ctx' + (c.length ? "" : " none") + '" data-act="ctxedit" title="' + esc(c.length ? c.map(ctxLabel).join(", ") + " \u2014 tap to change" : "Where can this be done? Tap to add a context") + '">' + (c.length ? c.map(function (id) { return '<span>@' + esc(ctxShort(id)) + '</span>'; }).join("") : "@") + '</button>';
+    return '<button class="sub-ctx' + (c.length ? "" : " none") + '" data-act="ctxedit"' + previewEditAttrs(k) + ' title="' + esc(c.length ? c.map(ctxLabel).join(", ") + " \u2014 tap to change" : "Where can this be done? Tap to add a context") + '">' + (c.length ? c.map(function (id) { return '<span>@' + esc(ctxShort(id)) + '</span>'; }).join("") : "@") + '</button>';
   }
   function subCtxChips(x) { return (x.ctx || []).map(function (id) { return '<span class="hchip ctx" title="' + esc(ctxLabel(id)) + '">@' + esc(ctxShort(id)) + '</span>'; }).join(""); }
   var LAT_OPEN = {};
-  function latBtn(x) { return '<button class="sub-lat" data-act="latpark"' + pilotParkingAttrs() + ' title="Park this for later \u2014 it leaves the list but stays in the count">\u23f8</button>'; }
+  function latBtn(x,k) { return '<button class="sub-lat" data-act="latpark"' + pilotParkingAttrs(k) + ' title="Park this for later \u2014 it leaves the list but stays in the count">\u23f8</button>'; }
   function latStripHtml(id) {
     var pk = parkedSubs(subs(id)); if (!pk.length) return "";
     var open = !!LAT_OPEN[id];
@@ -1001,13 +1029,13 @@
         return '<li data-sid="' + esc(x.id) + '"><span class="lat-t">' + esc(x.t || "task") + '</span>' +
           '<span class="lat-when">' + esc(agoLabel(x.latAt)) + (x.when ? " \u00b7 " + esc(hFmt(String(x.when).slice(0, 10))) : "") + '</span>' +
           (x.ctx && x.ctx.length ? subCtxChips(x) : "") +
-          '<label class="lat-rvw' + (x.rv ? " on" : "") + '" title="Revisit on \u2014 set a date to come back to this">' + (x.rv ? "\u21bb " + esc(hFmt(x.rv)) : "\u21bb revisit") + '<input type="date" data-latrv="1"' + pilotParkingAttrs() + ' value="' + esc(x.rv || "") + '"></label>' +
-          '<button class="lat-act" data-act="latback"' + pilotParkingAttrs() + ' title="Put it back in the list">Bring back</button>' +
+          '<label class="lat-rvw' + (x.rv ? " on" : "") + '" title="Revisit on \u2014 set a date to come back to this">' + (x.rv ? "\u21bb " + esc(hFmt(x.rv)) : "\u21bb revisit") + '<input type="date" data-latrv="1"' + pilotParkingAttrs(id) + ' value="' + esc(x.rv || "") + '"></label>' +
+          '<button class="lat-act" data-act="latback"' + pilotParkingAttrs(id) + ' title="Put it back in the list">Bring back</button>' +
           '<button class="lat-act done" data-act="latdone"' + subCompletionAttrs(id, x) + '>' + (x.done ? "Reopen" : "Done") + '</button></li>';
       }).join("") + '</ul>' : "") + '</div>';
   }
-  function subFlagBtn(x) {
-    return '<button class="sub-flag' + (x.urg ? " on" : "") + '" data-act="urgtoggle" title="' + (x.urg ? "Urgent \u2014 tap to clear" : "Mark urgent \u2014 pins it on top in red") + '">' + IC.flag + "</button>";
+  function subFlagBtn(x,k) {
+    return '<button class="sub-flag' + (x.urg ? " on" : "") + '" data-act="urgtoggle"' + previewEditAttrs(k) + ' title="' + (x.urg ? "Urgent \u2014 tap to clear" : "Mark urgent \u2014 pins it on top in red") + '">' + IC.flag + "</button>";
   }
 
   /* ---- dated view of a task. Countdown-deadline (dl) tasks escalate:
@@ -1058,12 +1086,19 @@
   /* ---- task sheet: date + time + mode + urgent in one tap-friendly editor ---- */
   var TSK = { key: null, sid: null, date: "", time: "", md: "b", urg: false, loc: "" };
   var TK_TIMES = ["", "09:00", "12:00", "15:00", "18:00", "21:00"];
-  function openTaskSheet(key, sid) {
+  function openTaskSheet(key, sid, source) {
+    var editBase = previewBaseFor(key,source);
+    if (previewSync && editBase === null) { toast("Refresh or review the pending edit first."); return; }
     var x = null; normSubs(subs(key)).forEach(function (s) { if (s.id === sid) x = s; });
     if (!x) return;
     TSK = { key: key, sid: sid, date: (x.when || "").slice(0, 10), time: (x.when || "").length > 10 ? x.when.slice(11, 16) : "", md: x.md || "b", urg: !!x.urg, dl: !!x.dl, loc: x.loc || "", ctx: (x.ctx || []).slice() };
+    TSK.editBase = editBase;
     $("tkName").textContent = x.t || "task";
     renderTaskSheet();
+    // The enrolled full card may sit above the Sphere Draft (z-index 320).
+    // Its task settings must receive real pointer events above that card.
+    // Keep the ordinary production modal stacking unchanged until mounting.
+    if (previewSync) $("taskModal").style.zIndex = "400";
     $("taskModal").classList.add("open");
   }
   function tkDateChips() {
@@ -1113,6 +1148,16 @@
   }
   function saveTaskSheet() {
     var when = TSK.date ? TSK.date + (TSK.time ? "T" + TSK.time : "") : "";
+    if (previewSync) {
+      var edit = TSK, fields = {when:when,md:edit.md,urg:edit.urg,dl:!!(edit.dl && edit.date),loc:edit.loc || "",ctx:ctxNorm(edit.ctx)};
+      if (edit.saving) return;
+      edit.saving = true; $("tkSave").disabled = true;
+      previewEdit(edit.key,edit.editBase,edit.sid,{kind:"edit",fields:fields}).then(function (ok) {
+        edit.saving = false; $("tkSave").disabled = false;
+        if (ok && TSK === edit) $("taskModal").classList.remove("open");
+      });
+      return;
+    }
     if (!patch(TSK.key, { subtasks: normSubs(subs(TSK.key)).map(function (x) { return x.id === TSK.sid ? Object.assign({}, x, { when: when, md: TSK.md, urg: TSK.urg, dl: !!(TSK.dl && TSK.date), loc: TSK.loc || "", ctx: ctxNorm(TSK.ctx), u: Date.now() }) : x; }) })) return;
     $("taskModal").classList.remove("open");
     renderCols(); renderHome();
@@ -1125,7 +1170,7 @@
       var b = e.target.closest("[data-tkdate],[data-tktime],[data-tkmd],[data-tkloc],[data-tklocnew],[data-tkctx]");
       if (!b) return;
       if (b.hasAttribute("data-tkctx")) { var cid = b.getAttribute("data-tkctx"); TSK.ctx = TSK.ctx || []; var ci2 = TSK.ctx.indexOf(cid); if (ci2 >= 0) TSK.ctx.splice(ci2, 1); else TSK.ctx.push(cid); }
-      else if (b.hasAttribute("data-tklocnew")) { var nl = (prompt("Place name (e.g. Home, Shin-\u014ckubo):") || "").trim(); if (nl) TSK.loc = addMetaLoc(nl); }
+      else if (b.hasAttribute("data-tklocnew")) { var nl = (prompt("Place name (e.g. Home, Shin-\u014ckubo):") || "").trim(); if (nl) TSK.loc = previewSync ? nl : addMetaLoc(nl); }
       else if (b.hasAttribute("data-tkloc")) TSK.loc = b.getAttribute("data-tkloc");
       else if (b.hasAttribute("data-tkdate")) { TSK.date = b.getAttribute("data-tkdate"); if (!TSK.date) TSK.time = ""; }
       else if (b.hasAttribute("data-tktime")) TSK.time = b.getAttribute("data-tktime");
@@ -1637,10 +1682,10 @@
       var v = !x.done ? whenView(x) : null;
       var od = !!(v && v.w.pastDue);
       var liCls = x.done ? "" : od ? " od" : x.urg ? " urg" : (v && v.asap ? " asap" : "");
-      var metaBits = subModeTag(x) + (x.when ? whenChipHtml(x) : "");
+      var metaBits = subModeTag(x) + (x.when ? whenChipHtml(x,id) : "");
       return '<li data-sid="' + esc(x.id) + '" class="spli' + liCls + '"><button class="sub-check' + (x.done ? " on" : "") + '" data-act="subtoggle" aria-label="done"' + subCompletionAttrs(id, x) + '></button>' +
-        '<span class="sub-text-editable' + (x.t ? "" : " empty") + '" data-act="subedit-start" title="Click to edit">' + (x.t ? esc(x.t) : "subtask") + '</span>' + subTagBtn(x) + subCtxBtn(x) + reminderButton() +
-        (x.when ? "" : whenChipHtml(x)) + subFlagBtn(x) + latBtn(x) +
+        '<span class="sub-text-editable' + (x.t ? "" : " empty") + '" data-act="subedit-start" title="Click to edit">' + (x.t ? esc(x.t) : "subtask") + '</span>' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton() +
+        (x.when ? "" : whenChipHtml(x,id)) + subFlagBtn(x,id) + latBtn(x,id) +
         '<button class="sub-del sub-delete-btn" data-act="subdel" title="Delete">\u00d7</button>' +
         (metaBits ? '<span class="sub-meta">' + metaBits + "</span>" : "") + "</li>";
     }).join("");
@@ -2064,12 +2109,14 @@
   }
   function detailHtml(id) {
     var e = getEntry(id), it = itemById(id), pri = priOf(id);
+    var editAttrs=previewEditAttrs(id);
     var rows = activeSubs(subs(id)).map(function (x) {   // backfill ids so data-sid matches the handlers
       var t = x.t || "";
       return '<li class="sub-row" data-sid="' + esc(x.id) + '"><span class="sub-grip" title="Drag to reorder">\u22ee\u22ee</span><button class="sub-check' + (x.done ? " on" : "") + '" data-act="subtoggle" aria-label="done"' + subCompletionAttrs(id, x) + '></button>' +
-        '<button type="button" class="sub-text-editable' + (t ? "" : " empty") + '" data-act="subedit-start" title="Edit checklist item" aria-haspopup="dialog">' + (t ? esc(t) : "subtask") + '</button><div class="sub-tools">' + subTagBtn(x) + subCtxBtn(x) + reminderButton() +
-        (isSpecialItem(it) ? whenChipHtml(x) : '') + latBtn(x) +
-        '<button class="sub-del sub-delete-btn" data-act="subdel" title="Delete" aria-label="Delete checklist item">\u00d7</button></div></li>';
+        '<button type="button" class="sub-text-editable' + (t ? "" : " empty") + '" data-act="subedit-start" title="Edit checklist item" aria-haspopup="dialog"' + editAttrs + '>' + (t ? esc(t) : "subtask") + '</button><div class="sub-tools">' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton() +
+        (isSpecialItem(it) ? whenChipHtml(x,id) : '') + latBtn(x,id) +
+        (previewSync && previewSync.editEnabled ? '<button type="button" data-act="subup" aria-label="Move task up"' + editAttrs + '>↑</button><button type="button" data-act="subdown" aria-label="Move task down"' + editAttrs + '>↓</button>' : '') +
+        '<button class="sub-del sub-delete-btn" data-act="subdel" title="Delete" aria-label="Delete checklist item"' + editAttrs + '>\u00d7</button></div></li>';
     }).join("");
     var priCtl = '<div class="pri-row"><span class="pri-lbl">Priority</span>' +
       '<div class="pri-seg">' + ["H", "M", "L"].map(function (p) {
@@ -2097,12 +2144,12 @@
       '<input class="mg-group" data-act="group" list="' + listId + '" value="' + esc(it ? it.group : "") + '" placeholder="Group">' + genSel +
       '<button class="mg-del" data-act="del" title="Delete forever">' + IC.trash + '</button>' +
       '</div>';
-    return '<div class="detail' + (id === OPENING ? ' opening' : '') + '">' + priCtl +
+    return '<div class="detail' + (id === OPENING ? ' opening' : '') + '"' + (previewSync ? ' data-preview-edit-base="' + previewEditBase(id) + '"' : '') + '>' + priCtl +
       '<input class="obj" data-act="obj" placeholder="Objective \u2014 what does done look like?" value="' + esc(e.objective || "") + '">' +
       goalRowHtml(id) + taskReadOnlyHtml(id) +
       '<div class="wf-task-tree">' + taskTreeHtml(id, e.subtasks) + taskDiagramButton(id) + '</div>' + archivePanelHtml(id, subs(id)) +
       '<ul class="subs">' + rows + '</ul>' +
-      '<div class="sub-add"><textarea class="sub-new" rows="2" data-act="subnew" aria-label="New checklist item" placeholder="Add a task or improvement\u2026"></textarea><button class="sub-addbtn" data-act="subadd">Add</button></div>' +
+      '<div class="sub-add"><textarea class="sub-new" rows="2" data-act="subnew" aria-label="New checklist item" placeholder="Add a task or improvement\u2026"' + editAttrs + '></textarea><button class="sub-addbtn" data-act="subadd"' + editAttrs + '>Add</button></div>' +
       latStripHtml(id) +
       '<div class="notes-block"><div class="notes-heading"><span class="notes-lbl">\u270e Notes</span><button type="button" class="notes-expand" data-act="notesexpand" aria-haspopup="dialog">Expand editor</button></div>' +
       '<textarea class="notes" data-act="notes" rows="5" aria-label="App notes" placeholder="Longer notes \u2014 thinking, blockers, links\u2026">' + esc(e.notes || "") + '</textarea><p class="notes-hint">Notes save as you type.</p></div>' +
@@ -2927,6 +2974,8 @@
     if (a === "sphrm") { var srk = keyOf(act); if (srk) { sphereRemove(srk); renderAll(); toast(labelFor(srk).name + " taken out of the sphere"); } return; }
 
     var key = keyOf(act);
+    if (previewSync && /^(subadd|subdel|subedit-start|whenedit|ctxedit|urgtoggle|tagcycle|latpark|latback|subup|subdown)$/.test(a) &&
+        (act.disabled || previewBaseFor(key,act) === null)) { toast("Refresh or review the pending edit first."); return; }
     if (a === "subreminder") { var reminderRow=act.closest('[data-sid]'); if(key && reminderRow) openSubReminder(key,reminderRow.getAttribute('data-sid')); return; }
     if (a === "rank") { RANK_OPEN = RANK_OPEN === key ? null : key; renderCols(); renderFive(); return; }
     if (/^fg(pick|set|new|assign|stab|stog|sall|sung|focus|ren|arch|rest|del|add)$/.test(a) && !fgRequireEdit()) return;
@@ -2987,7 +3036,12 @@
       var lli = act.closest("[data-sid]"); if (!lli) return;
       var lsid = lli.getAttribute("data-sid"), cur = null;
       if (a === "latdone") { completeChecklistTask(key, lsid, act); return; }
-      if (act.disabled || previewSync) return;
+      if (act.disabled) return;
+      if (previewSync) {
+        if (a === "latpark") LAT_OPEN[key] = true;
+        previewEdit(key,previewBaseFor(key,act),lsid,{kind:a === "latpark" ? "park" : "unpark"});
+        return;
+      }
       normSubs(subs(key)).forEach(function (x) { if (x.id === lsid) cur = x; });
       if (!cur) return;
       var pat = {};
@@ -3043,15 +3097,27 @@
     }
     if (a === "subdel") {
       var sid2 = e.target.closest("[data-sid]").getAttribute("data-sid");
+      if (previewSync) { previewEdit(key,previewBaseFor(key,act),sid2,{kind:"remove"}); return; }
       var subs_norm = normSubs(subs(key));   // backfill ids
       patch(key, { subtasks: subs_norm.map(function (x) { return x.id === sid2 ? Object.assign({}, x, { del: true, u: Date.now() }) : x; }) }); renderCols(); renderPulse(); renderFive(); return;
     }
+    if (a === "subup" || a === "subdown") {
+      if (!previewSync) return;
+      var moveRow=act.closest("[data-sid]"), moveIds=activeSubs(subs(key)).map(function(x){return x.id;});
+      var pos=moveIds.indexOf(moveRow.getAttribute("data-sid")), to=pos+(a==="subup"?-1:1);
+      if (pos>=0 && to>=0 && to<moveIds.length) {
+        var moved=moveIds[pos]; moveIds[pos]=moveIds[to]; moveIds[to]=moved;
+        previewMove(key,previewBaseFor(key,act),moveIds);
+      }
+      return;
+    }
     if (a === "subedit-start") { startSubEdit(act, key); return; }
-    if (a === "whenedit" || a === "ctxedit") { var wli = act.closest("[data-sid]"); if (wli) openTaskSheet(key, wli.getAttribute("data-sid")); return; }
+    if (a === "whenedit" || a === "ctxedit") { var wli = act.closest("[data-sid]"); if (wli) openTaskSheet(key, wli.getAttribute("data-sid"),act); return; }
     if (a === "urgtoggle") {
       var uli = act.closest("[data-sid]");
       if (uli) {
         var usid = uli.getAttribute("data-sid");
+        if (previewSync) { var ut=subs(key).find(function(x){return x.id===usid;}); if(ut) previewEdit(key,previewBaseFor(key,act),usid,{kind:"edit",fields:{urg:!ut.urg}}); return; }
         patch(key, { subtasks: normSubs(subs(key)).map(function (x) { return x.id === usid ? Object.assign({}, x, { urg: !x.urg, u: Date.now() }) : x; }) });
         renderCols(); renderHome();
       }
@@ -3061,6 +3127,7 @@
       var tli = act.closest("[data-sid]");
       if (tli) {
         var tsid = tli.getAttribute("data-sid"), tord = [""].concat(TAG_KEYS);
+        if (previewSync) { var tt=subs(key).find(function(x){return x.id===tsid;}); if(tt) previewEdit(key,previewBaseFor(key,act),tsid,{kind:"edit",fields:{tag:tord[(tord.indexOf(tt.tag || "")+1)%tord.length] || null}}); return; }
         patch(key, { subtasks: normSubs(subs(key)).map(function (x) { if (x.id !== tsid) return x; var ci = tord.indexOf(x.tag || ""); return Object.assign({}, x, { tag: tord[(ci + 1) % tord.length] || null, u: Date.now() }); }) });
         renderCols(); renderHome();
       }
@@ -3152,6 +3219,17 @@
   function addSub(fromEl, key) {
     var box = fromEl.closest(".sub-add").querySelector(".sub-new");
     var v = (box.value || "").trim(); if (!v) return;
+    if (previewSync) {
+      var base=previewBaseFor(key,fromEl);
+      if (base===null) { toast("Refresh or review the pending edit first."); return; }
+      box.blur();
+      previewEdit(key,base,crypto.randomUUID(),{kind:"add",title:v}).then(function(ok){
+        var next=detailFocus(key,".sub-new");
+        if (ok) {box.value="";if(next)next.value="";}
+        else if(next && Array.isArray(getEntry(key).subtasks)) {next.value=v;next.focus();}
+      });
+      return;
+    }
     if (!patch(key, { subtasks: subs(key).concat([{ id: uid(), t: v, done: false, u: Date.now() }]) })) return;
     box.value = ""; box.blur();
     renderCols(); renderPulse(); renderFive();
@@ -3162,7 +3240,8 @@
   /* v156: a long checklist comment gets a full-width editor with explicit Save/Cancel. */
   function startSubEdit(span, key) {
     var li = span.closest("[data-sid]"); if (!li || !window.WFDetailUI) return;
-    var sid = li.getAttribute("data-sid"), cur = "";
+    var sid = li.getAttribute("data-sid"), cur = "", base=previewBaseFor(key,span);
+    if (previewSync && base===null) return;
     normSubs(subs(key)).forEach(function (x) { if (x.id === sid) cur = x.t || ""; });
     WFDetailUI.openWriter({ title: "Edit checklist item", subtitle: labelFor(key).name, value: cur, source: span,
       placeholder: "Describe the task or improvement…",
@@ -3170,6 +3249,9 @@
       save: function (value) {
         if (value !== cur) {
           var blank = !value.trim();
+          if (previewSync) return previewEdit(key,base,sid,blank ? {kind:"remove"} : {kind:"edit",fields:{t:value}}).then(function(ok){
+            if (!ok) throw new Error("This draft was not saved. Copy or cancel it, then refresh the checklist.");
+          });
           if (!patch(key, { subtasks: normSubs(subs(key)).map(function (x) {
             return x.id === sid ? Object.assign({}, x, blank ? { del: true, u: Date.now() } : { t: value, u: Date.now() }) : x;
           }) })) throw new Error("This edit was not saved. Keep your draft before updating or repairing the checklist.");
@@ -3208,10 +3290,11 @@
   document.addEventListener("click", function (e) { if (e.target.id === "buildSheet") closeBuildSheet(); if (e.target.id === "wishSheet") closeWishSheet(); if (e.target.id === "fgSheet") closeFgSheet(); if (e.target.id === "lifeSheet") closeLifeSheet(); });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape" && SP_OPEN) closeLifeSheet(); });
   document.addEventListener("change", function (e) {
-    var rvi = e.target.closest ? e.target.closest("[data-latrv]") : null; if (!rvi || rvi.disabled || previewSync) return;
+    var rvi = e.target.closest ? e.target.closest("[data-latrv]") : null; if (!rvi || rvi.disabled) return;
     var li = rvi.closest("[data-sid]"), card = rvi.closest("[data-key]");
     if (!li || !card) return;
     var k2 = card.getAttribute("data-key"), s2 = li.getAttribute("data-sid"), v2 = rvi.value || "";
+    if (previewSync) { var base=previewBaseFor(k2,rvi); rvi.blur(); previewEdit(k2,base,s2,{kind:"edit",fields:{rv:v2}}); return; }
     patch(k2, { subtasks: normSubs(subs(k2)).map(function (x) { return x.id === s2 ? Object.assign({}, x, { rv: v2, u: Date.now() }) : x; }) });
     renderAll();
     toast(v2 ? "Revisit " + hFmt(v2) + "." : "Revisit date cleared.");
@@ -5660,9 +5743,10 @@
 
   /* ---- detail checklist: pointer-based subtask reorder via the row grip ---- */
   function wireSubDrag() {
-    var dragLi = null, list = null;
+    var dragLi = null, list = null, dragBase = null;
     document.addEventListener("pointerdown", function (e) {
       var g = e.target.closest ? e.target.closest(".subs .sub-grip") : null; if (!g) return;
+      dragBase=previewBaseFor(keyOf(g),g); if (previewSync && dragBase===null) return;
       dragLi = g.closest("li[data-sid]"); list = dragLi ? dragLi.parentNode : null; if (!dragLi) return;
       dragLi.classList.add("dragging");
       try { g.setPointerCapture(e.pointerId); } catch (x) {}
@@ -5676,13 +5760,14 @@
       var r = li.getBoundingClientRect();
       list.insertBefore(dragLi, e.clientY < r.top + r.height / 2 ? li : li.nextSibling);
     });
-    function endSubDrag() {
+    function endSubDrag(event) {
       if (!dragLi) return;
       var key = keyOf(dragLi);
       dragLi.classList.remove("dragging"); dragLi = null;
       var ids = Array.prototype.map.call(list.querySelectorAll("li[data-sid]"), function (n) { return n.getAttribute("data-sid"); });
       list = null;
       if (!key) return;
+      if (previewSync) { if (event.type!=="pointercancel") previewMove(key,dragBase,ids); renderCols(); return; }
       var all = normSubs(subs(key)), by = {};
       all.forEach(function (s) { by[s.id] = s; });
       var next = ids.map(function (id) { return by[id]; }).filter(Boolean);
