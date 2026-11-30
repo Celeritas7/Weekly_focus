@@ -5513,6 +5513,18 @@
     return await rmConfirmIncoming(ctx,intent,receipt);
   }
   async function rmApply(r,field) {
+    // Explicit isolated enrollment only. Never fall through to the legacy
+    // CAS/journal writer after an unavailable or unversioned request.
+    if (previewSync && previewSync.roadmapWriter) {
+      try {
+        if (STALE) return rmDefer("Update required");
+        var enrolledIntent=rmIdentity(r,field,null);
+        if (!enrolledIntent) return rmDefer("Roadmap request identity or timestamp missing");
+        enrolledIntent.base=r.payload && r.payload.observed_revision;
+        enrolledIntent.epoch=r.payload && r.payload.enrollment_epoch;
+        return await previewSync.roadmapWriter.handle(enrolledIntent);
+      } catch(e) { return rmDefer("Roadmap confirmation pending"); }
+    }
     var wait = akNotReady();
     if (wait) return rmDefer(wait);
     if (STALE || previewSync) return rmDefer("This writer is not enabled");
@@ -8402,6 +8414,11 @@
         ENTER = true; refreshGroupLists(); renderAll();
         if (SD.previewSync) {
           previewSync = SD.previewSync;
+          // Test-only host wires the same handler used by akStart. No
+          // production hub or sender is started by the seeded preview.
+          if (previewSync.roadmapWriter && typeof SD.mountRoadmap==="function")
+            SD.mountRoadmap({"task.done":function(r){return rmApply(r,"done");},
+              "task.skipped":function(r){return rmApply(r,"lat");}});
           if(lifecyclePreview()){
             cloud.board=previewSync.board;updateBoardUI();
             previewSync.mountLifecycle(function(board,saved){

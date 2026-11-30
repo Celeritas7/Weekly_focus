@@ -18,6 +18,7 @@ EPOCH = "33333333-3333-4333-8333-333333333333"
 OTHER = "44444444-4444-4444-8444-444444444444"
 TOKEN = "fixture-pinned-owner-a"
 LIFECYCLE_BOARD = "rendered-lifecycle-board"
+WRITER_BOARD = "rendered-writer-board"
 
 
 def check_activation_browser(connect, browser):
@@ -35,10 +36,12 @@ def check_activation_browser(connect, browser):
         admin.execute("insert into wf_activation.enrollment values(%s,%s,%s)",(OWNER,LIFECYCLE_BOARD,EPOCH))
         admin.execute("insert into wf_activation.inventory(user_id,board_id) values(%s,%s)",(OWNER,LIFECYCLE_BOARD))
     calls = []
-    allowed = {"wf-revision-completion.mjs", "wf-revision-outbox.mjs", "wf-revision-lifecycle.mjs"}
+    hub = {"pending": [], "acks": [], "defers": [], "lose_ack": False, "cc_hook": None}
+    allowed = {"wf-revision-completion.mjs", "wf-revision-outbox.mjs", "wf-revision-lifecycle.mjs",
+               "wf-revision-integrations.mjs", "wf-revision-writers.mjs"}
 
-    def device(rendered=False, width=1280, edits=False, lifecycle=False):
-        board = LIFECYCLE_BOARD if lifecycle else BOARD
+    def device(rendered=False, width=1280, edits=False, lifecycle=False, integrations=False):
+        board = WRITER_BOARD if integrations else LIFECYCLE_BOARD if lifecycle else BOARD
         context = browser.new_context(viewport={"width":width,"height":800})
         if edits:
             context.add_init_script("""localStorage.setItem("wf_ctx_vocab", JSON.stringify([["@train","Train","train",""]]));""")
@@ -46,6 +49,8 @@ def check_activation_browser(connect, browser):
             shell = (ROOT/"index.html").read_text()
             app_scripts = {"wf-login.js","wf-task-data.js","wf-task-engine.js",
                            "weekly-focus-app.js","wf-detail-ui.js","wf-sphere-draft.js"}
+            if integrations:
+                app_scripts.add("akatsuki-client.js")
             shell = re.sub(r'<script\b[^>]*\bsrc="([^"]+)"[^>]*></script>',
                            lambda m:m[0] if Path(urlsplit(m[1]).path).name in app_scripts else "",shell)
             shell = shell.replace('<script defer src="js/wf-detail-ui',
@@ -57,7 +62,7 @@ def check_activation_browser(connect, browser):
         def route(r):
             path = urlsplit(r.request.url).path
             name = Path(path).name
-            if name in allowed or rendered and name in app_scripts | {"wf-revision-completion-view.mjs","wf-revision-lifecycle-view.mjs"}:
+            if name in allowed or rendered and name in app_scripts | {"wf-revision-completion-view.mjs","wf-revision-lifecycle-view.mjs"} or integrations and name=="wf-cc-bridge-v2.js":
                 return r.fulfill(content_type="text/javascript",body=(ROOT/"js"/name).read_bytes())
             if not rendered:
                 return r.fulfill(content_type="text/html",body="<title>Enrolled transport fixture</title>")
@@ -74,9 +79,28 @@ def check_activation_browser(connect, browser):
         page = context.new_page()
         def rpc(name,args,authorization):
             assert authorization == "Bearer "+TOKEN
-            assert args["p_board"]==board
             calls.append((name,args.copy()))
+            if integrations and name in ("akatsuki_consume","akatsuki_ack","akatsuki_defer"):
+                assert args["p_app"]=="wf"
+                if name=="akatsuki_consume":
+                    return {"data":hub["pending"],"error":None}
+                if name=="akatsuki_defer":
+                    hub["defers"].append(args.copy())
+                else:
+                    assert args["p_status"]=="delivered"
+                    hub["acks"].append(args.copy())
+                    if hub["lose_ack"]:
+                        hub["lose_ack"]=False
+                        return {"data":None,"error":{"message":"lost hub acknowledgment"}}
+                    hub["pending"]=[row for row in hub["pending"] if row["seq"]!=args["p_seq"]]
+                return {"data":None,"error":None}
+            assert args["p_board"]==board
             with connect("wf_demo_gateway") as db, request(db,json.dumps({"sub":OWNER})):
+                if integrations and name=="apply_roadmap":
+                    assert set(args)=={"p_board","p_epoch","p_seq","p_item","p_sub","p_base","p_kind"}
+                    status,version,at=db.execute("select * from wf_activation.apply_roadmap(%s,%s,%s,%s,%s,%s,%s)",
+                        (board,args["p_epoch"],args["p_seq"],args["p_item"],args["p_sub"],args["p_base"],args["p_kind"])).fetchone()
+                    return {"data":[dict(status=status,version=version,at=at.isoformat() if at else None)],"error":None}
                 if lifecycle:
                     if name=="read_lifecycle":
                         assert set(args)=={"p_board"}
@@ -88,20 +112,40 @@ def check_activation_browser(connect, browser):
                     return {"data":[dict(status=status,version=ver)],"error":None}
                 assert args["p_item"]==ITEM
                 if name=="read_entry":
-                    rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(BOARD,ITEM)).fetchall()
+                    rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(epoch=str(e),revision=v,payload=p) for e,v,p in rows],"error":None}
                 assert name in ("complete","edit_task")
                 last="p_done" if name=="complete" else "p_change"
                 assert set(args)=={"p_board","p_item","p_epoch","p_operation","p_base","p_sub",last}
                 if name=="complete":
                     status,ver=db.execute("select * from wf_activation.complete(%s,%s,%s,%s,%s,%s,%s)",
-                        (BOARD,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],args[last])).fetchone()
+                        (board,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],args[last])).fetchone()
                 else:
                     status,ver=db.execute("select * from wf_activation.edit_task(%s,%s,%s,%s,%s,%s,%s::jsonb)",
-                        (BOARD,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],json.dumps(args[last]))).fetchone()
+                        (board,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],json.dumps(args[last]))).fetchone()
                 return {"data":[dict(status=status,version=ver)],"error":None}
         page.expose_function("fixtureRpc",rpc)
-        page.goto("http://localhost/?lifecycle=1" if lifecycle else "http://localhost/?edits=1" if edits else "http://localhost/")
+        if integrations:
+            def cc_rpc(name,args):
+                assert args["p_board"]==board and args["p_epoch"]==EPOCH
+                calls.append((name,args.copy()))
+                if name=="reflect_cc" and hub["cc_hook"]:
+                    hook=hub["cc_hook"]
+                    hub["cc_hook"]=None
+                    hook()
+                # Trusted role is bound inside the test host, never in JS.
+                with connect("wf_demo_cc") as db:
+                    if name=="read_cc":
+                        assert set(args)=={"p_board","p_epoch"}
+                        rows=db.execute("select * from wf_activation.read_cc(%s,%s)",(board,EPOCH)).fetchall()
+                        return {"data":[dict(epoch=str(e),item=i,revision=v,current_flag=c,desired=d,team_revision=t)
+                            for e,i,v,c,d,t in rows],"error":None}
+                    assert name=="reflect_cc" and set(args)=={"p_board","p_epoch","p_item","p_base","p_team_revision","p_desired"}
+                    status,version=db.execute("select * from wf_activation.reflect_cc(%s,%s,%s,%s,%s,%s)",
+                        (board,EPOCH,args["p_item"],args["p_base"],args["p_team_revision"],args["p_desired"])).fetchone()
+                    return {"data":[dict(status=status,version=version)],"error":None}
+            page.expose_function("fixtureCcRpc",cc_rpc)
+        page.goto("http://localhost/?integrations=1" if integrations else "http://localhost/?lifecycle=1" if lifecycle else "http://localhost/?edits=1" if edits else "http://localhost/")
         return context,page
 
     def boot(page, epoch=EPOCH, allow_edits=False):
@@ -241,6 +285,7 @@ def check_activation_browser(connect, browser):
         ctx.close();remote.close()
     check_rendered_edits(connect, device, calls)
     check_rendered_lifecycle(connect, device, calls)
+    check_rendered_integrations(connect, device, calls, hub)
 
 
 def check_rendered_completion(connect, device, calls):
@@ -641,3 +686,137 @@ def check_rendered_lifecycle(connect, device, calls):
         print("PASS rendered enrolled lifecycle: real project controls, retained restore, offline reload, competing rename, explicit review, exact replay and closure")
     finally:
         desktop.close();mobile.close()
+
+
+def check_rendered_integrations(connect, device, calls, hub):
+    """Real hub consumption and bridge entry point with the enrolled UI.
+
+    Hub delivery/ack and trusted CC binding are synthetic gateway adapters.
+    The revision transaction, receipts, queue and rendered card are real.
+    """
+    from playwright.sync_api import expect
+    from copy import deepcopy
+    original={"active":True,"notes":"retain","ccActive":False,"extra":{"keep":True},
+              "subtasks":[{"id":"leaf","t":"Read","done":False,"u":2,"rating":4},
+                          {"id":"other","t":"Other","done":False,"u":3}]}
+    def team(value,revision):
+        with connect("fixture_admin") as admin, admin.transaction():
+            admin.execute("lock table wf_activation.entries in share row exclusive mode")
+            admin.execute("update wf_activation.cc_scope set team=%s,team_revision=%s where login='wf_demo_cc'",
+                          (value,revision))
+    with connect("fixture_admin") as admin, admin.transaction():
+        admin.execute("lock table wf_activation.entries in share row exclusive mode")
+        admin.execute("""insert into wf_activation.entries(user_id,board_id,item_key,payload,updated_at)
+            values(%s,%s,%s,%s::jsonb,now())""",(OWNER,WRITER_BOARD,ITEM,json.dumps(original)))
+        admin.execute("insert into wf_activation.enrollment values(%s,%s,%s)",(OWNER,WRITER_BOARD,EPOCH))
+        admin.execute("""insert into wf_activation.inventory(user_id,board_id,revision,created,projects)
+            values(%s,%s,1,true,jsonb_build_object(%s::text,jsonb_build_object('id',%s::text,'name','Writer','group','General')))""",
+            (OWNER,WRITER_BOARD,ITEM,ITEM))
+        admin.execute("""update wf_activation.cc_scope set board_id=%s,epoch=%s,team='coding',team_revision=1
+            where login='wf_demo_cc'""",(WRITER_BOARD,EPOCH))
+    def saved():
+        with connect("fixture_admin") as admin:
+            return admin.execute("""select e.revision,e.payload,i.revision from wf_activation.entries e
+                join wf_activation.inventory i using(user_id,board_id)
+                where e.user_id=%s and e.board_id=%s and e.item_key=%s""",(OWNER,WRITER_BOARD,ITEM)).fetchone()
+    def deliver(seq,kind,observation,registered=True):
+        at="2026-11-30T00:00:00Z"
+        fields={"at":at,"reason":"private request detail"}
+        if observation:
+            fields.update(observed_revision=observation["observed_revision"],enrollment_epoch=observation["enrollment_epoch"])
+        row=dict(seq=seq,from_app="rm",to_app="wf",kind=kind,created_at=at,
+            src_addr=dict(board_id=WRITER_BOARD,item_key=ITEM,sub_id="leaf"),payload=fields)
+        if registered:
+            with connect("fixture_admin") as admin:
+                admin.execute("""insert into wf_activation.roadmap_requests(user_id,board_id,epoch,seq,item_key,sub_id,base,kind)
+                    values(%s,%s,%s,%s,%s,'leaf',%s,%s)""",(OWNER,WRITER_BOARD,EPOCH,seq,ITEM,fields["observed_revision"],kind))
+        hub["pending"]=[row]
+    desktop,pc=device(rendered=True,integrations=True)
+    def status(value):
+        expect(pc.locator("#revision-view-status")).to_have_text(value)
+    def observe():
+        return pc.evaluate("observeRoadmap('app:transport','leaf')")
+    def consume():
+        return pc.evaluate("consumeRoadmap()")
+    def count(name):
+        return sum(n==name for n,_ in calls)
+    def click(label):
+        pc.get_by_role("button",name=label,exact=True).click()
+    try:
+        status("Synced · revision 1")
+        pc.wait_for_function("typeof window.consumeRoadmap==='function'")
+        observed=observe()
+        assert observed==dict(board_id=WRITER_BOARD,item_key=ITEM,sub_id="leaf",observed_revision=1,enrollment_epoch=EPOCH)
+        before=count("apply_roadmap")
+        deliver("100","task.done",None,False)
+        assert consume()==0 and hub["defers"][-1]["p_seq"]=="100"
+        assert count("apply_roadmap")==before and not hub["acks"]
+        deliver("101","task.done",observed)
+        pc.evaluate("window.loseReply=true")
+        assert consume()==0
+        assert saved()[0]==2 and saved()[1]["subtasks"][0]["done"]
+        assert not hub["acks"] and hub["pending"][0]["seq"]=="101"
+        pc.reload()
+        status("Synced · revision 2")
+        hub["lose_ack"]=True
+        failure=pc.evaluate("async()=>{try{await consumeRoadmap();return ''}catch(e){return e.message}}")
+        assert "lost hub acknowledgment" in failure and hub["pending"]
+        reply=deepcopy(hub["acks"][-1]["p_reply"])
+        assert reply["status"]=="applied" and reply["at"]
+        click("Open sample task")
+        leaf=pc.locator('#bsBody [data-sid="leaf"] [data-act="subtoggle"]')
+        leaf.click()
+        status("Synced · revision 3")
+        assert saved()[1]["subtasks"][0]["done"] is False
+        assert consume()==1 and hub["acks"][-1]["p_reply"]==reply and not hub["pending"]
+        assert saved()[0]==3 and saved()[1]["subtasks"][0]["done"] is False
+        deliver("102","task.skipped",observed)
+        assert consume()==0 and hub["defers"][-1]["p_seq"]=="102" and saved()[0]==3
+        deliver("103","task.skipped",observe())
+        assert consume()==1 and saved()[0]==4
+        status("Synced · revision 4")
+        assert saved()[1]["subtasks"][0]["lat"] is True
+        deliver("104","task.done",observe())
+        desktop.set_offline(True)
+        status("Offline · saved revision 4")
+        other=pc.locator('#bsBody [data-sid="other"] [data-act="subtoggle"]')
+        other.click()
+        status("Edit saved on this device.")
+        before=count("apply_roadmap")
+        assert consume()==0 and count("apply_roadmap")==before
+        assert hub["pending"][0]["seq"]=="104"
+        desktop.set_offline(False)
+        status("Synced · revision 5")
+        assert saved()[1]["subtasks"][1]["done"] is True
+        assert consume()==0 and saved()[0]==5
+
+        pc.add_script_tag(url="http://localhost/js/wf-cc-bridge-v2.js")
+        # Change the authoritative team between read and reflection. The
+        # adapter must reread the team, not merely retry the previous flag.
+        hub["cc_hook"]=lambda:team("work",2)
+        result=pc.evaluate("WF_CC_SYNC.now()")
+        assert result["status"]=="confirmed" and saved()[0]==5
+        assert saved()[1]["ccActive"] is False
+        team("coding",3)
+        result=pc.evaluate("WF_CC_SYNC.now()")
+        assert result["status"]=="confirmed" and saved()[0]==6 and saved()[1]["ccActive"] is True
+        team("work",4)
+        pc.evaluate("window.loseCcReply=true")
+        assert pc.evaluate("WF_CC_SYNC.now()")["status"]=="review"
+        assert saved()[0]==7 and saved()[1]["ccActive"] is False
+        pc.evaluate("window.loseCcReply=false")
+        assert pc.evaluate("WF_CC_SYNC.now()")["status"]=="confirmed" and saved()[0]==7
+        click("Sync now")
+        status("Synced · revision 7")
+        rev,payload,b=saved()
+        assert (rev,b)==(7,7) and payload["notes"]==original["notes"] and payload["extra"]==original["extra"]
+        assert payload["subtasks"][0]["rating"]==4 and payload["subtasks"][0]["done"] is False
+        assert payload["subtasks"][1]["done"] is True and payload["subtasks"][0]["lat"] is True
+        assert "private request detail" not in json.dumps(payload)
+        before=len(calls)
+        pc.evaluate("window.enrolledScope=false")
+        assert consume()==0 and pc.evaluate("WF_CC_SYNC.now()")["status"]=="review"
+        assert len(calls)==before
+        print("PASS rendered enrolled integrations: actual hub consume/ack, revision observation, lost commit and hub replies, reopen, skip, retained queue, trusted CC team refresh and scope")
+    finally:
+        desktop.close()

@@ -117,6 +117,19 @@
   // ----------------------------- sync loop -----------------------------
   async function sync() {
     if (busy) return;
+    // Explicit seeded preview only. The enrolled bridge uses a trusted
+    // narrow RPC adapter and never falls through to copied-payload writes.
+    // The legacy priority feed/nudge/settings contract is not changed.
+    if (window.__WF_SEED && window.__WF_SEED.previewSync) {
+      var enrolled=window.__WF_SEED.previewSync.ccWriter;
+      if (!enrolled) return;
+      busy=true;
+      try { return await enrolled.reflectBoard(); }
+      catch(e) {
+        console.warn('[wf-cc-bridge-v2] enrolled reflection held', (e && e.message)||e);
+        return {status:"review"};
+      } finally { busy=false; }
+    }
     var s = client();
     if (!s) return;
     busy = true;
@@ -292,6 +305,8 @@
 
   // ------------------------------ boot ------------------------------
   function start() {
+    // Seeded writer acceptance is explicitly driven by the fixture.
+    if (window.__WF_SEED && window.__WF_SEED.previewSync) return;
     if (timer) return;
     timer = setInterval(sync, SYNC_INTERVAL);
     setTimeout(sync, 4000);                        // first pass once the app settles

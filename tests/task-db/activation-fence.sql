@@ -34,6 +34,7 @@ CREATE TABLE wf_activation.receipts (
   user_id uuid NOT NULL, board_id text NOT NULL, epoch uuid NOT NULL,
   item_key text NOT NULL, operation uuid NOT NULL, intent jsonb NOT NULL,
   applied_revision bigint NOT NULL,
+  applied_at timestamptz NOT NULL DEFAULT statement_timestamp(),
   PRIMARY KEY(user_id,board_id,epoch,item_key,operation)
 );
 -- A2B-7: synthetic inventory/board identity, pre-provisioned only by the
@@ -157,7 +158,7 @@ GRANT EXECUTE ON FUNCTION wf_activation.read_entry(text,text) TO wf_demo_authent
 -- Private shared transaction for flat checklist commands.
 -- Only the explicitly granted wrappers enter as the dedicated writer.
 CREATE FUNCTION wf_activation.apply_flat_change(p_board text,p_item text,p_epoch uuid,
-  p_operation uuid,p_base bigint,p_sub text,p_change jsonb)
+  p_operation uuid,p_base bigint,p_sub text,p_change jsonb,p_request text DEFAULT NULL)
 RETURNS TABLE(status text,version bigint)
 LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE
@@ -166,8 +167,12 @@ DECLARE
   entry wf_activation.entries%ROWTYPE;
   saved wf_activation.receipts%ROWTYPE;
   kind text := p_change->>'kind';
-  -- Preserve the existing completion receipt encoding.
-  intent jsonb := CASE WHEN kind='done' THEN jsonb_build_array(p_base,p_sub,p_change->'value')
+  -- Roadmap has a private request receipt namespace. Ordinary RPCs cannot
+  -- select it even if a caller happens to know the operation UUID.
+  receipt_key text := CASE WHEN p_request IS NULL THEN p_item ELSE '__rm:'||p_request END;
+  -- Preserve the existing ordinary completion/edit receipt encoding.
+  intent jsonb := CASE WHEN p_request IS NOT NULL THEN jsonb_build_array('roadmap-v1',p_item,p_base,p_sub,p_change)
+    WHEN kind='done' THEN jsonb_build_array(p_base,p_sub,p_change->'value')
     ELSE jsonb_build_array('flat-edit-v1',p_base,p_sub,p_change) END;
   tasks jsonb; target jsonb; idx integer; latest bigint; stamp bigint; next_version bigint;
   fields jsonb; changed jsonb; field_name text; val jsonb; v text; order_ids jsonb;
@@ -211,7 +216,7 @@ BEGIN
     WHERE e.user_id=actor AND e.board_id=p_board AND e.item_key=p_item FOR UPDATE;
   IF NOT FOUND THEN RETURN QUERY SELECT 'missing'::text,NULL::bigint; RETURN; END IF;
   SELECT * INTO saved FROM wf_activation.receipts r WHERE r.user_id=actor
-    AND r.board_id=p_board AND r.epoch=p_epoch AND r.item_key=p_item AND r.operation=p_operation;
+    AND r.board_id=p_board AND r.epoch=p_epoch AND r.item_key=receipt_key AND r.operation=p_operation;
   IF FOUND THEN
     IF saved.intent=intent THEN RETURN QUERY SELECT 'replayed'::text,saved.applied_revision;
     ELSE RETURN QUERY SELECT 'id-reused'::text,entry.revision; END IF;
@@ -337,11 +342,12 @@ BEGIN
   -- This makes a reviewed closure stale after any competing task mutation.
   UPDATE wf_activation.inventory i SET revision=i.revision+1
     WHERE i.user_id=actor AND i.board_id=p_board;
-  INSERT INTO wf_activation.receipts VALUES(actor,p_board,p_epoch,p_item,p_operation,intent,next_version);
+  INSERT INTO wf_activation.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision)
+    VALUES(actor,p_board,p_epoch,receipt_key,p_operation,intent,next_version);
   RETURN QUERY SELECT 'applied'::text,next_version;
 END $$;
-REVOKE ALL ON FUNCTION wf_activation.apply_flat_change(text,text,uuid,uuid,bigint,text,jsonb) FROM PUBLIC;
-ALTER FUNCTION wf_activation.apply_flat_change(text,text,uuid,uuid,bigint,text,jsonb) OWNER TO wf_activation_writer;
+REVOKE ALL ON FUNCTION wf_activation.apply_flat_change(text,text,uuid,uuid,bigint,text,jsonb,text) FROM PUBLIC;
+ALTER FUNCTION wf_activation.apply_flat_change(text,text,uuid,uuid,bigint,text,jsonb,text) OWNER TO wf_activation_writer;
 
 -- The old completion signature and receipt representation are preserved.
 CREATE FUNCTION wf_activation.complete(p_board text,p_item text,p_epoch uuid,

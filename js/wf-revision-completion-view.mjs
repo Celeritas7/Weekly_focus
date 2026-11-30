@@ -156,6 +156,9 @@ export function createRevisionCompletionView({transport,item,host,current,
       window.addEventListener("offline",wake);
       run();
     },
+    // Integration receipts only trigger a fresh pull, never display an
+    // earlier committed payload. A busy view schedules its normal refresh.
+    refresh() {return run();},
     supportsCompletion(key) {return key===item && canEdit();},
     editEnabled:allowEdits===true,
     editRevision(key) {return key===item && canChange() ? snapshot.revision : null;},
