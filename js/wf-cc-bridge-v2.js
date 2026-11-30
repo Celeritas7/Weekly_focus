@@ -117,6 +117,9 @@
   // ----------------------------- sync loop -----------------------------
   async function sync() {
     if (busy) return;
+    // The mounted candidate never falls back to the legacy browser bridge.
+    // A hosted, trusted CC transport is a separate activation prerequisite.
+    if(window.__wfRevisionMode===true)return {status:"review"};
     // Explicit seeded preview only. The enrolled bridge uses a trusted
     // narrow RPC adapter and never falls through to copied-payload writes.
     // The legacy priority feed/nudge/settings contract is not changed.

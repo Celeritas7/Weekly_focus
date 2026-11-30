@@ -1,0 +1,285 @@
+// A2B-10: production-shaped, disabled-by-default mount candidate.
+// Only verified existing enrollments are admitted. The caller owns the
+// Auth lifetime; this module never enrolls, changes grants or uses legacy writes.
+import {openTaskOutbox} from "./wf-revision-outbox.mjs";
+import {openRevisionCompletion,eligible,eligibleEdit,advancedGraph,eligibleAdvanced} from "./wf-revision-completion.mjs";
+import {openRevisionLifecycle,eligibleLifecycle,validLifecycleSnapshot} from "./wf-revision-lifecycle.mjs";
+import {openRevisionRoadmap,openRevisionCC} from "./wf-revision-integrations.mjs";
+import {openLegacyHandoff} from "./wf-revision-handoff.mjs";
+
+const uuid=x=>typeof x==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x);
+const text=x=>typeof x==="string"&&!!x.trim();
+const object=x=>!!x&&typeof x==="object"&&!Array.isArray(x);
+const item=x=>typeof x==="string"&&/^(app|study|office):.+$/.test(x);
+const version=x=>Number.isSafeInteger(x)&&x>=0;
+const canonical=x=>Array.isArray(x)?"["+x.map(canonical).join(",")+"]":object(x)?
+  "{"+Object.keys(x).sort().map(k=>JSON.stringify(k)+":"+canonical(x[k])).join(",")+"}":JSON.stringify(x);
+const copy=x=>JSON.parse(JSON.stringify(x));
+const bindingKey=(owner,board)=>"wf_revision_binding_v1:"+JSON.stringify([owner,board]);
+const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===board&&uuid(x.epoch)&&x.protocol===1;
+
+async function scopedRead({client,token,current},name,args) {
+  if(!current()||!text(token)||!client)throw Error("Verified account required");
+  const result=await client.rpc(name,args).setHeader("Authorization","Bearer "+token);
+  if(!current())throw Error("Account or board changed");
+  if(!result||result.error||!Array.isArray(result.data))throw Error("Revision admission endpoint unavailable");
+  return result.data;
+}
+export async function discoverRevisionScope(context,online=()=>navigator.onLine) {
+  const {owner,board,current}=context;
+  if(!uuid(owner)||!text(board)||typeof current!=="function"||!current())throw Error("Verified account and board required");
+  const key=bindingKey(owner,board);
+  if(!online()){
+    const raw=localStorage.getItem(key),cached=raw===null?null:JSON.parse(raw);
+    if(!validBinding(cached,owner,board)||!current())throw Error("Connect to verify this board's enrollment first");
+    return Object.freeze(cached);
+  }
+  const rows=await scopedRead(context,"read_mount",{p_board:board});
+  if(rows.length!==1||!validBinding(rows[0],owner,board))throw Error("Board is not admitted to the revision mount");
+  const b={owner_id:owner,board_id:board,epoch:rows[0].epoch,protocol:1};
+  localStorage.setItem(key,JSON.stringify(b));
+  if(!current())throw Error("Account or board changed");
+  return Object.freeze(b);
+}
+export async function listRevisionBoards(context) {
+  const rows=await scopedRead(context,"list_mount_boards",{});
+  const names=rows.map(r=>r.board_id);
+  if(names.some(n=>!text(n))||new Set(names).size!==names.length)throw Error("Board list could not be confirmed");
+  return names;
+}
+
+export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,
+    online=()=>navigator.onLine,trustedCC}) {
+  if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine)throw Error("Verified mount context required");
+  let snapshot,operations=[],handoffState={clear:false,rows:[]},error="",busy=false,disposed=false,mounted=false,again=false;
+  let display,actions,timer;
+  const inScope=()=>!disposed&&current();
+  const guard=()=>{if(!inScope())throw Error("Account, board or enrollment changed");};
+  const handoff=openLegacyHandoff({owner,board,epoch,current:inScope});
+  const rawScope={client,owner,board,epoch,token,current:inScope};
+  const mutation=new Set(["complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap"]);
+  const guardedClient={rpc(name,args){return {async setHeader(header,value){
+    guard();
+    if(header!=="Authorization"||value!=="Bearer "+token)throw Error("Unpinned revision credential");
+    if(mutation.has(name)){
+      if(!online()||!snapshot||snapshot.payload.unsupported)throw Error("Board is not ready for revision writes");
+      handoff.assertClear();
+    }
+    const result=await client.rpc(name,args).setHeader(header,value);
+    guard();return result;
+  }};}};
+  const scope={...rawScope,client:guardedClient,combined:true};
+  const queue=openTaskOutbox(owner,board,async()=>{throw Error("Mount coordinator cannot send untyped work");},epoch,{single:true});
+  const lifecycle=openRevisionLifecycle(scope);
+  const tasks=openRevisionCompletion({...scope,allowEdits:true,allowAdvanced:true,engine});
+  const allowedOp=o=>object(o)&&uuid(o.id)&&version(o.base)&&o.base<Number.MAX_SAFE_INTEGER&&!o.batch&&
+    ["pending","review"].includes(o.status)&&
+    (o.item==="__lifecycle"?o.intent?.field==="lifecycle":
+      item(o.item)&&["done","edit","advanced"].includes(o.intent?.field));
+  const ready=()=>inScope()&&!busy&&!error&&handoffState.clear&&operations.length===0&&!!snapshot&&!snapshot.payload.unsupported;
+  const boardBase=()=>ready()?snapshot.revision:null;
+  function entry(key){
+    const e=snapshot?.payload?.entries[key];
+    return e&&!e.removed&&!snapshot.payload.closed?e:null;
+  }
+  const editable=key=>ready()&&!!advancedGraph(entry(key),engine,true);
+  const taskBase=key=>editable(key)?entry(key).revision:null;
+
+  async function load(){
+    const q=await queue.inspect();guard();
+    if(!object(q)||!Array.isArray(q.snapshots)||!Array.isArray(q.operations))throw Error("Retained queue format needs review");
+    operations=q.operations;
+    snapshot=q.snapshots.find(s=>s.item==="__lifecycle");
+    if(snapshot&&!validLifecycleSnapshot(snapshot))throw Error("Saved board snapshot needs review");
+  }
+  async function pullBoard(){
+    const admitted=await discoverRevisionScope(rawScope,online);
+    if(admitted.epoch!==epoch)throw Error("Enrollment changed; reopen this board before syncing");
+    const saved=await lifecycle.pull();
+    guard();
+    // The lifecycle read is one server snapshot of all entry revisions.
+    // Save each observation to the existing task queue, never invent a base.
+    for(const [key,e] of Object.entries(saved.payload.entries)){
+      if(e.removed||saved.payload.closed)continue;
+      const old=(await queue.inspect()).snapshots.find(s=>s.item===key);
+      if(old&&(old.revision>e.revision||old.revision===e.revision&&canonical(old.payload)!==canonical(e.payload)))
+        throw Error("Board and task observations differ; refresh before editing");
+      await queue.observe(key,e.revision,e.payload);
+    }
+    guard();await load();
+  }
+  async function drain(){
+    if(!handoffState.clear||snapshot?.payload.unsupported||!operations.length)return;
+    if(operations.length!==1||!allowedOp(operations[0]))throw Error("Retained operations need compatible recovery");
+    const op=operations[0];
+    if(op.status!=="pending")return;
+    if(op.item==="__lifecycle")await lifecycle.sync();
+    else await tasks.sync(op.item);
+    await pullBoard();
+  }
+  function due(){
+    if(!snapshot||snapshot.payload.closed||snapshot.payload.unsupported)return null;
+    for(const key of Object.keys(snapshot.payload.entries)){
+      const e=entry(key);
+      if(e&&eligibleAdvanced(e,null,{kind:"scheduledRun"},engine))return {key,base:e.revision};
+    }
+    return null;
+  }
+  async function run(action){
+    if(!inScope())return false;
+    if(busy){if(!action)again=true;return false;}
+    busy=true;error="";let accepted=false;paint();
+    try{
+      handoffState=await handoff.capture();guard();
+      if(action){await action();accepted=true;}
+      do{
+        again=false;await load();
+        if(online()){
+          await pullBoard();await drain();await load();
+          const next=handoffState.clear&&!operations.length&&due();
+          if(next){
+            handoff.assertClear();
+            await tasks.enqueueAdvanced(next.key,next.base,null,{kind:"scheduledRun"});
+            await load();await drain();
+          }
+        }
+      }while(again&&inScope());
+    }catch(e){
+      error=String(e?.message||e);
+      try{if(inScope())await load();}catch{snapshot=undefined;}
+    }finally{busy=false;if(inScope()){paint();if(again){again=false;run();}}}
+    return accepted&&inScope();
+  }
+  function lifecycleCommand(base,c){
+    if(base===null||base!==boardBase())return Promise.resolve(false);
+    const e=snapshot.payload.entries[c.item];
+    const change={...c,...(e&&!["create_project","create_board","close_board"].includes(c.kind)?{entryBase:e.revision}:{})};
+    if(!eligibleLifecycle(snapshot,change))return Promise.resolve(false);
+    return run(()=>{handoff.assertClear();return lifecycle.enqueue(base,change);});
+  }
+  function edit(key,base,sub,change){
+    const e=entry(key);
+    if(base===null||base!==taskBase(key)||!e||!eligibleAdvanced(e,sub,change,engine))return Promise.resolve(false);
+    return run(()=>{
+      handoff.assertClear();
+      if(change.kind==="done"&&eligible(e,sub,change.value))return tasks.enqueue(key,base,sub,change.value);
+      if(eligibleEdit(e,sub,change))return tasks.enqueueEdit(key,base,sub,change);
+      return tasks.enqueueAdvanced(key,base,sub,change);
+    });
+  }
+  // A2B-8 adapter reuses the same confirmed board and handoff gates. It
+  // does not start a live sender or claim that the hosted hub is qualified.
+  const roadmap=openRevisionRoadmap({...scope,refresh:pullBoard});
+  const roadmapWriter=Object.freeze({
+    async observe(key,sub){if(!ready())throw Error("Board needs review");handoff.assertClear();return roadmap.observe(key,sub);},
+    async handle(intent){
+      if(!ready()||!online())return {defer:"Board needs revision or legacy handoff review"};
+      let answer={defer:"Roadmap confirmation pending"};
+      await run(async()=>{
+        handoff.assertClear();
+        answer=await roadmap.handle(intent);
+      });
+      return inScope()?answer:{defer:"Account or board changed"};
+    }
+  });
+  // Only a trusted test-host/server adapter can be supplied. The normal
+  // browser Auth client is deliberately never reused as a CC credential.
+  const cc=trustedCC&&openRevisionCC({client:trustedCC,board,epoch,current:inScope});
+  const ccWriter=cc&&Object.freeze({async reflectBoard(){
+    if(!ready()||!online())return {status:"review"};
+    let answer={status:"review"};
+    await run(async()=>{handoff.assertClear();answer=await cc.reflectBoard();});
+    return inScope()?answer:{status:"review"};
+  }});
+
+  function element(tag,label,id){
+    const el=document.createElement(tag);el.textContent=label||"";
+    if(id)el.id=id;if(tag==="button")el.type="button";host.append(el);return el;
+  }
+  host.replaceChildren();
+  element("b","Revision-aware board");
+  const status=element("output","Verifying enrollment…","revision-mount-status");
+  status.setAttribute("aria-live","polite");
+  const sync=element("button","Sync board"),create=element("button","Create reserved board"),
+    add=element("button","Add project"),close=element("button","Close board"),
+    keep=element("button","Keep saved board"),review=element("button","Keep saved board; retain legacy evidence");
+  const evidence=element("details","","revision-handoff-evidence");
+  const summary=document.createElement("summary");summary.textContent="Retained legacy evidence (read-only)";
+  const raw=document.createElement("textarea");raw.readOnly=true;raw.rows=6;raw.setAttribute("aria-label","Original legacy evidence");
+  raw.style.width="100%";evidence.append(summary,raw);
+  const projects=element("div","","revision-mount-projects");
+  function paint(){
+    if(!mounted||!inScope())return;
+    const p=snapshot?.payload;
+    display(board,p);
+    sync.disabled=busy;
+    create.disabled=!ready()||!eligibleLifecycle(snapshot,{kind:"create_board"});
+    add.disabled=!ready()||!p?.created||!!p.closed;
+    close.disabled=!ready()||!eligibleLifecycle(snapshot,{kind:"close_board"});
+    keep.hidden=!(operations.length===1&&allowedOp(operations[0])&&operations[0].status==="review");
+    keep.disabled=busy||!!error||!online()||!handoffState.clear||!snapshot;
+    review.hidden=handoffState.clear||!handoffState.rows;
+    review.disabled=busy||!!error||!online()||!snapshot;
+    evidence.hidden=!handoffState.captures;
+    raw.value=JSON.stringify(handoffState.history||handoffState.rows,null,2);
+    projects.replaceChildren();
+    if(p?.created&&!p.closed)for(const [key,m] of Object.entries(p.projects)){
+      const e=p.entries[key],b=document.createElement("button");b.type="button";
+      b.textContent=(e.removed?"Restore ":"Open ")+m.name;
+      b.disabled=e.removed?!ready():busy;
+      b.onclick=()=>{if(!inScope())return;e.removed?lifecycleCommand(boardBase(),{kind:"restore_project",item:key}):actions.open(key);};
+      projects.append(b);
+    }
+    if(busy)status.textContent="Synchronizing board…";
+    else if(error)status.textContent="Revision sync held: "+error;
+    else if(!snapshot)status.textContent="Connect to verify and load the saved board.";
+    else if(p.unsupported)status.textContent="Read-only: board contains records not covered by this mount candidate.";
+    else if(!handoffState.clear)status.textContent="Review retained legacy evidence before editing. Original queues remain unchanged.";
+    else if(operations.length)status.textContent=(operations[0].status==="review"?"Review needed. Saved board revision ":"Edit saved on this device. Pending at board revision ")+snapshot.revision+
+      ". Retained: "+JSON.stringify(operations.map(o=>({item:o.item,base:o.base,intent:o.intent,status:o.status,reason:o.reason})));
+    else status.textContent=(p.closed?"Board closed · revision ":!p.created?"Reserved board · revision ":online()?"Synced · board revision ":"Offline · saved board revision ")+snapshot.revision;
+  }
+  const wake=()=>run();
+  return Object.freeze({
+    lifecycleEnabled:true,advancedEnabled:true,editEnabled:true,board,roadmapWriter,...(ccWriter?{ccWriter}:{}),
+    revision:boardBase,command:lifecycleCommand,editRevision:taskBase,edit,
+    supportsCompletion:key=>editable(key)&&!!advancedGraph(entry(key),engine)?.active.size,
+    supportsAdvanced:key=>!!advancedGraph(entry(key),engine,true),
+    supportsRepeat:key=>entry(key)?.payload.repeatChecklist===true,
+    complete(key,sub,done,base){return edit(key,base,sub,{kind:"done",value:done});},
+    archive(key,sub,value,base){return edit(key,base,sub,{kind:value?"archive":"restore"});},
+    runControls(key){
+      const e=entry(key);
+      if(!e||!advancedGraph(e,engine,true))return null;
+      return {repeat:e.payload.repeatChecklist===true,weekly:!!e.payload.nextWeeklyRun,
+        count:e.payload.checklistRuns?.length||0,next:e.payload.nextWeeklyRun||null,
+        canRepeat:editable(key)&&eligibleAdvanced(e,null,{kind:"repeat",value:e.payload.repeatChecklist!==true},engine),
+        canWeekly:editable(key)&&eligibleAdvanced(e,null,{kind:"weeklySchedule",value:!e.payload.nextWeeklyRun},engine),
+        canNext:editable(key)&&eligibleAdvanced(e,null,{kind:"nextRun"},engine)};
+    },
+    canCreateBoard:()=>ready()&&eligibleLifecycle(snapshot,{kind:"create_board"}),
+    canCloseBoard:()=>ready()&&eligibleLifecycle(snapshot,{kind:"close_board"}),
+    refresh:wake,pendingCount:()=>operations.length+(handoffState.clear?0:1),
+    mountLifecycle(update,controls){
+      if(mounted||disposed)throw Error("Revision mount already used");
+      display=update;actions=controls;mounted=true;
+      sync.onclick=wake;create.onclick=()=>actions.createBoard();add.onclick=()=>actions.add("app");close.onclick=()=>actions.closeBoard(board);
+      review.onclick=()=>{if(!review.disabled&&snapshot&&online()){
+        const observed=copy(handoffState.rows);
+        run(async()=>{await handoff.review(observed);handoffState=await handoff.capture();});
+      }};
+      keep.onclick=()=>{if(!keep.disabled&&!keep.hidden){
+        const op=operations[0],base=op.item==="__lifecycle"?snapshot.revision:entry(op.item)?.revision;
+        if(version(base))run(()=>queue.resolveReview(op.id,base,false));
+      }};
+      window.addEventListener("online",wake);window.addEventListener("offline",wake);
+      timer=setInterval(()=>{if(online()&&!document.hidden&&!busy)run();},60000);
+      run();
+    },
+    dispose(){
+      if(disposed)return;disposed=true;clearInterval(timer);
+      window.removeEventListener("online",wake);window.removeEventListener("offline",wake);
+      snapshot=undefined;operations=[];host.replaceChildren();
+    }
+  });
+}

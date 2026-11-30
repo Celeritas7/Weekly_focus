@@ -74,6 +74,8 @@ def check_browser_queue(connect):
         assert revision == 3 and payload["subtasks"][0]["done"]
         from activation_browser import check_activation_browser
         check_activation_browser(connect, browser)
+        from activation_mount import check_mounted_revision
+        check_mounted_revision(connect, browser)
         from pilot import check_pilot, check_shared_writers, check_completion_views
         check_shared_writers(connect)
         check_pilot(connect, browser)

@@ -1,6 +1,6 @@
 // Revision transport is opt-in. Instantiate only for a verified account/board
 // with a revision-aware endpoint; the legacy whole-row sender cannot drain it.
-export function openTaskOutbox(owner, board, transport, epoch) {
+export function openTaskOutbox(owner, board, transport, epoch, {single=false}={}) {
   if (!owner || !board) throw new Error("An account and board are required");
   // Keep the historical pilot queue untouched. An enrolled writer must not
   // discover or drain a prior enrollment's operations, even for the same board.
@@ -41,7 +41,7 @@ export function openTaskOutbox(owner, board, transport, epoch) {
         return id;
       }
       if (epoch !== undefined && (base !== snapshot.revision ||
-          state.operations.some(op => op.item === item || op.batch || item === "__lifecycle" || op.item === "__lifecycle")))
+          state.operations.some(op => single || op.item === item || op.batch || item === "__lifecycle" || op.item === "__lifecycle")))
         throw new Error("Refresh or review the pending edit before changing this task");
       state.operations.push({ id, item, base, intent, status: "pending" });
       return id;
@@ -56,6 +56,7 @@ export function openTaskOutbox(owner, board, transport, epoch) {
         if (!Number.isSafeInteger(base) || base < 0 || !snapshot || base > snapshot.revision)
           throw new Error("Batch requires an observed revision for each item");
       }
+      if(single && state.operations.length) throw Error("Review the existing board edit first");
       const intent = {changes, close};
       const existing = state.operations.find(op => op.id === id);
       if (existing) {
@@ -83,9 +84,9 @@ export function openTaskOutbox(owner, board, transport, epoch) {
     });
   }
 
-  async function flush() {
+  async function flush(accept=()=>true) {
     return navigator.locks.request(key + ":send", async () => {
-      const pending = await access(s => s.operations.filter(op => op.status === "pending"), false);
+      const pending = await access(s => s.operations.filter(op => op.status === "pending" && accept(op)), false);
       for (const op of pending) {
         // A lost response leaves the original ID, base and intent on disk.
         const reply = await transport({ ...op, owner, board, ...(epoch === undefined ? {} : {epoch}) });
