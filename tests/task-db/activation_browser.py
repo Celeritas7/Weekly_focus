@@ -370,9 +370,9 @@ def check_rendered_edits(connect, device, calls):
 
     def rename(page,sid,title):
         command(page,sid,"subedit-start")
-        page.locator("dialog .wf-writer-input").fill(title)
-        page.locator("dialog").get_by_role("button",name="Save",exact=True).click()
-        expect(page.locator("dialog")).to_have_count(0)
+        page.locator("dialog.wf-writer .wf-writer-input").fill(title)
+        page.locator("dialog.wf-writer").get_by_role("button",name="Save",exact=True).click()
+        expect(page.locator("dialog.wf-writer")).to_have_count(0)
 
     def add(page,title,revision):
         page.locator("#bsBody .sub-new").fill(title)
