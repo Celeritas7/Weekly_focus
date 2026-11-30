@@ -5,7 +5,8 @@ token maps to a synthetic gateway claim; no real credential or data is used.
 """
 from pathlib import Path
 import json
-from uuid import UUID
+import re
+from urllib.parse import urlsplit
 
 from permissions import request
 
@@ -31,13 +32,36 @@ def check_activation_browser(connect, browser):
     calls = []
     allowed = {"wf-revision-completion.mjs", "wf-revision-outbox.mjs"}
 
-    def device():
-        context = browser.new_context()
+    def device(rendered=False, width=1280):
+        context = browser.new_context(viewport={"width":width,"height":800})
+        if rendered:
+            shell = (ROOT/"index.html").read_text()
+            app_scripts = {"wf-login.js","wf-task-data.js","wf-task-engine.js",
+                           "weekly-focus-app.js","wf-detail-ui.js","wf-sphere-draft.js"}
+            shell = re.sub(r'<script\b[^>]*\bsrc="([^"]+)"[^>]*></script>',
+                           lambda m:m[0] if Path(urlsplit(m[1]).path).name in app_scripts else "",shell)
+            shell = shell.replace('<script defer src="js/wf-detail-ui',
+                                  '<script type="module" src="/activation-view-fixture.mjs"></script>\n<script defer src="js/wf-detail-ui')
+            toolbar = """<aside id="activation-view" style="position:fixed;bottom:0;left:0;
+                z-index:2147483647;background:white;color:black;padding:.5rem;max-width:100%;
+                border:1px solid #999;font:14px system-ui"></aside>"""
+            shell = re.sub(r"<body\b([^>]*)>",lambda m:f'<body{m[1]} data-owner="{OWNER}" data-board="{BOARD}" data-epoch="{EPOCH}" data-item="{ITEM}">'+toolbar,shell,count=1)
         def route(r):
-            name = r.request.url.rsplit("/",1)[-1]
-            if name in allowed:
+            path = urlsplit(r.request.url).path
+            name = Path(path).name
+            if name in allowed or rendered and name in app_scripts | {"wf-revision-completion-view.mjs"}:
                 return r.fulfill(content_type="text/javascript",body=(ROOT/"js"/name).read_bytes())
-            r.fulfill(content_type="text/html",body="<title>Enrolled transport fixture</title>")
+            if not rendered:
+                return r.fulfill(content_type="text/html",body="<title>Enrolled transport fixture</title>")
+            if path=="/activation-view-fixture.mjs":
+                return r.fulfill(content_type="text/javascript",body=Path(__file__).with_name(name).read_bytes())
+            if re.fullmatch(r"/css/[\w-]+\.css",path) and (ROOT/path[1:]).is_file():
+                return r.fulfill(content_type="text/css",body=(ROOT/path[1:]).read_bytes())
+            if path=="/":
+                return r.fulfill(content_type="text/html",body=shell,headers={"Content-Security-Policy":
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data:; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'"})
+            return r.fulfill(status=404,body="")
         context.route("http://localhost/**",route)
         page = context.new_page()
         def rpc(name,args,authorization):
@@ -159,3 +183,110 @@ def check_activation_browser(connect, browser):
         print("PASS enrolled Chromium transport: exact epoch, offline queue/reload, stale conflict/review, pinned token, lost commit/read, account-change replay")
     finally:
         ctx.close();other_ctx.close()
+    check_rendered_completion(connect, device, calls)
+
+
+def check_rendered_completion(connect, device, calls):
+    """Use the shipped checklist controls, not direct calls to transport APIs."""
+    from playwright.sync_api import expect
+    desktop, pc = device(rendered=True, width=1280)
+    mobile, phone = device(rendered=True, width=390)
+    try:
+        def status(page, message):
+            expect(page.locator("#revision-view-status")).to_have_text(message)
+        def open_card(page):
+            page.get_by_role("button",name="Open sample task",exact=True).click()
+        def leaf(page):
+            return page.locator('#bsBody [data-sid="leaf"] [data-act="subtoggle"]')
+        def checked(page, value):
+            expect(leaf(page)).to_have_class(re.compile(r"\bon\b") if value else re.compile(r"^sub-check$"))
+        def saved(page):
+            return page.evaluate("""() => JSON.parse(localStorage.getItem(
+                'wf_revision_outbox_v2:'+JSON.stringify([document.body.dataset.owner,
+                 document.body.dataset.board,document.body.dataset.epoch])))""")
+        for page in (pc,phone):
+            status(page,"Synced · revision 6")
+            open_card(page)
+            checked(page,True)
+            expect(leaf(page)).to_be_enabled()
+
+        # Desktop queues a real checkbox edit while disconnected. Phone
+        # reopens and completes the task at a newer revision.
+        desktop.set_offline(True)
+        before=len(calls)
+        leaf(pc).click()
+        status(pc,"Edit saved on this device.")
+        checked(pc,False)
+        expect(leaf(pc)).to_be_disabled()
+        pending=saved(pc)["operations"][0]
+        assert pending["base"]==6 and pending["intent"]==dict(field="done",sub="leaf",value=False)
+        assert len(calls)==before
+        leaf(phone).click()
+        status(phone,"Synced · revision 7")
+        expect(leaf(phone)).to_be_enabled()
+        checked(phone,False)
+        leaf(phone).click()
+        status(phone,"Synced · revision 8")
+        checked(phone,True)
+        desktop.set_offline(False)
+        status(pc,"Review needed. Saved task: complete. Your edit: open.")
+        checked(pc,True)
+        expect(leaf(pc)).to_be_disabled()
+        review=saved(pc)["operations"][0]
+        assert review["status"]=="review" and review["id"]==pending["id"] and review["base"]==6
+        pc.get_by_role("button",name="Apply my edit",exact=True).click()
+        status(pc,"Synced · revision 9")
+        checked(pc,False)
+        assert saved(pc)["operations"]==[]
+
+        # A lost commit response retains the exact checkbox intent; the real
+        # Sync now control retries it and shows the authoritative result.
+        pc.evaluate("window.loseReply=true")
+        leaf(pc).click()
+        expect(pc.locator("#revision-view-status")).to_contain_text("lost commit reply")
+        uncertain=saved(pc)["operations"][0]
+        assert uncertain["base"]==9 and uncertain["intent"]["value"] is True
+        expect(leaf(pc)).to_be_disabled()
+        pc.evaluate("window.loseReply=false")
+        pc.get_by_role("button",name="Sync now",exact=True).click()
+        status(pc,"Synced · revision 10")
+        checked(pc,True)
+        assert saved(pc)["operations"]==[]
+        sends=[args for name,args in calls if name=="complete" and args["p_operation"]==uncertain["id"]]
+        assert len(sends)==2 and sends[0]==sends[1]
+
+        # A second stale offline edit is explicitly discarded, not replayed.
+        desktop.set_offline(True)
+        leaf(pc).click()
+        status(pc,"Edit saved on this device.")
+        phone.get_by_role("button",name="Sync now",exact=True).click()
+        status(phone,"Synced · revision 10")
+        leaf(phone).click()
+        status(phone,"Synced · revision 11")
+        expect(leaf(phone)).to_be_enabled()
+        leaf(phone).click()
+        status(phone,"Synced · revision 12")
+        desktop.set_offline(False)
+        status(pc,"Review needed. Saved task: complete. Your edit: open.")
+        pc.get_by_role("button",name="Keep saved task",exact=True).click()
+        status(pc,"Synced · revision 12")
+        checked(pc,True)
+        assert saved(pc)["operations"]==[]
+
+        # Losing the verified scope must hide the prior task and stop dispatch.
+        before=len(calls)
+        pc.evaluate("window.enrolledScope=false")
+        pc.get_by_role("button",name="Sync now",exact=True).click()
+        status(pc,"Account, board or enrollment changed.")
+        expect(leaf(pc)).to_have_count(0)
+        assert len(calls)==before
+        with connect("fixture_admin") as admin:
+            rev,payload=admin.execute("""select revision,payload from wf_activation.entries
+              where user_id=%s and board_id=%s and item_key=%s""",(OWNER,BOARD,ITEM)).fetchone()
+            assert rev==12 and payload["subtasks"][0]["done"] is True
+            assert payload["notes"]=="retain" and payload["subtasks"][0]["rating"]==4
+            assert admin.execute("select count(*) from wf_activation.receipts where user_id=%s and board_id=%s",
+                                 (OWNER,BOARD)).fetchone()==(11,)
+        print("PASS rendered enrolled completion: actual desktop/mobile-width checklist, offline intent, conflict choices, replay and scope loss")
+    finally:
+        desktop.close();mobile.close()
