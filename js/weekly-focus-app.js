@@ -3393,7 +3393,7 @@
      Per-item curation is one row per item_key. Board-level state
      (The Five + week/EOW notes) rides on a synthetic "__board" row.
      ============================================================ */
-  function cloudConfigured() { return !lifecyclePreview() && !!(cloud && cloud.url && cloud.key && cloud.board); }
+  function cloudConfigured() { return !(typeof previewSync !== "undefined" && previewSync && previewSync.lifecycleEnabled) && !!(cloud && cloud.url && cloud.key && cloud.board); }
   function signedIn() { return !!(session && session.user); }
   function syncReady() { return !!(sb && cloudConfigured() && signedIn()); }
   function looksSecret(k) { return /^sb_secret_/i.test(k) || /service_role/i.test(k); }
@@ -3778,7 +3778,8 @@
      chats, Vault, wishlist etc. in the cloud. The edit is held and pushed right after the first pull. */
   var boardPulled = false, boardDirty = false;   // v105: board keys edited before the first pull live in HELD.dk (persisted), re-applied on top of the pull
   function cloudPushBoard(force) {
-    if(lifecyclePreview())return;
+    // This legacy writer is also exercised independently by the cross-app tests.
+    if(typeof previewSync !== "undefined" && previewSync && previewSync.lifecycleEnabled)return;
     if (!boardPulled) {
       boardDirty = true; var cm = CONF.meta || {};
       Object.keys(meta).forEach(function (k) { if (k !== "cvault" && k !== "cchats" && k !== "vord" && k !== "cord" && JSON.stringify(meta[k]) !== JSON.stringify(cm[k])) heldSet("dk", meta[k], cm[k], k); });
