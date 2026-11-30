@@ -18,6 +18,17 @@ const copy=x=>JSON.parse(JSON.stringify(x));
 const bindingKey=(owner,board)=>"wf_revision_binding_v1:"+JSON.stringify([owner,board]);
 const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===board&&uuid(x.epoch)&&x.protocol===1;
 
+// Public Data API endpoints have an application-owned namespace; internal
+// fixture names and the shared hub are never passed through this adapter.
+const HOSTED_RPC=new Set(["read_mount","list_mount_boards","read_lifecycle","read_entry",
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap"]);
+export function hostedRevisionClient(client) {
+  if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
+  return Object.freeze({rpc(name,args){
+    if(!HOSTED_RPC.has(name))throw Error("Unsupported hosted revision endpoint");
+    return client.rpc("wf_rev_"+name,args);
+  }});
+}
 async function scopedRead({client,token,current},name,args) {
   if(!current()||!text(token)||!client)throw Error("Verified account required");
   const result=await client.rpc(name,args).setHeader("Authorization","Bearer "+token);

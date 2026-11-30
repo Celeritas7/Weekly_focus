@@ -262,7 +262,9 @@ test('SEC1-C signed-out and native-only startup wiring; release and shared ident
   assert.match(source,/scheduleBroadcast\(\); \/\/ defer all optional reminder transport/);
   assert.match(source,/boardScope\+\+;closeReminderEditor\(\)/);
   assert.match(source,/sourceTaskId:JSON\.stringify\(\[board,key,sid\]\)/);
-  assert.match(read('index.html'),/js\/weekly-focus-app\.js\?v=195/);
-  assert.match(read('sw.js'),/weekly-focus-v195/);
+  const build=read('js/weekly-focus-app.js').match(/APP_BUILD = "v(\d+)"/)[1];
+  assert(Number(build)>=195);
+  assert(read('index.html').includes('js/weekly-focus-app.js?v='+build));
+  assert(read('sw.js').includes('weekly-focus-v'+build));
   console.log('PASS SEC1-C Weekly Focus actual SDK and shared scripts: account, board, client and logout retirement; no native task mutation or cache fallback');
 });

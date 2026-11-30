@@ -95,7 +95,7 @@ def check_mounted_revision(connect,browser):
         def rpc(name,args,auth):
             match=re.fullmatch(r"Bearer token:([0-9a-f-]+):[0-9]+",auth)
             assert match and match[1] in (FIRST,SECOND)
-            owner=match[1];calls.append((owner,name,args.copy()))
+            owner=match[1];calls.append((owner,name.removeprefix("wf_rev_"),args.copy()))
             if name=="akatsuki_consume":
                 assert owner==FIRST
                 return {"data":pending[:],"error":None}
@@ -105,6 +105,8 @@ def check_mounted_revision(connect,browser):
                 assert args["p_status"]=="delivered";acks.append(args.copy())
                 pending[:]=[x for x in pending if x["seq"]!=args["p_seq"]]
                 return {"data":None,"error":None}
+            assert name.startswith("wf_rev_"),name
+            name=name.removeprefix("wf_rev_")
             with connect("wf_demo_gateway") as db,request(db,json.dumps({"sub":owner})):
                 if name=="list_mount_boards":
                     return {"data":[{"board_id":x[0]} for x in db.execute("select * from wf_activation.list_mount_boards()")],"error":None}

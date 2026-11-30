@@ -1,0 +1,243 @@
+"""A2B-11 installation candidate against hosted-shaped tables in existing CI.
+
+The exact unapproved file must refuse. Only this disposable fixture substitutes
+its own catalog fingerprint; this is NOT a hosted install or JWT test.
+"""
+from contextlib import contextmanager
+from pathlib import Path
+import json
+import re
+from uuid import UUID
+from psycopg import sql
+from psycopg.errors import InsufficientPrivilege, RaiseException, ForeignKeyViolation
+
+ROOT=Path(__file__).resolve().parents[2]
+CANDIDATE=ROOT/"migrations/candidates/20261130_01_wf_revision_installation.sql"
+FIRST="00000000-0000-4000-8000-000000000001"
+SECOND="00000000-0000-4000-8000-000000000002"
+EPOCH=UUID("11111111-1111-4111-8111-111111111111")
+BOARD="qualified-fixture"
+ITEM="app:one"
+OTHER="study:two"
+
+
+@contextmanager
+def auth_request(db,owner=FIRST,role="authenticated",anonymous=False):
+    with db.transaction():
+        db.execute(sql.SQL("set local role {}").format(sql.Identifier(role)))
+        db.execute("select set_config('request.jwt.claims',%s,true)",
+                   (json.dumps(dict(sub=owner,role=role,is_anonymous=anonymous)),))
+        yield db
+
+
+def denied(db,statement,params=()):
+    try:
+        with db.transaction():
+            db.execute(statement,params)
+    except InsufficientPrivilege:
+        return
+    raise AssertionError("Unsafe writer did not receive permission refusal")
+
+
+def check_hosted_candidate(admin,connect,pwd):
+    # Hosted-shaped schema, separate from all existing wf_demo fixtures.
+    # Existing history trigger body is taken from the repository, not
+    # represented as a new candidate history implementation.
+    admin.execute("""
+      CREATE ROLE anon NOLOGIN;
+      CREATE ROLE authenticated NOLOGIN;
+      CREATE ROLE service_role NOLOGIN BYPASSRLS;
+      CREATE ROLE authenticator LOGIN NOINHERIT;
+      GRANT anon,authenticated,service_role TO authenticator;
+      CREATE SCHEMA auth;
+      CREATE TABLE auth.users(id uuid PRIMARY KEY);
+      CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS
+        $$ SELECT coalesce(nullif(current_setting('request.jwt.claims',true),'')::jsonb,'{}'::jsonb) $$;
+      CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE SET search_path=pg_catalog AS
+        $$ SELECT (auth.jwt()->>'sub')::uuid $$;
+      GRANT USAGE ON SCHEMA auth TO anon,authenticated,service_role;
+      GRANT EXECUTE ON FUNCTION auth.jwt(),auth.uid() TO anon,authenticated,service_role;
+      CREATE TABLE public.weekly_focus_entries(
+        user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
+        board_id text NOT NULL,item_key text NOT NULL,payload jsonb NOT NULL DEFAULT '{}',
+        updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(user_id,board_id,item_key));
+      CREATE TABLE public.weekly_focus_inventory(
+        user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
+        board_id text NOT NULL,apps jsonb NOT NULL DEFAULT '[]',study jsonb NOT NULL DEFAULT '[]',
+        office jsonb NOT NULL DEFAULT '[]',updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY(user_id,board_id));
+      CREATE TABLE public.weekly_focus_groups(
+        user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,board_id text NOT NULL,
+        id text NOT NULL,PRIMARY KEY(user_id,board_id,id));
+      CREATE TABLE public.weekly_focus_group_apps(
+        user_id uuid NOT NULL,board_id text NOT NULL,item_key text NOT NULL,group_id text NOT NULL,
+        PRIMARY KEY(user_id,board_id,item_key,group_id),
+        FOREIGN KEY(user_id,board_id,group_id) REFERENCES public.weekly_focus_groups ON DELETE CASCADE);
+      CREATE TABLE public.weekly_focus_history(
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,saved_at timestamptz NOT NULL DEFAULT now(),
+        tbl text NOT NULL,user_id uuid,board_id text,item_key text,old_payload jsonb);
+      CREATE TABLE public.akatsuki_requests(seq bigint PRIMARY KEY);
+      CREATE TABLE public.command_centre_active_team(id text PRIMARY KEY);
+      ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO anon,authenticated,service_role;
+    """)
+    admin.execute(sql.SQL("alter role authenticator password {}").format(sql.Literal(pwd)))
+    for name in ("entries","inventory","groups","group_apps"):
+        admin.execute(f"alter table public.weekly_focus_{name} enable row level security")
+        admin.execute(f"""create policy own_{name} on public.weekly_focus_{name} to authenticated
+          using(user_id=auth.uid()) with check(user_id=auth.uid())""")
+        admin.execute(f"grant select,insert,update,delete,truncate on public.weekly_focus_{name} to authenticated,service_role")
+    admin.execute("alter table public.weekly_focus_history enable row level security")
+    history=(ROOT/"migrations/20261015_01_wf_keep_history_records_always.sql").read_text()
+    history=history[history.index("create or replace function public.wf_keep_history()"):history.index("-- 2) VERIFY")]
+    admin.execute(history)
+    admin.execute("""
+      CREATE FUNCTION public.fixture_owner_guard() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+      BEGIN
+        IF session_user='authenticator' AND current_setting('role',true)='authenticated'
+          AND (auth.uid() IS NULL OR NEW.user_id<>auth.uid()) THEN
+          RAISE EXCEPTION 'wrong owner' USING ERRCODE='42501';
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER a_owner_guard BEFORE INSERT OR UPDATE ON public.weekly_focus_entries
+        FOR EACH ROW EXECUTE FUNCTION public.fixture_owner_guard();
+      CREATE TRIGGER a_owner_guard BEFORE INSERT OR UPDATE ON public.weekly_focus_inventory
+        FOR EACH ROW EXECUTE FUNCTION public.fixture_owner_guard();
+      CREATE TRIGGER z_history AFTER UPDATE OR DELETE ON public.weekly_focus_entries
+        FOR EACH ROW EXECUTE FUNCTION public.wf_keep_history();
+      CREATE TRIGGER z_history AFTER UPDATE OR DELETE ON public.weekly_focus_inventory
+        FOR EACH ROW EXECUTE FUNCTION public.wf_keep_history();
+    """)
+    for owner in (FIRST,SECOND):
+        admin.execute("insert into auth.users values(%s)",(owner,))
+    card={"id":ITEM,"name":"Original card","group":"A","unknown":{"keep":True}}
+    second={"id":OTHER,"name":"Second card","group":"Study"}
+    original={"notes":"keep","subtasks":[{"id":"leaf","t":"Read","done":False,"u":5}],"extension":{"keep":True}}
+    for owner,board in ((FIRST,BOARD),(FIRST,"legacy"),(SECOND,BOARD),(FIRST,"unsupported")):
+        admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps,study) values(%s,%s,%s::jsonb,%s::jsonb)",
+                      (owner,board,json.dumps([card]),json.dumps([second])))
+        for key in (ITEM,OTHER):
+            admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,%s,%s::jsonb)",
+                          (owner,board,key,json.dumps(original)))
+    admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported','__board','{\"meta\":{}}')",(FIRST,))
+    admin.execute("insert into public.weekly_focus_groups values(%s,'unsupported','g')",(FIRST,))
+    def legacy_snapshot():
+        return (
+          admin.execute("select user_id,board_id,item_key,payload,updated_at from public.weekly_focus_entries order by user_id,board_id,item_key").fetchall(),
+          admin.execute("select * from public.weekly_focus_inventory order by user_id,board_id").fetchall(),
+          admin.execute("select count(*) from public.weekly_focus_history").fetchone(),
+          admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone())
+    before=legacy_snapshot()
+    candidate=CANDIDATE.read_text()
+    assert candidate.count("expected text:='UNQUALIFIED'")==2
+    def refused_install(source,reason):
+        try:
+            admin.execute(source)
+        except RaiseException as exc:
+            assert reason in str(exc),str(exc)
+        else:
+            raise AssertionError("unqualified candidate installed")
+        finally:
+            admin.execute("rollback")
+        assert admin.execute("select to_regnamespace('wf_revision_private')").fetchone()[0] is None
+        assert legacy_snapshot()==before
+    refused_install(candidate,"not approved")
+    refused_install(candidate.replace("expected text:='UNQUALIFIED'","expected text:='incorrect'"),"fingerprint differs")
+    pre=(ROOT/"docs/wf-revision-hosted-preflight.sql").read_text()
+    fingerprint=pre[pre.index("SELECT md5("):pre.index(" AS catalog_fingerprint;")]
+    with admin.transaction():
+        admin.execute("set local search_path=pg_catalog")
+        digest=admin.execute(fingerprint).fetchone()[0]
+    assert re.fullmatch(r"[0-9a-f]{32}",digest)
+    # Also execute the exact read-only coverage report. Its upper bound
+    # deliberately does not assert that a real board is enrollment-ready.
+    coverage=pre[pre.index("WITH boards AS ("):pre.rindex("ROLLBACK;")].strip()
+    assert admin.execute(coverage).fetchone()==(4,0,1,1,0,3)
+    qualified=candidate.replace("expected text:='UNQUALIFIED'","expected text:='"+digest+"'")
+    admin.execute(qualified)
+    assert legacy_snapshot()==before
+    assert admin.execute("select count(*) from wf_revision_private.enrollment").fetchone()==(0,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(0,)
+    endpoints=admin.execute("""select p.proname,pg_get_userbyid(p.proowner),p.prosecdef,p.proconfig,
+      has_function_privilege('authenticated',p.oid,'EXECUTE'),
+      has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
+      from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+      where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
+    assert len(endpoints)==9
+    assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
+    assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
+          has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
+          has_function_privilege('authenticated','wf_revision_private.apply_flat_change(text,text,uuid,uuid,bigint,text,jsonb,text,boolean)','EXECUTE')""").fetchone()[0]
+    assert admin.execute("""select has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
+          has_function_privilege('authenticated','wf_revision_private.apply_flat_change(text,text,uuid,uuid,bigint,text,jsonb,text,boolean)','EXECUTE')""").fetchone()==(False,False)
+    with connect("authenticator") as db:
+        with auth_request(db):
+            assert not db.execute("select * from public.wf_rev_read_mount(%s)",(BOARD,)).fetchall()
+            assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,1,'leaf',true)",(BOARD,ITEM,EPOCH,UUID(int=1))).fetchone()==("refused",None)
+            # Ordinary legacy DML remains usable before enrollment, and
+            # caller-supplied metadata cannot choose a revision or tombstone.
+            assert db.execute("""update public.weekly_focus_entries set payload=payload||'{"legacy":true}',
+              revision=99,removed=true where board_id='legacy' and item_key=%s returning revision,removed""",(ITEM,)).fetchone()==(1,False)
+        with auth_request(db,role="anon"):
+            denied(db,"select * from public.wf_rev_list_mount_boards()")
+        with auth_request(db,role="service_role"):
+            denied(db,"select * from public.wf_rev_list_mount_boards()")
+        # Test-only seed, no enrollment procedure is installed. Populate
+        # sidecar definitions from existing public card definitions, not a
+        # second copy of task payloads.
+        with admin.transaction():
+            admin.execute("lock table public.weekly_focus_entries,public.weekly_focus_inventory,public.weekly_focus_groups,public.weekly_focus_group_apps in share row exclusive mode")
+            for board in (BOARD,"unsupported"):
+                admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(FIRST,board,EPOCH))
+                admin.execute("""insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects)
+                   select i.user_id,i.board_id,1,true,(select jsonb_object_agg(n->>'id',n)
+                   from jsonb_array_elements(i.apps||i.study||i.office) n)
+                   from public.weekly_focus_inventory i where i.user_id=%s and i.board_id=%s""",(FIRST,board))
+        with auth_request(db):
+            assert db.execute("select * from public.wf_rev_read_mount(%s)",(BOARD,)).fetchone()==(UUID(FIRST),BOARD,EPOCH,1)
+            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported"}
+            assert db.execute("select payload->'unsupported' from public.wf_rev_read_lifecycle('unsupported')").fetchone()==(True,)
+            assert db.execute("select * from public.wf_rev_complete('unsupported',%s,%s,%s,1,'leaf',true)",(ITEM,EPOCH,UUID(int=2))).fetchone()==("blocked",1)
+            denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
+            denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
+            denied(db,"insert into public.weekly_focus_groups values(%s,%s,'new')",(FIRST,BOARD))
+            denied(db,"truncate public.weekly_focus_entries")
+            denied(db,"select * from wf_revision_private.receipts")
+            assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,1,'leaf',true)",(BOARD,ITEM,EPOCH,UUID(int=3))).fetchone()==("applied",2)
+            assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,1,'leaf',true)",(BOARD,ITEM,EPOCH,UUID(int=3))).fetchone()==("replayed",2)
+            assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,1,'leaf',false)",(BOARD,ITEM,EPOCH,UUID(int=4))).fetchone()==("conflict",2)
+            assert db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()[0]==2
+            assert db.execute("select * from public.wf_rev_apply_roadmap(%s,%s,'8',%s,'leaf',2,'task.done')",(BOARD,EPOCH,ITEM)).fetchone()==("refused",None,None)
+            def change(n,base,intent):
+                return db.execute("select * from public.wf_rev_change_lifecycle(%s,%s,%s,%s,%s::jsonb)",
+                                 (BOARD,EPOCH,UUID(int=n),base,json.dumps(intent))).fetchone()
+            assert change(5,2,dict(kind="edit_project",item=ITEM,entryBase=2,fields={"name":"Renamed card"}))==("applied",3)
+            assert db.execute("select apps from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD)).fetchone()==([{**card,"name":"Renamed card"}],)
+            assert change(6,3,dict(kind="remove_project",item=ITEM,entryBase=3))==("applied",4)
+            assert db.execute("select apps from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD)).fetchone()==([],)
+            assert not db.execute("select * from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchall()
+            assert change(7,4,dict(kind="restore_project",item=ITEM,entryBase=4))==("applied",5)
+            assert db.execute("select apps,study from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD)).fetchone()==([{**card,"name":"Renamed card"}],[second])
+            rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
+            assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
+        with auth_request(db,SECOND):
+            assert not db.execute("select * from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchall()
+            assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,5,'leaf',false)",(BOARD,ITEM,EPOCH,UUID(int=8))).fetchone()==("refused",None)
+            assert db.execute("select payload from public.weekly_focus_entries where board_id=%s and item_key=%s",(BOARD,ITEM)).fetchone()==(original,)
+        with auth_request(db,anonymous=True):
+            assert not db.execute("select * from public.wf_rev_read_mount(%s)",(BOARD,)).fetchall()
+            assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,5,'leaf',false)",(BOARD,ITEM,EPOCH,UUID(int=9))).fetchone()==("refused",None)
+        with auth_request(db,role="service_role"):
+            denied(db,"update public.weekly_focus_entries set payload='{}' where user_id=%s and board_id=%s",(FIRST,BOARD))
+            denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
+    assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
+    assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(4,)
+    try:
+        with admin.transaction():
+            admin.execute("delete from auth.users where id=%s",(FIRST,))
+    except (InsufficientPrivilege,ForeignKeyViolation):
+        pass
+    else:
+        raise AssertionError("enrolled owner deletion bypassed retention fence")
+    print("PASS hosted-shaped install: unqualified/drift refusal, unchanged legacy rows/history, scoped RPC grants, original-table writes, inventory mirror, unsupported hold, owner/service/truncate fences")
