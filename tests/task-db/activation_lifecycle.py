@@ -37,6 +37,9 @@ def check_activation_lifecycle(admin, connect, race):
     with connect("wf_demo_gateway") as phone, connect("wf_demo_gateway") as pc:
         with request(phone,json.dumps({"sub":FIRST})) as db:
             assert read(db)==(EPOCH,0,dict(created=False,closed=False,projects={},entries={},unsupported=False))
+            assert db.execute("select * from wf_activation.read_mount(%s)",(board,)).fetchone()==(UUID(FIRST),board,EPOCH,1)
+            assert db.execute("select * from wf_activation.read_mount(%s)",("unadmitted",)).fetchall()==[]
+            assert {r[0] for r in db.execute("select * from wf_activation.list_mount_boards()")}=={board,blocked_board}
             assert change(db,1,0,create)==("blocked",0)
             assert change(db,2,0,dict(kind="create_board"),epoch=OTHER)==("refused",None)
             assert change(db,2,0,dict(kind="create_board"))==("applied",1)

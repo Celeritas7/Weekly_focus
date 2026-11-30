@@ -153,7 +153,7 @@ export function eligibleAdvanced(snapshot,sub,c,engine) {
 }
 // Explicit opt-in: narrower views must never dispatch a retained operation
 // outside their capability just because they share the durable queue.
-export function openRevisionCompletion({client, owner, board, epoch, token, current, allowEdits=false, allowAdvanced=false, engine}) {
+export function openRevisionCompletion({client, owner, board, epoch, token, current, allowEdits=false, allowAdvanced=false, engine, combined=false}) {
   if (!uuid(owner) || typeof board !== "string" || !board.trim() || !uuid(epoch) ||
       typeof current !== "function") throw Error("Verified account, board and enrollment required");
   const scope = Object.freeze({owner,board,epoch,token});
@@ -218,7 +218,7 @@ export function openRevisionCompletion({client, owner, board, epoch, token, curr
       throw Error("Unrecognized revision outcome");
     assertScope();
     return result;
-  },epoch);
+  },epoch,{single:combined});
 
   async function inspect() {
     assertScope();
@@ -270,7 +270,7 @@ export function openRevisionCompletion({client, owner, board, epoch, token, curr
     // An unavailable endpoint, missing enrollment or changed epoch is a
     // blocker, not a signal to activate a legacy write.
     await pull(item);
-    await queue.flush();
+    await queue.flush(combined ? op=>op.item===item && !op.batch : undefined);
     return pull(item);
   }
   async function review(id, observedBase, retry) {

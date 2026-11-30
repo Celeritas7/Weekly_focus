@@ -57,7 +57,7 @@ export function eligibleLifecycle(s,c) {
   return c.kind==="restore_project"?e.removed:!e.removed;
 }
 
-export function openRevisionLifecycle({client,owner,board,epoch,token,current}) {
+export function openRevisionLifecycle({client,owner,board,epoch,token,current,combined=false}) {
   if(!uuid(owner)||!uuid(epoch)||!text(board)||typeof current!=="function")throw Error("Verified lifecycle scope required");
   const scope=Object.freeze({owner,board,epoch,token});
   const guard=()=>{if(!current(scope))throw Error("Lifecycle account, board or enrollment changed");};
@@ -100,7 +100,7 @@ export function openRevisionLifecycle({client,owner,board,epoch,token,current}) 
       throw Error("Unrecognized lifecycle outcome");
     guard();
     return result;
-  },epoch);
+  },epoch,{single:combined});
   async function inspect() {
     guard();
     const state=await queue.inspect();
@@ -120,7 +120,7 @@ export function openRevisionLifecycle({client,owner,board,epoch,token,current}) 
   async function sync() {
     await inspect();
     await pull();
-    await queue.flush();
+    await queue.flush(combined ? op=>op.item===KEY && !op.batch : undefined);
     return pull();
   }
   async function discard(id,base) {

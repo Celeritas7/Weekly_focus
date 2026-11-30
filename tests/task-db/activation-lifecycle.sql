@@ -153,3 +153,22 @@ END $$;
 REVOKE ALL ON FUNCTION wf_activation.change_lifecycle(text,uuid,uuid,bigint,jsonb) FROM PUBLIC;
 ALTER FUNCTION wf_activation.change_lifecycle(text,uuid,uuid,bigint,jsonb) OWNER TO wf_activation_writer;
 GRANT EXECUTE ON FUNCTION wf_activation.change_lifecycle(text,uuid,uuid,bigint,jsonb) TO wf_demo_authenticated;
+
+-- A2B-10 read-only mount admission. No enrollment RPC, grants to CC,
+-- or caller-supplied owner. Only existing registered fixture boards qualify.
+CREATE FUNCTION wf_activation.read_mount(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,protocol integer)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT n.user_id,n.board_id,n.epoch,1
+ FROM wf_activation.enrollment n JOIN wf_activation.inventory i USING(user_id,board_id)
+ WHERE n.user_id=wf_activation.subject() AND n.board_id=p_board
+$$;
+CREATE FUNCTION wf_activation.list_mount_boards()
+RETURNS TABLE(board_id text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT n.board_id FROM wf_activation.enrollment n
+ JOIN wf_activation.inventory i USING(user_id,board_id)
+ WHERE n.user_id=wf_activation.subject() ORDER BY n.board_id
+$$;
+REVOKE ALL ON FUNCTION wf_activation.read_mount(text),wf_activation.list_mount_boards() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION wf_activation.read_mount(text),wf_activation.list_mount_boards() TO wf_demo_authenticated;

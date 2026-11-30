@@ -1196,6 +1196,8 @@
   }
 
   async function boot() {
+    // The dormant revision mount does not grant legacy Code write authority.
+    if(window.__wfRevisionMode===true)return;
     var tries = 0; while (!mount() && tries++ < 50) await new Promise(function (r) { setTimeout(r, 100); });
     if (!$("scrCode")) { console.warn("[code] couldn't mount the Code tab"); return; }
     storageReady = openDb().then(async function (opened) {

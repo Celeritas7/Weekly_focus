@@ -192,10 +192,23 @@
         for (const r of rows || []) {
           if (!current()) break;
           const h = handlers[r.kind];
-          if (!h) { await ack(r.seq, { status: 'skipped' }); continue; }
+          if (!h) {
+            if (opts.deferUnknown===true) {
+              try { await consumeRpc('akatsuki_defer',{p_app:app,p_seq:r.seq,p_reason:'This request is outside the mounted writer contract'}); }
+              catch(e) { log('defer failed',r.seq,e.message); }
+            } else await ack(r.seq, { status: 'skipped' });
+            continue;
+          }
           let res;
           try { res = (await h(r)) || {}; }
-          catch (e) { if (!current()) break; await ack(r.seq, { status: 'rejected' }); log('rejected', r.seq, e.message); continue; }
+          catch (e) {
+            if (!current()) break;
+            if(opts.deferUnknown===true) {
+              try { await consumeRpc('akatsuki_defer',{p_app:app,p_seq:r.seq,p_reason:'Mounted writer confirmation pending'}); }
+              catch(err) { log('defer failed',r.seq,err.message); }
+            } else {await ack(r.seq, { status: 'rejected' }); log('rejected', r.seq, e.message);}
+            continue;
+          }
           if (!current()) break;
           if (res.defer) {   // row stays pending; a failed defer call must not reject it
             try { await consumeRpc('akatsuki_defer', { p_app: app, p_seq: r.seq, p_reason: String(res.defer) }); log('deferred', r.seq, res.defer); }
