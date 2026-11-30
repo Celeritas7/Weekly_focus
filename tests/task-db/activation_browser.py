@@ -19,6 +19,8 @@ OTHER = "44444444-4444-4444-8444-444444444444"
 TOKEN = "fixture-pinned-owner-a"
 LIFECYCLE_BOARD = "rendered-lifecycle-board"
 WRITER_BOARD = "rendered-writer-board"
+ADVANCED_BOARD = "rendered-advanced-board"
+DUE_BOARD = "rendered-due-board"
 
 
 def check_activation_browser(connect, browser):
@@ -40,8 +42,8 @@ def check_activation_browser(connect, browser):
     allowed = {"wf-revision-completion.mjs", "wf-revision-outbox.mjs", "wf-revision-lifecycle.mjs",
                "wf-revision-integrations.mjs", "wf-revision-writers.mjs"}
 
-    def device(rendered=False, width=1280, edits=False, lifecycle=False, integrations=False):
-        board = WRITER_BOARD if integrations else LIFECYCLE_BOARD if lifecycle else BOARD
+    def device(rendered=False, width=1280, edits=False, lifecycle=False, integrations=False, advanced=False, due=False):
+        board = DUE_BOARD if due else ADVANCED_BOARD if advanced else WRITER_BOARD if integrations else LIFECYCLE_BOARD if lifecycle else BOARD
         context = browser.new_context(viewport={"width":width,"height":800})
         if edits:
             context.add_init_script("""localStorage.setItem("wf_ctx_vocab", JSON.stringify([["@train","Train","train",""]]));""")
@@ -53,8 +55,8 @@ def check_activation_browser(connect, browser):
                 app_scripts.add("akatsuki-client.js")
             shell = re.sub(r'<script\b[^>]*\bsrc="([^"]+)"[^>]*></script>',
                            lambda m:m[0] if Path(urlsplit(m[1]).path).name in app_scripts else "",shell)
-            shell = shell.replace('<script defer src="js/wf-detail-ui',
-                                  '<script type="module" src="/activation-view-fixture.mjs"></script>\n<script defer src="js/wf-detail-ui')
+            anchor = '<script defer src="js/weekly-focus-app' if advanced else '<script defer src="js/wf-detail-ui'
+            shell = shell.replace(anchor,'<script type="module" src="/activation-view-fixture.mjs"></script>\n'+anchor)
             toolbar = """<aside id="activation-view" style="position:fixed;bottom:0;left:0;
                 z-index:350;background:white;color:black;padding:.5rem;max-width:100%;
                 border:1px solid #999;font:14px system-ui"></aside>"""
@@ -114,14 +116,17 @@ def check_activation_browser(connect, browser):
                 if name=="read_entry":
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(epoch=str(e),revision=v,payload=p) for e,v,p in rows],"error":None}
-                assert name in ("complete","edit_task")
+                assert name in ("complete","edit_task","edit_advanced")
+                if name=="edit_advanced":
+                    assert advanced
                 last="p_done" if name=="complete" else "p_change"
                 assert set(args)=={"p_board","p_item","p_epoch","p_operation","p_base","p_sub",last}
                 if name=="complete":
                     status,ver=db.execute("select * from wf_activation.complete(%s,%s,%s,%s,%s,%s,%s)",
                         (board,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],args[last])).fetchone()
                 else:
-                    status,ver=db.execute("select * from wf_activation.edit_task(%s,%s,%s,%s,%s,%s,%s::jsonb)",
+                    endpoint = "edit_advanced" if name=="edit_advanced" else "edit_task"
+                    status,ver=db.execute(f"select * from wf_activation.{endpoint}(%s,%s,%s,%s,%s,%s,%s::jsonb)",
                         (board,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],json.dumps(args[last]))).fetchone()
                 return {"data":[dict(status=status,version=ver)],"error":None}
         page.expose_function("fixtureRpc",rpc)
@@ -145,7 +150,7 @@ def check_activation_browser(connect, browser):
                         (board,EPOCH,args["p_item"],args["p_base"],args["p_team_revision"],args["p_desired"])).fetchone()
                     return {"data":[dict(status=status,version=version)],"error":None}
             page.expose_function("fixtureCcRpc",cc_rpc)
-        page.goto("http://localhost/?integrations=1" if integrations else "http://localhost/?lifecycle=1" if lifecycle else "http://localhost/?edits=1" if edits else "http://localhost/")
+        page.goto("http://localhost/?advanced=1" if advanced else "http://localhost/?integrations=1" if integrations else "http://localhost/?lifecycle=1" if lifecycle else "http://localhost/?edits=1" if edits else "http://localhost/")
         return context,page
 
     def boot(page, epoch=EPOCH, allow_edits=False):
@@ -286,6 +291,7 @@ def check_activation_browser(connect, browser):
     check_rendered_edits(connect, device, calls)
     check_rendered_lifecycle(connect, device, calls)
     check_rendered_integrations(connect, device, calls, hub)
+    check_rendered_advanced(connect, device, calls)
 
 
 def check_rendered_completion(connect, device, calls):
@@ -820,3 +826,146 @@ def check_rendered_integrations(connect, device, calls, hub):
         print("PASS rendered enrolled integrations: actual hub consume/ack, revision observation, lost commit and hub replies, reopen, skip, retained queue, trusted CC team refresh and scope")
     finally:
         desktop.close()
+
+
+def check_rendered_advanced(connect, device, calls):
+    """Real checklist controls, durable branch edits, and automatic due rollover."""
+    from playwright.sync_api import expect
+    from datetime import datetime, timezone, timedelta
+    original={"active":True,"notes":"retain","ccActive":True,
+              "subtasks":[{"id":"root","t":"Parent","done":True,"u":2},
+                          {"id":"leaf","t":"Child","done":True,"parentId":"root","u":3,"rating":4},
+                          {"id":"hidden","t":"Hidden","done":False,"parentId":"root","archived":True,"u":4}]}
+    due={"active":True,"repeatChecklist":True,"nextWeeklyRun":1000,
+         "subtasks":[{"id":"root","t":"Parent","done":True,"u":2},
+                     {"id":"leaf","t":"Child","done":True,"parentId":"root","u":3}]}
+    with connect("fixture_admin") as admin, admin.transaction():
+        admin.execute("lock table wf_activation.entries in share row exclusive mode")
+        for board,p in [(ADVANCED_BOARD,original),(DUE_BOARD,due)]:
+            admin.execute("""insert into wf_activation.entries(user_id,board_id,item_key,payload,updated_at)
+                values(%s,%s,%s,%s::jsonb,now())""",(OWNER,board,ITEM,json.dumps(p)))
+            admin.execute("insert into wf_activation.enrollment values(%s,%s,%s)",(OWNER,board,EPOCH))
+    def saved(board=ADVANCED_BOARD):
+        with connect("fixture_admin") as admin:
+            return admin.execute("select revision,payload from wf_activation.entries where user_id=%s and board_id=%s and item_key=%s",
+                (OWNER,board,ITEM)).fetchone()
+    def status(page,value):
+        expect(page.locator("#revision-view-status")).to_have_text(value)
+    def row(page,sid):
+        return page.locator('#bsBody .sub-row[data-sid="'+sid+'"]')
+    def action(page,sid,act):
+        row(page,sid).locator('[data-act="'+act+'"]').click()
+    def checked(page,sid,value):
+        expect(row(page,sid).locator('[data-act="subtoggle"]')).to_have_class(re.compile(r"\bon\b") if value else re.compile(r"^sub-check$"))
+    def open_card(page):
+        page.get_by_role("button",name="Open sample task",exact=True).click()
+    def sync(page,rev):
+        page.get_by_role("button",name="Sync now",exact=True).click()
+        status(page,f"Synced · revision {rev}")
+    def archive(page,sid,value):
+        panel=page.locator('#bsBody details').filter(has=page.locator('summary',has_text="Archive / restore tasks"))
+        # Open only the direct archive/restore disclosure, not the task tree.
+        summary=page.locator('#bsBody summary',has_text="Archive / restore tasks")
+        details=summary.locator("..")
+        if not details.evaluate("e=>e.open"):
+            summary.click()
+        details.locator('[data-archive-id="'+sid+'"][data-archive-value="'+str(value).lower()+'"]').click()
+    desktop,pc=device(rendered=True,advanced=True)
+    mobile,phone=device(rendered=True,width=390,advanced=True)
+    try:
+        for page in (pc,phone):
+            status(page,"Synced · revision 1")
+            open_card(page)
+        action(pc,"leaf","subtoggle")
+        status(pc,"Synced · revision 2")
+        checked(pc,"root",False)
+        checked(pc,"leaf",False)
+        expect(row(pc,"root").locator('[data-act="subtoggle"]')).to_be_disabled()
+        action(pc,"leaf","subtoggle")
+        status(pc,"Synced · revision 3")
+        action(pc,"root","subtoggle")
+        status(pc,"Synced · revision 4")
+        action(pc,"root","subchild")
+        pc.locator("dialog.wf-writer .wf-writer-input").fill("New child")
+        pc.locator("dialog.wf-writer").get_by_role("button",name="Save",exact=True).click()
+        expect(pc.locator("dialog.wf-writer")).to_have_count(0)
+        status(pc,"Synced · revision 5")
+        p=saved()[1]
+        new=next(t["id"] for t in p["subtasks"] if t.get("t")=="New child")
+        assert not p["subtasks"][0]["done"] and p["subtasks"][-1]["parentId"]=="root"
+        row(pc,new).locator("[data-advanced-parent]").select_option("leaf")
+        status(pc,"Synced · revision 6")
+        assert saved()[1]["subtasks"][-1]["parentId"]=="leaf"
+        checked(pc,"leaf",False)
+        assert row(pc,"root").locator("[data-advanced-parent] option[value=leaf]").count()==0
+        archive(pc,"leaf",True)
+        status(pc,"Synced · revision 7")
+        expect(row(pc,new)).to_have_count(0)
+        archive(pc,"leaf",False)
+        status(pc,"Synced · revision 8")
+        expect(row(pc,new)).to_have_count(1)
+        sync(phone,8)
+        desktop.set_offline(True)
+        status(pc,"Offline · saved revision 8")
+        before=len(calls)
+        action(pc,new,"subtoggle")
+        expect(pc.locator("#revision-view-status")).to_contain_text("Pending:")
+        assert len(calls)==before
+        pending=pc.evaluate("""() => JSON.parse(localStorage.getItem(
+            'wf_revision_outbox_v2:'+JSON.stringify([document.body.dataset.owner,
+            document.body.dataset.board,document.body.dataset.epoch]))).operations[0]""")
+        assert pending["base"]==8 and pending["intent"]==dict(field="advanced",sub=new,value=dict(kind="done",value=True))
+        pc.reload()
+        expect(pc.locator("#revision-view-status")).to_contain_text("Pending:")
+        assert pc.evaluate("""() => JSON.parse(localStorage.getItem(
+            'wf_revision_outbox_v2:'+JSON.stringify([document.body.dataset.owner,
+            document.body.dataset.board,document.body.dataset.epoch]))).operations[0]""")==pending
+        action(phone,new,"subtoggle")
+        status(phone,"Synced · revision 9")
+        desktop.set_offline(False)
+        expect(pc.locator("#revision-view-status")).to_contain_text("Review needed.")
+        pc.get_by_role("button",name="Keep saved task",exact=True).click()
+        status(pc,"Synced · revision 9")
+        open_card(pc)
+        checked(pc,new,True)
+        action(pc,"leaf","subtoggle")
+        status(pc,"Synced · revision 10")
+        action(pc,"root","subtoggle")
+        status(pc,"Synced · revision 11")
+        pc.locator("#revision-repeat").click()
+        status(pc,"Synced · revision 12")
+        pc.locator("#revision-weekly").click()
+        status(pc,"Synced · revision 13")
+        pc.evaluate("window.loseReply=true")
+        pc.locator("#revision-next-run").click()
+        expect(pc.locator("#revision-view-status")).to_contain_text("lost commit reply")
+        assert saved()[0]==14 and len(saved()[1]["checklistRuns"])==1
+        pc.evaluate("window.loseReply=false")
+        sync(pc,14)
+        p=saved()[1]
+        assert p["notes"]=="retain" and p["ccActive"] and p["subtasks"][1]["rating"]==4
+        assert p["subtasks"][2]==original["subtasks"][2]
+        assert all(not n["done"] for n in p["subtasks"])
+        assert p["checklistRuns"][0]["completedTasks"]==[{"id":new,"text":"New child"}]
+        expect(pc.locator("#revision-run-history")).to_contain_text("Completed runs: 1")
+        expect(pc.locator("#revision-next-run")).to_be_disabled()
+        pc.locator("#revision-weekly").click()
+        status(pc,"Synced · revision 15")
+        assert "nextWeeklyRun" not in saved()[1] and saved()[1]["checklistRuns"]==p["checklistRuns"]
+    finally:
+        desktop.close();mobile.close()
+    ctx,p=device(rendered=True,advanced=True,due=True)
+    try:
+        status(p,"Synced · revision 2")
+        rev,payload=saved(DUE_BOARD)
+        assert rev==2 and len(payload["checklistRuns"])==1
+        run=payload["checklistRuns"][0]
+        assert run["scheduledFor"]==1000 and not any(n["done"] for n in payload["subtasks"])
+        boundary=datetime.fromtimestamp(payload["nextWeeklyRun"]/1000,timezone(timedelta(hours=9)))
+        assert boundary.weekday()==0 and boundary.hour==boundary.minute==boundary.second==0
+        p.reload()
+        status(p,"Synced · revision 2")
+        assert saved(DUE_BOARD)==(rev,payload)
+    finally:
+        ctx.close()
+    print("PASS rendered enrolled advanced: real parent/child edits, branch archive/restore, offline conflict, recurring receipt replay, weekly automatic rollover and reload")

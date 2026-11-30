@@ -89,6 +89,8 @@ def check(port, pwd):
         check_activation_lifecycle(admin, connect, race)
         from activation_writers import check_activation_writers
         check_activation_writers(admin, connect, race)
+        from activation_advanced import check_activation_advanced
+        check_activation_advanced(admin, connect, race)
         from roadmap_ack import check_roadmap_ack
         check_roadmap_ack(admin, connect, race)
         from lifecycle import check_lifecycle, check_branch_restore, check_repeat, check_weekly_schedule

@@ -342,7 +342,13 @@
     if (!task) { toast("This task no longer exists."); return false; }
     var done = !task.done, result = TaskEngine.command(rows, { type: "done", id: sid, done: done });
     if (!result.ok) { toast(result.reason); return false; }
-    if (previewSync) { previewSync.complete(k, sid, done); return true; }
+    if (previewSync) {
+      if(previewSync.advancedEnabled) {
+        var base=previewBaseFor(k,button);if(base===null)return false;
+        previewSync.complete(k,sid,done,base);
+      }else previewSync.complete(k, sid, done);
+      return true;
+    }
     if (!patch(k, { subtasks: result.items })) return false;
     renderAll();
     if (SP_OPEN === k) paintLifeSheet();
@@ -380,6 +386,8 @@
   }
   function pilotParkingAttrs(k) { return previewEditAttrs(k); }
   function taskReadOnlyHtml(k) {
+    if (!STALE && previewSync && previewSync.supportsAdvanced && previewSync.supportsAdvanced(k))
+      return '<p class="task-readonly">Finish active subtasks before completing their parent. Reopening or restoring unfinished work reopens its ancestors.</p>';
     if (!STALE && previewSync && previewSync.supportsRepeat && previewSync.supportsRepeat(k))
       return '<p class="task-readonly">Complete each branch after finishing its subtasks. Parking, bringing back and revisit-date changes are unavailable in the sync preview.</p>';
     var issue = STALE ? "Update Weekly Focus before editing this newer board." : taskWriteIssue(k);
@@ -1956,7 +1964,8 @@
       var action = node.archived ? "Restore" : "Archive";
       rows.push('<li>' + esc(node.t || "Untitled task") + (editable ?
         ' <button type="button" class="tbtn" data-archive-item="' + esc(item) + '" data-archive-id="' +
-        esc(id) + '" data-archive-value="' + (!node.archived) + '">' + action + '</button>' : '') + '</li>');
+        esc(id) + '" data-archive-value="' + (!node.archived) + '"' +
+        (previewSync.advancedEnabled ? previewEditAttrs(item) : '') + '>' + action + '</button>' : '') + '</li>');
     });
     return rows.length ? '<details><summary>' + (editable ? "Archive / restore tasks" : "Archived branches") +
       '</summary><ul>' + rows.join("") + '</ul></details>' : "";
@@ -2126,6 +2135,20 @@
       await taskReminderPanel.openTask({sourceTaskId:JSON.stringify([cloud.board,key,sid]),title:String(task.t||'Checklist task').slice(0,120),type:'do',category:'general',url:'https://celeritas7.github.io/Weekly_focus/',body:'Reminder for a Weekly Focus checklist item. Reminder completion is separate from the checklist checkbox.'});
     }catch(error){toast(error.message||String(error));}
   }
+  function advancedTaskTools(item,x) {
+    if(!previewSync || !previewSync.advancedEnabled)return "";
+    var g=TaskEngine.analyze(subs(item)), attrs=previewEditAttrs(item), sid=String(x.id);
+    if(g.issues.length || !g.active.has(sid))return "";
+    var options='<option value=""'+(x.parentId==null?' selected':'')+'>Root checklist</option>';
+    g.order.forEach(function(parent){
+      if(!g.active.has(parent)||parent===sid)return;
+      // Same engine validates cycles before any parent is offered.
+      if(!TaskEngine.command(subs(item),{type:"reparent",id:sid,parentId:parent}).ok)return;
+      options+='<option value="'+esc(parent)+'"'+(String(x.parentId)===parent?' selected':'')+'>'+esc(g.byId.get(parent).t||parent)+'</option>';
+    });
+    return '<button type="button" class="tbtn" data-act="subchild"'+attrs+'>Add child</button>'+
+      '<label class="sub-parent">Parent <select aria-label="Parent task" data-advanced-parent="'+esc(sid)+'"'+attrs+'>'+options+'</select></label>';
+  }
   function detailHtml(id) {
     var e = getEntry(id), it = itemById(id), pri = priOf(id);
     var editAttrs=previewEditAttrs(id), lifeAttrs=lifecycleAttrs();
@@ -2133,7 +2156,7 @@
       var t = x.t || "";
       return '<li class="sub-row" data-sid="' + esc(x.id) + '"><span class="sub-grip" title="Drag to reorder">\u22ee\u22ee</span><button class="sub-check' + (x.done ? " on" : "") + '" data-act="subtoggle" aria-label="done"' + subCompletionAttrs(id, x) + '></button>' +
         '<button type="button" class="sub-text-editable' + (t ? "" : " empty") + '" data-act="subedit-start" title="Edit checklist item" aria-haspopup="dialog"' + editAttrs + '>' + (t ? esc(t) : "subtask") + '</button><div class="sub-tools">' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton() +
-        (isSpecialItem(it) ? whenChipHtml(x,id) : '') + latBtn(x,id) +
+        (isSpecialItem(it) ? whenChipHtml(x,id) : '') + latBtn(x,id) + advancedTaskTools(id,x) +
         (previewSync && previewSync.editEnabled ? '<button type="button" data-act="subup" aria-label="Move task up"' + editAttrs + '>↑</button><button type="button" data-act="subdown" aria-label="Move task down"' + editAttrs + '>↓</button>' : '') +
         '<button class="sub-del sub-delete-btn" data-act="subdel" title="Delete" aria-label="Delete checklist item"' + editAttrs + '>\u00d7</button></div></li>';
     }).join("");
@@ -3161,6 +3184,21 @@
       }
       return;
     }
+    if (a === "subchild") {
+      if(!previewSync||!previewSync.advancedEnabled||!window.WFDetailUI||act.disabled)return;
+      var parentRow=act.closest("[data-sid]"),parent=parentRow&&parentRow.getAttribute("data-sid"),base=previewBaseFor(key,act);
+      if(!parent||base===null)return;
+      WFDetailUI.openWriter({title:"Add child task",subtitle:labelFor(key).name,value:"",source:act,
+        placeholder:"Describe the child task…",
+        returnFocus:function(){return detailFocus(key,'[data-sid="'+cssEsc(parent)+'"] [data-act="subchild"]');},
+        save:function(value){
+          if(!value.trim())throw Error("Enter a child task title.");
+          return previewEdit(key,base,crypto.randomUUID(),{kind:"addChild",title:value.trim(),parentId:parent}).then(function(ok){
+            if(!ok)throw Error("This child draft was not saved. Refresh and review the checklist.");
+          });
+        }});
+      return;
+    }
     if (a === "subedit-start") { startSubEdit(act, key); return; }
     if (a === "whenedit" || a === "ctxedit") { var wli = act.closest("[data-sid]"); if (wli) openTaskSheet(key, wli.getAttribute("data-sid"),act); return; }
     if (a === "urgtoggle") {
@@ -3355,6 +3393,12 @@
   document.addEventListener("keydown", function (e) { if (e.key === "Enter" && !e.shiftKey && e.target && e.target.id === "wishInp") { e.preventDefault(); wishAddFromInput(); } });
   document.addEventListener("click", function (e) { if (e.target.id === "buildSheet") closeBuildSheet(); if (e.target.id === "wishSheet") closeWishSheet(); if (e.target.id === "fgSheet") closeFgSheet(); if (e.target.id === "lifeSheet") closeLifeSheet(); });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape" && SP_OPEN) closeLifeSheet(); });
+  document.addEventListener("change",function(e){
+    var el=e.target.closest&&e.target.closest("[data-advanced-parent]");
+    if(!el||el.disabled||!previewSync||!previewSync.advancedEnabled)return;
+    var key=keyOf(el),base=previewBaseFor(key,el),sub=el.getAttribute("data-advanced-parent"),parent=el.value||null;
+    el.blur();previewEdit(key,base,sub,{kind:"reparent",parentId:parent});
+  });
   document.addEventListener("change", function (e) {
     var rvi = e.target.closest ? e.target.closest("[data-latrv]") : null; if (!rvi || rvi.disabled) return;
     var li = rvi.closest("[data-sid]"), card = rvi.closest("[data-key]");
@@ -8308,8 +8352,13 @@
     wireTaskDiagram();
     document.addEventListener("click", function (event) {
       var button = event.target.closest("[data-archive-id]");
-      if (button && previewSync && previewSync.archive) previewSync.archive(button.dataset.archiveItem,
-        button.dataset.archiveId, button.dataset.archiveValue === "true");
+      if (button && !button.disabled && previewSync && previewSync.archive) {
+        var key=button.dataset.archiveItem;
+        if(previewSync.advancedEnabled) {
+          var base=previewBaseFor(key,button);
+          if(base!==null)previewSync.archive(key,button.dataset.archiveId,button.dataset.archiveValue==="true",base);
+        } else previewSync.archive(key,button.dataset.archiveId,button.dataset.archiveValue === "true");
+      }
     });
     $("urgentDeadlines").addEventListener("click", function (e) {
       var button = e.target.closest("[data-due-settings],[data-due-reminder]");
