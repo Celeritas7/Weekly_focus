@@ -3746,8 +3746,8 @@
       ++reminderAuthRevision;
       var uidNow=sess&&sess.user?sess.user.id:null, closing=reminderLogoutFence;
       if(closing&&closing.client===authClient){
-        if(event==="SIGNED_OUT"&&!uidNow || uidNow&&uidNow!==closing.owner ||
-          closing.confirmed&&event==="SIGNED_IN"&&uidNow)reminderLogoutFence=null;
+        if(event==="SIGNED_OUT"&&!uidNow){closing.signedOutRevision=reminderAuthRevision;reminderLogoutFence=null;}
+        else if(uidNow&&uidNow!==closing.owner || closing.confirmed&&event==="SIGNED_IN"&&uidNow)reminderLogoutFence=null;
         else if(closing.confirmed&&uidNow)return;
       }
       session = sess || null;
@@ -5795,15 +5795,16 @@
     var client=sb,generation=boardScope,owner=session&&session.user?session.user.id:null;
     if(reminderLogoutFence&&reminderLogoutFence.pending)return;
     if (client && syncReady() && navigator.onLine) { try { await flushOutbox(); } catch (e) {} }   // preserve the existing pre-logout flush/confirmation
-    if(client!==sb||generation!==boardScope||owner!==(session&&session.user?session.user.id:null))return;
+    if(client!==sb||generation!==boardScope||owner!==(session&&session.user?session.user.id:null)||
+      reminderLogoutFence&&reminderLogoutFence.pending)return;
     var n=pendingCount();
     if(n&&!confirm(n+(n>1?" changes haven\u2019t":" change hasn\u2019t")+" reached the cloud yet"+(navigator.onLine?"":" (you\u2019re offline)")+".\n\nSigning out now discards "+(n>1?"them":"it")+" on this device. Sign out anyway?")){
       cloudSetStatus("Still signed in. "+n+" change"+(n>1?"s":"")+" waiting to upload \u2014 "+(navigator.onLine?"retrying now.":"they go up when you\u2019re back online."),true);
       flushOutbox();return;
     }
     var gone=[obKey(),heldKey(),cacheKey(),fgScopeKey(),weekRowsKey(),weekDraftSelectionKey(),taskConfirmedKey(),boardConfirmedKey()];
-    var closing={client:client,owner:owner,pending:true,confirmed:false};
-    reminderLogoutFence=closing;++reminderAuthRevision;stopReminderAccount();
+    var closing={client:client,owner:owner,pending:true,confirmed:false,revision:++reminderAuthRevision,signedOutRevision:null};
+    reminderLogoutFence=closing;stopReminderAccount();
     try {
       if(client){var result=await client.auth.signOut();if(result&&result.error)throw result.error;}
     }catch(e){
@@ -5813,7 +5814,8 @@
     }
     closing.pending=false;closing.confirmed=true;
     // A new login/board must never be reset by a late old sign-out reply.
-    if(client!==sb||session&&(generation!==boardScope||owner!==session.user.id))return;
+    if(client!==sb||reminderAuthRevision!==(closing.signedOutRevision===null?closing.revision:closing.signedOutRevision)||
+      session&&(generation!==boardScope||owner!==session.user.id))return;
     gone.forEach(function(k){try{if(k)localStorage.removeItem(k);}catch(e){}});
     session=null;resetBoardState();renderAll();renderAuthUI();updateCloudStatus();
     cloudSetStatus("Signed out. Sync pauses until you sign in again \u2014 your data stays in the cloud under the account you used.");
