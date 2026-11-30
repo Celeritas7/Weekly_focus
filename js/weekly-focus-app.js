@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v195", BUILD_N = 195;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v196", BUILD_N = 196;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -133,9 +133,10 @@
     try {
       var module=await import("./wf-revision-mount.mjs");
       if(revisionOpening!==ctx||!ctx.current())return;
-      var binding=await module.discoverRevisionScope(ctx);
+      var revisionCtx=Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)});
+      var binding=await module.discoverRevisionScope(revisionCtx);
       if(revisionOpening!==ctx||!ctx.current())return;
-      var view=module.createMountedRevisionView(Object.assign({},ctx,{epoch:binding.epoch,host:host,engine:TaskEngine}));
+      var view=module.createMountedRevisionView(Object.assign({},revisionCtx,{epoch:binding.epoch,host:host,engine:TaskEngine}));
       revisionMount={ctx:ctx,view:view};revisionOpening=null;previewSync=view;
       view.mountLifecycle(renderRevisionBoard,{open:openBuildSheet,add:openAdd,createBoard:createBoard,closeBoard:deleteBoard});
       // This explicitly requested pull uses the real hub consume handler.
@@ -6335,7 +6336,7 @@
   async function listBoards() {
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){
       var ctx=revisionContext();if(!ctx||!navigator.onLine)return [cloud.board];
-      try{var module=await import("./wf-revision-mount.mjs");return await module.listRevisionBoards(ctx);}catch(e){return [cloud.board];}
+      try{var module=await import("./wf-revision-mount.mjs");return await module.listRevisionBoards(Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)}));}catch(e){return [cloud.board];}
     }
     if(lifecyclePreview())return [previewSync.board];
     var set = {}; set[cloud.board] = 1;

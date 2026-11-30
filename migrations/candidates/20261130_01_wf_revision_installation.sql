@@ -1,0 +1,920 @@
+-- A2B-11: UNAPPROVED HOSTED INSTALLATION CANDIDATE. DO NOT RUN ON GENERAL_APPS.
+-- Rehearsal only. Replace the UNQUALIFIED fingerprint in a separately
+-- approved migration only after reviewing the live catalog and compatibility.
+-- No enrollment, copied live checklist, or activation is performed here.
+BEGIN;
+SET LOCAL search_path=pg_catalog;
+SET LOCAL lock_timeout='3s';
+SET LOCAL statement_timeout='30s';
+DO $gate$
+DECLARE expected text:='UNQUALIFIED';
+BEGIN
+ IF expected='UNQUALIFIED' THEN RAISE EXCEPTION 'A2B-11 candidate is not approved for installation'; END IF;
+ IF current_setting('server_version_num')::int<160000 THEN RAISE EXCEPTION 'Unqualified PostgreSQL version'; END IF;
+ IF to_regnamespace('wf_revision_private') IS NOT NULL OR EXISTS(SELECT FROM pg_roles WHERE rolname='wf_revision_writer')
+    OR EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND left(p.proname,7)='wf_rev_')
+ THEN RAISE EXCEPTION 'Revision installation identity already exists'; END IF;
+ IF to_regclass('public.weekly_focus_entries') IS NULL OR to_regclass('public.weekly_focus_inventory') IS NULL
+   OR to_regclass('public.weekly_focus_groups') IS NULL OR to_regclass('public.weekly_focus_group_apps') IS NULL
+   OR to_regclass('public.weekly_focus_history') IS NULL OR to_regclass('auth.users') IS NULL
+   OR to_regprocedure('auth.uid()') IS NULL OR to_regprocedure('auth.jwt()') IS NULL
+   OR to_regprocedure('public.wf_keep_history()') IS NULL THEN RAISE EXCEPTION 'Required target objects absent'; END IF;
+END $gate$;
+LOCK TABLE public.weekly_focus_entries,public.weekly_focus_inventory,
+ public.weekly_focus_groups,public.weekly_focus_group_apps,public.weekly_focus_history IN SHARE ROW EXCLUSIVE MODE;
+DO $catalog$
+DECLARE expected text:='UNQUALIFIED'; actual text;
+BEGIN
+ actual:=(SELECT md5(jsonb_build_object(
+ 'relations',(SELECT jsonb_agg(jsonb_build_array(c.relname,c.relkind,c.relrowsecurity,c.relforcerowsecurity,pg_get_userbyid(c.relowner),c.relacl::text) ORDER BY c.relname)
+   FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname='public' AND c.relname IN ('weekly_focus_entries','weekly_focus_inventory','weekly_focus_groups','weekly_focus_group_apps','weekly_focus_history','akatsuki_requests','command_centre_active_team')),
+ 'columns',(SELECT jsonb_agg(jsonb_build_array(c.relname,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,pg_get_expr(d.adbin,d.adrelid),a.attacl::text) ORDER BY c.relname,a.attnum)
+   FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+   LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+   WHERE n.nspname='public' AND c.relname IN ('weekly_focus_entries','weekly_focus_inventory','weekly_focus_groups','weekly_focus_group_apps','weekly_focus_history','akatsuki_requests','command_centre_active_team')),
+ 'constraints',(SELECT jsonb_agg(jsonb_build_array(c.relname,x.conname,pg_get_constraintdef(x.oid),x.convalidated) ORDER BY c.relname,x.conname)
+   FROM pg_constraint x JOIN pg_class c ON c.oid=x.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname='public' AND c.relname IN ('weekly_focus_entries','weekly_focus_inventory','weekly_focus_groups','weekly_focus_group_apps','weekly_focus_history','akatsuki_requests','command_centre_active_team')),
+ 'policies',(SELECT jsonb_agg(to_jsonb(p) ORDER BY tablename,policyname) FROM pg_policies p WHERE schemaname='public'
+   AND tablename IN ('weekly_focus_entries','weekly_focus_inventory','weekly_focus_groups','weekly_focus_group_apps','weekly_focus_history','akatsuki_requests','command_centre_active_team')),
+ 'triggers',(SELECT jsonb_agg(jsonb_build_array(c.relname,t.tgname,t.tgenabled,pg_get_triggerdef(t.oid),pg_get_functiondef(t.tgfoid),pg_get_userbyid(p.proowner),p.proacl::text) ORDER BY c.relname,t.tgname)
+   FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_proc p ON p.oid=t.tgfoid
+   WHERE NOT t.tgisinternal AND n.nspname='public' AND c.relname IN ('weekly_focus_entries','weekly_focus_inventory','weekly_focus_groups','weekly_focus_group_apps','weekly_focus_history','akatsuki_requests','command_centre_active_team')),
+ 'roles',(SELECT jsonb_agg(jsonb_build_array(rolname,rolsuper,rolinherit,rolcreaterole,rolcanlogin,rolbypassrls) ORDER BY rolname)
+   FROM pg_roles WHERE rolname IN ('anon','authenticated','authenticator','service_role')),
+ 'membership',(SELECT jsonb_agg(jsonb_build_array(pg_get_userbyid(roleid),pg_get_userbyid(member),admin_option,inherit_option,set_option)
+   ORDER BY pg_get_userbyid(roleid),pg_get_userbyid(member)) FROM pg_auth_members
+   WHERE pg_get_userbyid(member) IN ('anon','authenticated','authenticator','service_role') OR pg_get_userbyid(roleid) IN ('anon','authenticated','authenticator','service_role')),
+ 'auth',(SELECT jsonb_agg(jsonb_build_array(p.proname,pg_get_functiondef(p.oid),pg_get_userbyid(p.proowner),p.proacl::text) ORDER BY p.proname)
+   FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='auth' AND p.proname IN ('uid','jwt') AND p.pronargs=0)
+ )::text));
+ IF actual IS DISTINCT FROM expected THEN RAISE EXCEPTION 'Target catalog fingerprint differs; stop and review'; END IF;
+ IF EXISTS(SELECT FROM pg_class WHERE oid IN ('public.weekly_focus_entries'::regclass,'public.weekly_focus_inventory'::regclass) AND NOT relrowsecurity)
+   OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='public.weekly_focus_entries'::regclass AND attname IN ('revision','removed') AND NOT attisdropped)
+   OR (SELECT array_agg(a.attname::text ORDER BY x.ord) FROM pg_constraint c
+      CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY x(num,ord)
+      JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=x.num
+      WHERE c.conrelid='public.weekly_focus_entries'::regclass AND c.contype='p')
+       IS DISTINCT FROM ARRAY['user_id','board_id','item_key']
+   OR (SELECT array_agg(a.attname::text ORDER BY x.ord) FROM pg_constraint c
+      CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY x(num,ord)
+      JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=x.num
+      WHERE c.conrelid='public.weekly_focus_inventory'::regclass AND c.contype='p')
+       IS DISTINCT FROM ARRAY['user_id','board_id'] THEN RAISE EXCEPTION 'Target shape mismatch'; END IF;
+END $catalog$;
+
+CREATE SCHEMA wf_revision_private;
+REVOKE ALL ON SCHEMA wf_revision_private FROM PUBLIC,anon,authenticated,service_role;
+CREATE ROLE wf_revision_writer NOLOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+GRANT USAGE ON SCHEMA wf_revision_private TO wf_revision_writer,authenticated,service_role;
+GRANT USAGE ON SCHEMA public,auth TO wf_revision_writer;
+GRANT CREATE ON SCHEMA public,wf_revision_private TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION auth.uid(),auth.jwt() TO wf_revision_writer;
+CREATE FUNCTION wf_revision_private.subject() RETURNS uuid
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE claims jsonb; actor uuid;
+BEGIN
+ IF session_user<>'authenticator' OR current_setting('role',true) IS DISTINCT FROM 'authenticated' THEN RETURN NULL; END IF;
+ claims:=auth.jwt();actor:=auth.uid();
+ IF claims->>'role' IS DISTINCT FROM 'authenticated' OR
+    coalesce(claims->>'is_anonymous','false')<>'false' OR actor IS NULL
+    OR claims->>'sub' IS DISTINCT FROM actor::text THEN RETURN NULL; END IF;
+ RETURN actor;
+EXCEPTION WHEN invalid_text_representation THEN RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.subject() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.subject() TO wf_revision_writer;
+
+-- Use the original authoritative entry, not a second copy of its payload.
+ALTER TABLE public.weekly_focus_entries
+ ADD COLUMN revision bigint NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
+ ADD COLUMN removed boolean NOT NULL DEFAULT false;
+CREATE TABLE wf_revision_private.enrollment (
+ user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,board_id text NOT NULL,epoch uuid NOT NULL,
+ PRIMARY KEY(user_id,board_id)
+);
+CREATE TABLE wf_revision_private.receipts (
+ user_id uuid NOT NULL,board_id text NOT NULL,epoch uuid NOT NULL,
+ item_key text NOT NULL,operation uuid NOT NULL,intent jsonb NOT NULL,
+ applied_revision bigint NOT NULL,applied_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+ PRIMARY KEY(user_id,board_id,epoch,item_key,operation)
+);
+CREATE TABLE wf_revision_private.inventory (
+ user_id uuid NOT NULL,board_id text NOT NULL,
+ revision bigint NOT NULL DEFAULT 0 CHECK(revision BETWEEN 0 AND 9007199254740991),
+ created boolean NOT NULL DEFAULT false,closed boolean NOT NULL DEFAULT false,
+ projects jsonb NOT NULL DEFAULT '{}'::jsonb CHECK(jsonb_typeof(projects)='object'),
+ PRIMARY KEY(user_id,board_id),CHECK(created=(revision>0)),CHECK(NOT closed OR created),
+ FOREIGN KEY(user_id,board_id) REFERENCES wf_revision_private.enrollment(user_id,board_id)
+);
+ALTER TABLE wf_revision_private.enrollment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wf_revision_private.receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wf_revision_private.inventory ENABLE ROW LEVEL SECURITY;
+CREATE POLICY writer_enrollment ON wf_revision_private.enrollment FOR SELECT TO wf_revision_writer USING(user_id=wf_revision_private.subject());
+CREATE POLICY writer_receipts ON wf_revision_private.receipts TO wf_revision_writer
+ USING(user_id=wf_revision_private.subject()) WITH CHECK(user_id=wf_revision_private.subject());
+CREATE POLICY writer_inventory ON wf_revision_private.inventory TO wf_revision_writer
+ USING(user_id=wf_revision_private.subject()) WITH CHECK(user_id=wf_revision_private.subject());
+GRANT SELECT ON wf_revision_private.enrollment,wf_revision_private.inventory TO wf_revision_writer;
+GRANT SELECT,INSERT ON wf_revision_private.receipts TO wf_revision_writer;
+GRANT UPDATE(revision,created,closed,projects) ON wf_revision_private.inventory TO wf_revision_writer;
+-- Guard lookup deliberately sees every enrollment, including for a
+-- service/admin writer or cascade. It grants no payload or write authority.
+CREATE FUNCTION wf_revision_private.enrolled(p_owner uuid,p_board text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT EXISTS(SELECT FROM wf_revision_private.enrollment n WHERE n.user_id=p_owner AND n.board_id=p_board)
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.enrolled(uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.enrolled(uuid,text) TO authenticated,service_role,wf_revision_writer;
+CREATE FUNCTION wf_revision_private.lock_board(p_owner uuid,p_board text) RETURNS void
+LANGUAGE sql SET search_path=pg_catalog AS $$
+ SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(p_owner,p_board)::text,0))
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.lock_board(uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.lock_board(uuid,text) TO wf_revision_writer;
+CREATE POLICY wf_revision_writer_entries ON public.weekly_focus_entries TO wf_revision_writer
+ USING(user_id=wf_revision_private.subject() AND wf_revision_private.enrolled(user_id,board_id))
+ WITH CHECK(user_id=wf_revision_private.subject() AND wf_revision_private.enrolled(user_id,board_id));
+CREATE POLICY wf_revision_writer_inventory ON public.weekly_focus_inventory TO wf_revision_writer
+ USING(user_id=wf_revision_private.subject() AND wf_revision_private.enrolled(user_id,board_id))
+ WITH CHECK(user_id=wf_revision_private.subject() AND wf_revision_private.enrolled(user_id,board_id));
+GRANT SELECT ON public.weekly_focus_entries,public.weekly_focus_inventory TO wf_revision_writer;
+GRANT INSERT(user_id,board_id,item_key,payload,updated_at),UPDATE(payload,updated_at,removed) ON public.weekly_focus_entries TO wf_revision_writer;
+GRANT INSERT(user_id,board_id,apps,study,office,updated_at),UPDATE(apps,study,office,updated_at) ON public.weekly_focus_inventory TO wf_revision_writer;
+CREATE FUNCTION wf_revision_private.unsupported(p_owner uuid,p_board text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=p_owner AND e.board_id=p_board AND e.item_key !~ '^(app|study|office):.+')
+ OR EXISTS(SELECT FROM public.weekly_focus_groups g WHERE g.user_id=p_owner AND g.board_id=p_board)
+ OR EXISTS(SELECT FROM public.weekly_focus_group_apps g WHERE g.user_id=p_owner AND g.board_id=p_board)
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.unsupported(uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.unsupported(uuid,text) TO wf_revision_writer;
+
+CREATE FUNCTION wf_revision_private.fence() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE old_enrolled boolean:=false;new_enrolled boolean:=false;
+BEGIN
+ IF TG_OP<>'INSERT' THEN old_enrolled:=wf_revision_private.enrolled(OLD.user_id,OLD.board_id); END IF;
+ IF TG_OP<>'DELETE' THEN new_enrolled:=wf_revision_private.enrolled(NEW.user_id,NEW.board_id); END IF;
+ IF old_enrolled OR new_enrolled THEN
+   IF current_user<>'wf_revision_writer' OR TG_OP='DELETE'
+      OR TG_TABLE_NAME NOT IN ('weekly_focus_entries','weekly_focus_inventory') THEN
+     RAISE EXCEPTION 'Revision writer required; retain pending edits' USING ERRCODE='42501';
+   END IF;
+   IF TG_OP='UPDATE' AND (NOT(old_enrolled AND new_enrolled) OR
+      (OLD.user_id,OLD.board_id) IS DISTINCT FROM (NEW.user_id,NEW.board_id)) THEN
+     RAISE EXCEPTION 'Protected board identity cannot change' USING ERRCODE='42501';
+   END IF;
+   IF TG_TABLE_NAME='weekly_focus_entries' THEN
+     IF NEW.item_key !~ '^(app|study|office):.+' OR (TG_OP='UPDATE' AND OLD.item_key IS DISTINCT FROM NEW.item_key) THEN
+       RAISE EXCEPTION 'Protected item identity cannot change' USING ERRCODE='42501';
+     END IF;
+     IF TG_OP='INSERT' THEN NEW.revision:=1;NEW.removed:=false;
+     ELSE NEW.revision:=OLD.revision+1; END IF;
+   END IF;
+ ELSE
+   IF TG_TABLE_NAME='weekly_focus_entries' AND TG_OP<>'DELETE' THEN
+     IF TG_OP='INSERT' THEN NEW.revision:=1;NEW.removed:=false;
+     ELSE NEW.revision:=OLD.revision;NEW.removed:=OLD.removed;END IF;
+   END IF;
+ END IF;
+ IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+ RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.fence() FROM PUBLIC,anon,authenticated,service_role;
+CREATE TRIGGER zz_wf_revision_fence BEFORE INSERT OR UPDATE OR DELETE ON public.weekly_focus_entries FOR EACH ROW EXECUTE FUNCTION wf_revision_private.fence();
+CREATE TRIGGER zz_wf_revision_fence BEFORE INSERT OR UPDATE OR DELETE ON public.weekly_focus_inventory FOR EACH ROW EXECUTE FUNCTION wf_revision_private.fence();
+CREATE TRIGGER zz_wf_revision_fence BEFORE INSERT OR UPDATE OR DELETE ON public.weekly_focus_groups FOR EACH ROW EXECUTE FUNCTION wf_revision_private.fence();
+CREATE TRIGGER zz_wf_revision_fence BEFORE INSERT OR UPDATE OR DELETE ON public.weekly_focus_group_apps FOR EACH ROW EXECUTE FUNCTION wf_revision_private.fence();
+-- TRUNCATE does not fire row triggers. Preserve existing grants, but refuse
+-- a table-wide erase while any protected scope exists.
+CREATE FUNCTION wf_revision_private.truncate_fence() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+ IF EXISTS(SELECT FROM wf_revision_private.enrollment) THEN
+   RAISE EXCEPTION 'Enrolled rows cannot be truncated' USING ERRCODE='42501';
+ END IF;
+ RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.truncate_fence() FROM PUBLIC,anon,authenticated,service_role;
+CREATE TRIGGER wf_revision_truncate BEFORE TRUNCATE ON public.weekly_focus_entries FOR EACH STATEMENT EXECUTE FUNCTION wf_revision_private.truncate_fence();
+CREATE TRIGGER wf_revision_truncate BEFORE TRUNCATE ON public.weekly_focus_inventory FOR EACH STATEMENT EXECUTE FUNCTION wf_revision_private.truncate_fence();
+CREATE TRIGGER wf_revision_truncate BEFORE TRUNCATE ON public.weekly_focus_groups FOR EACH STATEMENT EXECUTE FUNCTION wf_revision_private.truncate_fence();
+CREATE TRIGGER wf_revision_truncate BEFORE TRUNCATE ON public.weekly_focus_group_apps FOR EACH STATEMENT EXECUTE FUNCTION wf_revision_private.truncate_fence();
+-- Mirror retained project definitions to the original inventory arrays;
+-- existing order and unknown fields are preserved. Restored/new cards append.
+CREATE FUNCTION wf_revision_private.project_array(p_owner uuid,p_board text,p_projects jsonb,p_kind text,p_previous jsonb)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(jsonb_agg(m.value ORDER BY coalesce(pos.ord,9223372036854775807),m.key),'[]'::jsonb)
+ FROM jsonb_each(p_projects) m
+ JOIN public.weekly_focus_entries e ON e.user_id=p_owner AND e.board_id=p_board AND e.item_key=m.key
+ LEFT JOIN LATERAL (SELECT min(ord) AS ord FROM jsonb_array_elements(coalesce(p_previous,'[]'::jsonb))
+      WITH ORDINALITY a(node,ord) WHERE node->>'id'=m.key) pos ON true
+ WHERE split_part(m.key,':',1)=p_kind AND NOT e.removed
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.project_array(uuid,text,jsonb,text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.project_array(uuid,text,jsonb,text,jsonb) TO wf_revision_writer;
+CREATE FUNCTION wf_revision_private.mirror_inventory() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE prev public.weekly_focus_inventory%ROWTYPE; a jsonb;s jsonb;o jsonb;
+BEGIN
+ IF NOT NEW.created THEN RETURN NEW; END IF;
+ SELECT * INTO prev FROM public.weekly_focus_inventory i WHERE i.user_id=NEW.user_id AND i.board_id=NEW.board_id;
+ a:=wf_revision_private.project_array(NEW.user_id,NEW.board_id,NEW.projects,'app',prev.apps);
+ s:=wf_revision_private.project_array(NEW.user_id,NEW.board_id,NEW.projects,'study',prev.study);
+ o:=wf_revision_private.project_array(NEW.user_id,NEW.board_id,NEW.projects,'office',prev.office);
+ IF prev.user_id IS NULL OR (prev.apps,prev.study,prev.office) IS DISTINCT FROM (a,s,o) THEN
+   INSERT INTO public.weekly_focus_inventory(user_id,board_id,apps,study,office,updated_at)
+     VALUES(NEW.user_id,NEW.board_id,a,s,o,statement_timestamp())
+   ON CONFLICT(user_id,board_id) DO UPDATE SET apps=excluded.apps,study=excluded.study,office=excluded.office,updated_at=excluded.updated_at;
+ END IF;
+ RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.mirror_inventory() FROM PUBLIC,anon,authenticated,service_role;
+CREATE TRIGGER wf_revision_mirror AFTER UPDATE ON wf_revision_private.inventory FOR EACH ROW EXECUTE FUNCTION wf_revision_private.mirror_inventory();
+-- Existing owner and history trigger definitions are not replaced.
+
+CREATE FUNCTION wf_revision_private.read_entry(p_board text,p_item text)
+RETURNS TABLE(epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+  SELECT n.epoch,e.revision,e.payload FROM public.weekly_focus_entries e
+  JOIN wf_revision_private.enrollment n USING(user_id,board_id)
+  WHERE e.user_id=wf_revision_private.subject() AND e.board_id=p_board
+    AND e.item_key=p_item AND e.item_key ~ '^(app|study|office):' AND NOT e.removed
+    AND NOT EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=e.user_id
+      AND i.board_id=e.board_id AND (NOT i.created OR i.closed))
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.read_entry(text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION wf_revision_private.read_entry(text,text) TO wf_revision_writer;
+
+
+-- A2B-9: validated graph traversal adapted from the existing repeat
+-- prototype. Include inactive nodes so wrappers never become new leaves.
+-- Call only after strict shape/ID/clock validation.
+CREATE FUNCTION wf_revision_private.task_nodes(tasks jsonb)
+RETURNS TABLE(node jsonb,ord bigint,id text,path text[],active boolean,leaf boolean)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+  WITH RECURSIVE nodes AS (
+    SELECT n,position,n->>'id' AS key,n->>'parentId' AS parent,
+      NOT (n @> '{"archived":true}' OR n @> '{"del":true}') AS visible
+    FROM jsonb_array_elements(tasks) WITH ORDINALITY AS rows(n,position)
+  ), walk AS (
+    SELECT key,ARRAY[key] AS ancestors,visible FROM nodes WHERE parent IS NULL
+    UNION ALL
+    SELECT n.key,w.ancestors||n.key,w.visible AND n.visible
+    FROM walk w JOIN nodes n ON n.parent=w.key
+    WHERE NOT n.key=ANY(w.ancestors)
+  )
+  SELECT n.n,n.position,n.key,w.ancestors,w.visible,
+    NOT EXISTS(SELECT FROM nodes c WHERE c.parent=n.key)
+  FROM walk w JOIN nodes n USING(key)
+  WHERE (SELECT count(*) FROM walk)=(SELECT count(*) FROM nodes)
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.task_nodes(jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION wf_revision_private.task_nodes(jsonb) TO wf_revision_writer;
+
+-- Private shared transaction for flat and opt-in advanced checklist commands.
+-- Only the explicitly granted wrappers enter as the dedicated writer.
+CREATE FUNCTION wf_revision_private.apply_flat_change(p_board text,p_item text,p_epoch uuid,
+  p_operation uuid,p_base bigint,p_sub text,p_change jsonb,p_request text DEFAULT NULL,p_advanced boolean DEFAULT false)
+RETURNS TABLE(status text,version bigint)
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE
+  actor uuid := wf_revision_private.subject();
+  enrolled_epoch uuid;
+  entry public.weekly_focus_entries%ROWTYPE;
+  saved wf_revision_private.receipts%ROWTYPE;
+  kind text := p_change->>'kind';
+  -- Roadmap has a private request receipt namespace. Ordinary RPCs cannot
+  -- select it even if a caller happens to know the operation UUID.
+  receipt_key text := CASE WHEN p_request IS NULL THEN p_item ELSE '__rm:'||p_request END;
+  -- Preserve the existing ordinary completion/edit receipt encoding.
+  intent jsonb := CASE WHEN p_request IS NOT NULL THEN jsonb_build_array('roadmap-v1',p_item,p_base,p_sub,p_change)
+    WHEN p_advanced THEN jsonb_build_array('advanced-v1',p_base,p_sub,p_change)
+    WHEN kind='done' THEN jsonb_build_array(p_base,p_sub,p_change->'value')
+    ELSE jsonb_build_array('flat-edit-v1',p_base,p_sub,p_change) END;
+  tasks jsonb; target jsonb; idx integer; latest bigint; stamp bigint; next_version bigint;
+  fields jsonb; changed jsonb; field_name text; val jsonb; v text; order_ids jsonb;
+  parent text; history jsonb; finished jsonb; next_tasks jsonb;
+  wall_clock bigint:=floor(extract(epoch FROM statement_timestamp())*1000)::bigint;
+  next_monday bigint:=(extract(epoch FROM ((date_trunc('week',statement_timestamp() AT TIME ZONE 'Asia/Tokyo')
+                    + interval '7 days') AT TIME ZONE 'Asia/Tokyo'))*1000)::bigint;
+BEGIN
+  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_item IS NULL
+     OR p_item !~ '^(app|study|office):.+' THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+  END IF;
+  IF p_epoch IS NULL OR p_operation IS NULL OR p_base IS NULL
+     OR p_base NOT BETWEEN 1 AND 9007199254740990
+     OR p_change IS NULL OR kind IS NULL
+     OR (kind NOT IN ('reorder','repeat','weeklySchedule','nextRun','scheduledRun') AND nullif(p_sub,'') IS NULL)
+     OR (kind IN ('reorder','repeat','weeklySchedule','nextRun','scheduledRun') AND p_sub IS NOT NULL)
+     OR (kind='done' AND (p_change->'value' IS NULL OR p_change->'value'='null'::jsonb)) THEN
+    RETURN QUERY SELECT 'missing-precondition'::text,NULL::bigint; RETURN;
+  END IF;
+  IF jsonb_typeof(p_change) IS DISTINCT FROM 'object' OR
+     p_advanced IS NULL OR (p_advanced AND p_request IS NOT NULL) OR
+     (kind NOT IN ('done','add','edit','remove','park','unpark','reorder') AND
+       (NOT p_advanced OR kind NOT IN ('addChild','reparent','archive','restore','repeat','weeklySchedule','nextRun','scheduledRun'))) THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+  END IF;
+  IF (kind='done' AND ((p_change-ARRAY['kind','value'])<>'{}'::jsonb OR jsonb_typeof(p_change->'value') IS DISTINCT FROM 'boolean'))
+     OR (kind='add' AND ((p_change-ARRAY['kind','title'])<>'{}'::jsonb OR jsonb_typeof(p_change->'title') IS DISTINCT FROM 'string' OR p_change->>'title' !~ '[^[:space:]]'))
+     OR (kind='edit' AND ((p_change-ARRAY['kind','fields'])<>'{}'::jsonb OR jsonb_typeof(p_change->'fields') IS DISTINCT FROM 'object' OR p_change->'fields'='{}'::jsonb))
+     OR (kind IN ('remove','park','unpark') AND (p_change-'kind')<>'{}'::jsonb)
+     OR (kind='reorder' AND ((p_change-ARRAY['kind','ids'])<>'{}'::jsonb OR jsonb_typeof(p_change->'ids') IS DISTINCT FROM 'array'))
+     OR (kind='addChild' AND (p_change-ARRAY['kind','title','parentId']<>'{}'::jsonb OR
+         jsonb_typeof(p_change->'title') IS DISTINCT FROM 'string' OR p_change->>'title' !~ '[^[:space:]]' OR
+         jsonb_typeof(p_change->'parentId') IS DISTINCT FROM 'string' OR nullif(p_change->>'parentId','') IS NULL))
+     OR (kind='reparent' AND (p_change-ARRAY['kind','parentId']<>'{}'::jsonb OR
+         coalesce(jsonb_typeof(p_change->'parentId'),'missing') NOT IN ('string','null') OR p_change->>'parentId'=''))
+     OR (kind IN ('archive','restore','nextRun','scheduledRun') AND p_change-'kind'<>'{}'::jsonb)
+     OR (kind IN ('repeat','weeklySchedule') AND (p_change-ARRAY['kind','value']<>'{}'::jsonb OR
+          jsonb_typeof(p_change->'value') IS DISTINCT FROM 'boolean')) THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+  END IF;
+  -- Serialize against maintenance. Enrollment changes in this fixture are
+  -- admin-only and performed under an exclusive entry-table lock.
+  -- A zero-row UPDATE takes the required table lock using only the
+  -- granted timestamp column privilege (LOCK TABLE would require broader
+  -- table-level privileges). It cannot touch any entry or fire row triggers.
+  UPDATE public.weekly_focus_entries SET updated_at=updated_at WHERE false;
+  SELECT n.epoch INTO enrolled_epoch FROM wf_revision_private.enrollment n
+    WHERE n.user_id=actor AND n.board_id=p_board;
+  IF NOT FOUND OR enrolled_epoch IS DISTINCT FROM p_epoch THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+  END IF;
+  PERFORM wf_revision_private.lock_board(actor,p_board);
+  SELECT * INTO entry FROM public.weekly_focus_entries e
+    WHERE e.user_id=actor AND e.board_id=p_board AND e.item_key=p_item FOR UPDATE;
+  IF NOT FOUND THEN RETURN QUERY SELECT 'missing'::text,NULL::bigint; RETURN; END IF;
+  SELECT * INTO saved FROM wf_revision_private.receipts r WHERE r.user_id=actor
+    AND r.board_id=p_board AND r.epoch=p_epoch AND r.item_key=receipt_key AND r.operation=p_operation;
+  IF FOUND THEN
+    IF saved.intent=intent THEN RETURN QUERY SELECT 'replayed'::text,saved.applied_revision;
+    ELSE RETURN QUERY SELECT 'id-reused'::text,entry.revision; END IF;
+    RETURN;
+  END IF;
+  IF entry.revision<>p_base THEN RETURN QUERY SELECT 'conflict'::text,entry.revision; RETURN; END IF;
+  IF NOT EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=actor AND i.board_id=p_board)
+     OR wf_revision_private.unsupported(actor,p_board) OR entry.removed OR EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=actor
+      AND i.board_id=p_board AND (NOT i.created OR i.closed OR i.revision>=9007199254740991)) THEN
+    RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+  END IF;
+  tasks := entry.payload->'subtasks';
+  IF kind='add' AND (tasks IS NULL OR tasks='null'::jsonb) THEN tasks:='[]'::jsonb; END IF;
+  IF jsonb_typeof(entry.payload) IS DISTINCT FROM 'object'
+     OR coalesce(entry.payload->'taskSchemaVersion','1'::jsonb) <> '1'::jsonb
+     OR coalesce(entry.payload->'repeatChecklist','false'::jsonb) NOT IN ('true'::jsonb,'false'::jsonb)
+     OR (NOT p_advanced AND (coalesce(entry.payload->'repeatChecklist','false'::jsonb)<>'false'::jsonb OR entry.payload->>'nextWeeklyRun' IS NOT NULL))
+     OR (p_advanced AND entry.payload->>'nextWeeklyRun' IS NOT NULL AND
+        (entry.payload->'repeatChecklist' IS DISTINCT FROM 'true'::jsonb OR
+         jsonb_typeof(entry.payload->'nextWeeklyRun') IS DISTINCT FROM 'number' OR
+         entry.payload->>'nextWeeklyRun' !~ '^[1-9][0-9]{0,15}$' OR
+         entry.payload->'nextWeeklyRun' > '9007199254740991'::jsonb))
+     OR (p_advanced AND entry.payload ? 'checklistRuns' AND jsonb_typeof(entry.payload->'checklistRuns') IS DISTINCT FROM 'array')
+     OR jsonb_typeof(tasks) IS DISTINCT FROM 'array' THEN
+    RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+  END IF;
+  IF EXISTS(SELECT FROM jsonb_array_elements(tasks) n
+    WHERE jsonb_typeof(n) IS DISTINCT FROM 'object'
+       OR jsonb_typeof(n->'id') IS DISTINCT FROM 'string' OR nullif(n->>'id','') IS NULL
+       OR jsonb_typeof(n->'done') IS DISTINCT FROM 'boolean'
+       OR n->>'occurrenceId' IS NOT NULL
+       OR (NOT p_advanced AND (n->>'parentId' IS NOT NULL OR
+           coalesce(n->'archived','false'::jsonb) NOT IN ('false'::jsonb,'null'::jsonb)))
+       OR (p_advanced AND (n->>'src' IS NOT NULL OR
+           (n->>'parentId' IS NOT NULL AND (jsonb_typeof(n->'parentId')<>'string' OR n->>'parentId'='')) OR
+           coalesce(n->'archived','false'::jsonb) NOT IN ('true'::jsonb,'false'::jsonb,'null'::jsonb)))
+       OR coalesce(n->'del','false'::jsonb) NOT IN ('true'::jsonb,'false'::jsonb,'null'::jsonb)
+       OR (n->>'u' IS NOT NULL AND (jsonb_typeof(n->'u') <> 'number' OR n->>'u' !~ '^[0-9]{1,16}$')))
+     OR EXISTS(SELECT FROM jsonb_array_elements(tasks) n GROUP BY n->>'id' HAVING count(*)<>1) THEN
+    RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+  END IF;
+  IF p_advanced AND (SELECT count(*) FROM wf_revision_private.task_nodes(tasks))<>jsonb_array_length(tasks) THEN
+    RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+  END IF;
+  SELECT coalesce(max((n->>'u')::bigint),0) INTO latest FROM jsonb_array_elements(tasks) n;
+  IF latest>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN; END IF;
+  stamp := greatest(latest+1,wall_clock);
+  IF p_advanced AND kind IN ('repeat','weeklySchedule','nextRun','scheduledRun') THEN
+    IF kind='repeat' THEN
+      IF p_change->'value'='true'::jsonb AND NOT EXISTS(SELECT FROM wf_revision_private.task_nodes(tasks) WHERE active AND leaf) THEN
+        RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+      END IF;
+      entry.payload:=entry.payload||jsonb_build_object('repeatChecklist',p_change->'value');
+      IF p_change->'value'='false'::jsonb THEN entry.payload:=entry.payload-'nextWeeklyRun'; END IF;
+    ELSIF entry.payload->'repeatChecklist' IS DISTINCT FROM 'true'::jsonb THEN
+      RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+    ELSIF kind='weeklySchedule' THEN
+      IF p_change->'value'='true'::jsonb THEN
+        IF NOT EXISTS(SELECT FROM wf_revision_private.task_nodes(tasks) WHERE active AND leaf) THEN
+          RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+        END IF;
+        IF entry.payload->>'nextWeeklyRun' IS NULL THEN
+          entry.payload:=entry.payload||jsonb_build_object('nextWeeklyRun',next_monday);
+        END IF;
+      ELSE entry.payload:=entry.payload-'nextWeeklyRun'; END IF;
+    ELSE
+      IF kind='scheduledRun' AND (entry.payload->>'nextWeeklyRun' IS NULL OR
+         entry.payload->'nextWeeklyRun'>to_jsonb(wall_clock)) THEN
+        RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+      END IF;
+      history:=coalesce(entry.payload->'checklistRuns','[]'::jsonb);
+      SELECT jsonb_agg(CASE WHEN active THEN node||jsonb_build_object('done',false,'u',stamp)
+                            ELSE node END ORDER BY ord),
+        jsonb_agg(jsonb_build_object('id',id,'text',node->>'t') ORDER BY ord) FILTER(WHERE active AND leaf)
+      INTO next_tasks,finished FROM wf_revision_private.task_nodes(tasks)
+      HAVING bool_and(node @> '{"done":true}') FILTER(WHERE active);
+      IF finished IS NULL THEN RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN; END IF;
+      tasks:=next_tasks;
+      entry.payload:=entry.payload||jsonb_build_object('checklistRuns',history||jsonb_build_array(
+        jsonb_build_object('id',p_operation::text,'closedAt',wall_clock,'revision',p_base,'completedTasks',finished)
+        || CASE WHEN kind='scheduledRun' THEN jsonb_build_object('scheduledFor',entry.payload->'nextWeeklyRun')
+                ELSE '{}'::jsonb END));
+      IF entry.payload->>'nextWeeklyRun' IS NOT NULL THEN
+        entry.payload:=entry.payload||jsonb_build_object('nextWeeklyRun',next_monday);
+      END IF;
+    END IF;
+  ELSIF kind='reorder' THEN
+    order_ids:=p_change->'ids';
+    -- Require every identity, including tombstones; no shared-source reorder.
+    IF jsonb_array_length(order_ids)<>jsonb_array_length(tasks)
+       OR EXISTS(SELECT FROM jsonb_array_elements(order_ids) id WHERE jsonb_typeof(id)<>'string')
+       OR EXISTS(SELECT FROM jsonb_array_elements(order_ids) id GROUP BY id HAVING count(*)<>1)
+       OR EXISTS(SELECT FROM jsonb_array_elements(tasks) n WHERE n->>'src' IS NOT NULL
+          OR NOT (order_ids ? (n->>'id'))) THEN
+      RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+    END IF;
+    SELECT coalesce(jsonb_agg(n ORDER BY i.ord),'[]'::jsonb) INTO tasks
+      FROM jsonb_array_elements_text(order_ids) WITH ORDINALITY i(id,ord)
+      JOIN jsonb_array_elements(tasks) n ON n->>'id'=i.id;
+  ELSE
+    SELECT n,(ord-1)::integer INTO target,idx FROM jsonb_array_elements(tasks)
+      WITH ORDINALITY AS t(n,ord) WHERE n->>'id'=p_sub;
+    IF kind IN ('add','addChild') THEN
+      IF FOUND THEN RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN; END IF;
+      parent:=p_change->>'parentId';
+      IF kind='addChild' AND NOT EXISTS(SELECT FROM wf_revision_private.task_nodes(tasks) WHERE id=parent AND active) THEN
+        RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+      END IF;
+      tasks:=tasks || jsonb_build_array(jsonb_build_object('id',p_sub,'t',p_change->>'title','done',false,'u',stamp)
+        || CASE WHEN kind='addChild' THEN jsonb_build_object('parentId',parent) ELSE '{}'::jsonb END);
+    ELSE
+      IF NOT FOUND OR target @> '{"del":true}' OR target->>'src' IS NOT NULL THEN
+        RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+      END IF;
+      IF p_advanced THEN
+        IF kind='restore' THEN
+          IF NOT target @> '{"archived":true}' OR (target->>'parentId' IS NOT NULL AND
+            NOT EXISTS(SELECT FROM wf_revision_private.task_nodes(tasks) WHERE id=target->>'parentId' AND active)) THEN
+            RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+          END IF;
+        ELSIF NOT EXISTS(SELECT FROM wf_revision_private.task_nodes(tasks) WHERE id=p_sub AND active) THEN
+          RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+        END IF;
+        IF kind='done' AND p_change->'value'='true'::jsonb AND EXISTS(
+          SELECT FROM wf_revision_private.task_nodes(tasks) WHERE active AND id<>p_sub AND p_sub=ANY(path)
+            AND NOT node @> '{"done":true}') THEN
+          RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+        END IF;
+        IF kind='reparent' AND p_change->>'parentId' IS NOT NULL AND NOT EXISTS(
+          SELECT FROM wf_revision_private.task_nodes(tasks) WHERE id=p_change->>'parentId' AND active AND NOT p_sub=ANY(path)) THEN
+          RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+        END IF;
+      END IF;
+      changed:=target;
+      CASE kind
+        WHEN 'archive' THEN changed:=target||'{"archived":true}'::jsonb;
+        WHEN 'restore' THEN changed:=target||'{"archived":false}'::jsonb;
+        WHEN 'reparent' THEN changed:=target||jsonb_build_object('parentId',p_change->'parentId');
+        WHEN 'done' THEN changed:=target || jsonb_build_object('done',p_change->'value');
+        WHEN 'remove' THEN changed:=target || '{"del":true}'::jsonb;
+        WHEN 'park' THEN
+          IF NOT target @> '{"lat":true}' THEN changed:=target || jsonb_build_object('lat',true,'latAt',stamp); END IF;
+        WHEN 'unpark' THEN changed:=target || '{"lat":false,"latAt":0,"rv":""}'::jsonb;
+        WHEN 'edit' THEN
+          fields:=p_change->'fields';
+          FOR field_name,val IN SELECT key,value FROM jsonb_each(fields) LOOP
+            v:=fields->>field_name;
+            IF field_name IN ('t','when','md','loc','rv') THEN
+              IF jsonb_typeof(val) IS DISTINCT FROM 'string' OR
+                 (field_name='t' AND v !~ '[^[:space:]]') OR
+                 (field_name='md' AND v NOT IN ('b','p','o')) THEN
+                RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+              END IF;
+              IF field_name IN ('when','rv') AND v<>'' THEN
+                IF v !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}(T([01][0-9]|2[0-3]):[0-5][0-9])?$'
+                   OR (field_name='rv' AND length(v)<>10) THEN
+                  RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+                END IF;
+                BEGIN PERFORM v::timestamp;
+                EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN
+                  RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+                END;
+              END IF;
+            ELSIF field_name IN ('urg','dl') THEN
+              IF jsonb_typeof(val) IS DISTINCT FROM 'boolean' THEN
+                RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+              END IF;
+            ELSIF field_name='tag' THEN
+              IF val<>'null'::jsonb AND (jsonb_typeof(val)<>'string' OR v NOT IN ('','ca','cd','cw','td')) THEN
+                RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+              END IF;
+            ELSIF field_name='ctx' THEN
+              IF jsonb_typeof(val) IS DISTINCT FROM 'array' THEN
+                RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+              END IF;
+              IF EXISTS(SELECT FROM jsonb_array_elements(val) c
+                   WHERE jsonb_typeof(c)<>'string' OR c#>>'{}' !~ '[^[:space:]]')
+                 OR EXISTS(SELECT FROM jsonb_array_elements(val) c GROUP BY c HAVING count(*)<>1) THEN
+                RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+              END IF;
+            ELSE
+              -- Identity, source, history, completion and clock are not editable fields.
+              RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+            END IF;
+          END LOOP;
+          changed:=target || fields;
+          IF ((fields ? 'when' OR fields ? 'dl') AND changed @> '{"dl":true}'
+               AND coalesce(changed->>'when','')='')
+             OR (fields ? 'rv' AND coalesce(changed->>'rv','')<>'' AND NOT changed @> '{"lat":true}') THEN
+            RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+          END IF;
+      END CASE;
+      IF changed IS DISTINCT FROM target THEN
+        tasks:=jsonb_set(tasks,ARRAY[idx::text],changed || jsonb_build_object('u',stamp));
+      END IF;
+    END IF;
+  END IF;
+  -- Reuse TaskEngine's invariant: any active unfinished descendant
+  -- reopens its active ancestors; never automatically complete a wrapper.
+  IF p_advanced THEN
+    IF (SELECT count(*) FROM wf_revision_private.task_nodes(tasks))<>jsonb_array_length(tasks) THEN
+      RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+    END IF;
+    WITH nodes AS (SELECT * FROM wf_revision_private.task_nodes(tasks)),
+    reopen AS (SELECT DISTINCT unnest(path) AS ancestor FROM nodes WHERE active AND NOT node @> '{"done":true}')
+    SELECT coalesce(jsonb_agg(CASE WHEN n.active AND n.node @> '{"done":true}' AND r.ancestor IS NOT NULL
+      THEN n.node||jsonb_build_object('done',false,'u',stamp) ELSE n.node END ORDER BY n.ord),'[]'::jsonb)
+    INTO tasks FROM nodes n LEFT JOIN reopen r ON r.ancestor=n.id;
+  END IF;
+  UPDATE public.weekly_focus_entries e SET payload=jsonb_set(entry.payload,'{subtasks}',tasks),
+    updated_at=statement_timestamp() WHERE e.user_id=actor AND e.board_id=p_board
+    AND e.item_key=p_item RETURNING e.revision INTO next_version;
+  IF next_version IS DISTINCT FROM p_base+1 THEN RAISE EXCEPTION 'Revision not confirmed'; END IF;
+  -- A registered board revision covers every constituent checklist edit.
+  -- This makes a reviewed closure stale after any competing task mutation.
+  UPDATE wf_revision_private.inventory i SET revision=i.revision+1
+    WHERE i.user_id=actor AND i.board_id=p_board;
+  INSERT INTO wf_revision_private.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision)
+    VALUES(actor,p_board,p_epoch,receipt_key,p_operation,intent,next_version);
+  RETURN QUERY SELECT 'applied'::text,next_version;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.apply_flat_change(text,text,uuid,uuid,bigint,text,jsonb,text,boolean) FROM PUBLIC;
+ALTER FUNCTION wf_revision_private.apply_flat_change(text,text,uuid,uuid,bigint,text,jsonb,text,boolean) OWNER TO wf_revision_writer;
+
+-- The old completion signature and receipt representation are preserved.
+CREATE FUNCTION wf_revision_private.complete(p_board text,p_item text,p_epoch uuid,
+  p_operation uuid,p_base bigint,p_sub text,p_done boolean)
+RETURNS TABLE(status text,version bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+  SELECT * FROM wf_revision_private.apply_flat_change(p_board,p_item,p_epoch,p_operation,
+    p_base,p_sub,jsonb_build_object('kind','done','value',p_done))
+$$;
+CREATE FUNCTION wf_revision_private.edit_task(p_board text,p_item text,p_epoch uuid,
+  p_operation uuid,p_base bigint,p_sub text,p_change jsonb)
+RETURNS TABLE(status text,version bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+  IF p_change->>'kind'='done' THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+  END IF;
+  RETURN QUERY SELECT * FROM wf_revision_private.apply_flat_change(p_board,p_item,p_epoch,p_operation,
+    p_base,p_sub,p_change);
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.complete(text,text,uuid,uuid,bigint,text,boolean),
+  wf_revision_private.edit_task(text,text,uuid,uuid,bigint,text,jsonb) FROM PUBLIC;
+ALTER FUNCTION wf_revision_private.complete(text,text,uuid,uuid,bigint,text,boolean) OWNER TO wf_revision_writer;
+ALTER FUNCTION wf_revision_private.edit_task(text,text,uuid,uuid,bigint,text,jsonb) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION wf_revision_private.complete(text,text,uuid,uuid,bigint,text,boolean),
+  wf_revision_private.edit_task(text,text,uuid,uuid,bigint,text,jsonb) TO wf_revision_writer;
+
+-- Explicit opt-in. Roadmap and legacy flat endpoints cannot select this path.
+CREATE FUNCTION wf_revision_private.edit_advanced(p_board text,p_item text,p_epoch uuid,
+  p_operation uuid,p_base bigint,p_sub text,p_change jsonb)
+RETURNS TABLE(status text,version bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+  SELECT * FROM wf_revision_private.apply_flat_change(p_board,p_item,p_epoch,p_operation,
+    p_base,p_sub,p_change,NULL,true)
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.edit_advanced(text,text,uuid,uuid,bigint,text,jsonb) FROM PUBLIC;
+ALTER FUNCTION wf_revision_private.edit_advanced(text,text,uuid,uuid,bigint,text,jsonb) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION wf_revision_private.edit_advanced(text,text,uuid,uuid,bigint,text,jsonb) TO wf_revision_writer;
+
+-- A2B-7: install only in the disposable activation fixture.
+-- Reuse the exact account, board, epoch and writer boundary. The board
+-- revision covers both inventory and every entry mutation on this scope.
+CREATE FUNCTION wf_revision_private.read_lifecycle(p_board text)
+RETURNS TABLE(epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+  SELECT n.epoch,i.revision,jsonb_build_object('created',i.created,'closed',i.closed,
+    'projects',i.projects,'entries',coalesce((SELECT jsonb_object_agg(e.item_key,
+      jsonb_build_object('revision',e.revision,'removed',e.removed,'payload',e.payload))
+      FROM public.weekly_focus_entries e WHERE e.user_id=i.user_id AND e.board_id=i.board_id
+        AND e.item_key ~ '^(app|study|office):.+'),'{}'::jsonb),
+    'unsupported',wf_revision_private.unsupported(i.user_id,i.board_id))
+  FROM wf_revision_private.inventory i JOIN wf_revision_private.enrollment n USING(user_id,board_id)
+  WHERE i.user_id=wf_revision_private.subject() AND i.board_id=p_board
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.read_lifecycle(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION wf_revision_private.read_lifecycle(text) TO wf_revision_writer;
+
+CREATE FUNCTION wf_revision_private.change_lifecycle(p_board text,p_epoch uuid,p_operation uuid,
+  p_base bigint,p_change jsonb)
+RETURNS TABLE(status text,version bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE
+  actor uuid := wf_revision_private.subject();
+  b wf_revision_private.inventory%ROWTYPE;
+  e public.weekly_focus_entries%ROWTYPE;
+  saved wf_revision_private.receipts%ROWTYPE;
+  kind text := p_change->>'kind';
+  item text := p_change->>'item';
+  fields jsonb; k text; v jsonb; next_version bigint;
+  intent jsonb := jsonb_build_array('lifecycle-v1',p_base,p_change);
+BEGIN
+  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
+    OR p_base IS NULL OR p_base NOT BETWEEN 0 AND 9007199254740990
+    OR jsonb_typeof(p_change) IS DISTINCT FROM 'object' OR kind IS NULL THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+  END IF;
+  -- Coordinate with the same maintenance lock as the flat writer.
+  UPDATE public.weekly_focus_entries SET updated_at=updated_at WHERE false;
+  IF NOT EXISTS(SELECT FROM wf_revision_private.enrollment n WHERE n.user_id=actor
+    AND n.board_id=p_board AND n.epoch=p_epoch) THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+  END IF;
+  PERFORM wf_revision_private.lock_board(actor,p_board);
+  SELECT * INTO b FROM wf_revision_private.inventory i WHERE i.user_id=actor AND i.board_id=p_board FOR UPDATE;
+  IF NOT FOUND THEN RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN; END IF;
+  SELECT * INTO saved FROM wf_revision_private.receipts x WHERE x.user_id=actor AND x.board_id=p_board
+    AND x.epoch=p_epoch AND x.item_key='__lifecycle' AND x.operation=p_operation;
+  IF FOUND THEN
+    IF saved.intent=intent THEN RETURN QUERY SELECT 'replayed'::text,saved.applied_revision;
+    ELSE RETURN QUERY SELECT 'id-reused'::text,b.revision; END IF;
+    RETURN;
+  END IF;
+  IF b.revision<>p_base THEN RETURN QUERY SELECT 'conflict'::text,b.revision; RETURN; END IF;
+  IF b.closed OR wf_revision_private.unsupported(actor,p_board) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+  -- Never accept a partial or ambiguous inventory. A closed board cannot
+  -- be recreated and deleted identities cannot be recycled.
+  IF EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+      AND x.item_key ~ '^(app|study|office):.+' AND NOT (b.projects ? x.item_key))
+     OR EXISTS(SELECT FROM jsonb_object_keys(b.projects) id
+       WHERE NOT EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor
+           AND x.board_id=p_board AND x.item_key=id)) THEN
+    RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+  END IF;
+  IF kind='create_board' THEN
+    IF p_change-'kind'<>'{}'::jsonb OR b.created OR b.projects<>'{}'::jsonb OR
+       EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board) THEN
+      RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+    END IF;
+    b.created:=true;
+  ELSIF NOT b.created THEN
+    RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+  ELSIF kind='close_board' THEN
+    -- The non-project writers (Roadmap/CC, board meta, etc.) have not yet
+    -- been integrated. Never pretend closure succeeded if they exist.
+    IF p_change-'kind'<>'{}'::jsonb OR EXISTS(SELECT FROM public.weekly_focus_entries x
+      WHERE x.user_id=actor AND x.board_id=p_board AND (x.item_key !~ '^(app|study|office):.+'
+         OR x.revision>=9007199254740991)) THEN
+      RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+    END IF;
+    UPDATE public.weekly_focus_entries x SET removed=true,updated_at=statement_timestamp()
+      WHERE x.user_id=actor AND x.board_id=p_board AND NOT x.removed;
+    b.closed:=true;
+  ELSE
+    IF jsonb_typeof(p_change->'item') IS DISTINCT FROM 'string' OR item !~ '^(app|study|office):.+' THEN
+      RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+    END IF;
+    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+      AND x.item_key=item FOR UPDATE;
+    IF kind='create_project' THEN
+      IF FOUND OR b.projects ? item OR p_change-ARRAY['kind','item','name','group']<>'{}'::jsonb OR
+         jsonb_typeof(p_change->'name') IS DISTINCT FROM 'string' OR
+         jsonb_typeof(p_change->'group') IS DISTINCT FROM 'string' OR
+         p_change->>'name' !~ '[^[:space:]]' OR p_change->>'group' !~ '[^[:space:]]' THEN
+        RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+      END IF;
+      b.projects:=b.projects||jsonb_build_object(item,jsonb_build_object('id',item,
+        'name',p_change->>'name','group',p_change->>'group'));
+      INSERT INTO public.weekly_focus_entries(user_id,board_id,item_key,payload,updated_at)
+        VALUES(actor,p_board,item,'{"active":true,"subtasks":[]}'::jsonb,statement_timestamp());
+    ELSE
+      IF NOT FOUND OR NOT (b.projects ? item) THEN
+        RETURN QUERY SELECT 'missing'::text,NULL::bigint; RETURN;
+      END IF;
+      IF jsonb_typeof(p_change->'entryBase') IS DISTINCT FROM 'number' OR
+         (p_change->>'entryBase') !~ '^[0-9]{1,16}$' OR
+         (p_change->>'entryBase')::numeric<>e.revision OR e.revision>=9007199254740991 THEN
+        RETURN QUERY SELECT 'conflict'::text,b.revision; RETURN;
+      END IF;
+      IF kind IN ('remove_project','restore_project') THEN
+        IF p_change-ARRAY['kind','item','entryBase']<>'{}'::jsonb OR e.removed=(kind='remove_project') THEN
+          RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+        END IF;
+        UPDATE public.weekly_focus_entries x SET removed=(kind='remove_project'),updated_at=statement_timestamp()
+          WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=item;
+      ELSIF kind IN ('edit_project','edit_entry') THEN
+        fields:=p_change->'fields';
+        IF e.removed OR p_change-ARRAY['kind','item','entryBase','fields']<>'{}'::jsonb OR
+           jsonb_typeof(fields) IS DISTINCT FROM 'object' OR fields='{}'::jsonb THEN
+          RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+        END IF;
+        FOR k,v IN SELECT key,value FROM jsonb_each(fields) LOOP
+          IF kind='edit_project' THEN
+            IF k NOT IN ('name','group') OR jsonb_typeof(v)<>'string' OR v#>>'{}' !~ '[^[:space:]]' THEN
+              RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+            END IF;
+          ELSIF NOT ((k IN ('objective','notes') AND jsonb_typeof(v)='string') OR
+              (k IN ('active','arch','upd') AND jsonb_typeof(v)='boolean') OR
+              (k='pri' AND v IN ('"H"'::jsonb,'"M"'::jsonb,'"L"'::jsonb,'null'::jsonb))) THEN
+            RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+          END IF;
+        END LOOP;
+        IF kind='edit_project' THEN
+          b.projects:=jsonb_set(b.projects,ARRAY[item],(b.projects->item)||fields);
+        END IF;
+        -- Even a project-name change advances the matching entry revision;
+        -- preserve every existing payload field, task, history and source.
+        UPDATE public.weekly_focus_entries x SET payload=CASE WHEN kind='edit_entry' THEN e.payload||fields
+          ELSE e.payload END,updated_at=statement_timestamp()
+          WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=item;
+      ELSE
+        RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+      END IF;
+    END IF;
+  END IF;
+  UPDATE wf_revision_private.inventory i SET revision=i.revision+1,projects=b.projects,created=b.created,closed=b.closed
+    WHERE i.user_id=actor AND i.board_id=p_board RETURNING i.revision INTO next_version;
+  IF next_version IS DISTINCT FROM p_base+1 THEN RAISE EXCEPTION 'Lifecycle revision not confirmed'; END IF;
+  INSERT INTO wf_revision_private.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision) VALUES(actor,p_board,p_epoch,'__lifecycle',p_operation,intent,next_version);
+  RETURN QUERY SELECT 'applied'::text,next_version;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.change_lifecycle(text,uuid,uuid,bigint,jsonb) FROM PUBLIC;
+ALTER FUNCTION wf_revision_private.change_lifecycle(text,uuid,uuid,bigint,jsonb) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION wf_revision_private.change_lifecycle(text,uuid,uuid,bigint,jsonb) TO wf_revision_writer;
+
+-- A2B-10 read-only mount admission. No enrollment RPC, grants to CC,
+-- or caller-supplied owner. Only existing registered fixture boards qualify.
+CREATE FUNCTION wf_revision_private.read_mount(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,protocol integer)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT n.user_id,n.board_id,n.epoch,1
+ FROM wf_revision_private.enrollment n JOIN wf_revision_private.inventory i USING(user_id,board_id)
+ WHERE n.user_id=wf_revision_private.subject() AND n.board_id=p_board
+$$;
+CREATE FUNCTION wf_revision_private.list_mount_boards()
+RETURNS TABLE(board_id text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT n.board_id FROM wf_revision_private.enrollment n
+ JOIN wf_revision_private.inventory i USING(user_id,board_id)
+ WHERE n.user_id=wf_revision_private.subject() ORDER BY n.board_id
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.read_mount(text),wf_revision_private.list_mount_boards() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION wf_revision_private.read_mount(text),wf_revision_private.list_mount_boards() TO wf_revision_writer;
+
+CREATE TABLE wf_revision_private.roadmap_requests (
+  user_id uuid NOT NULL,board_id text NOT NULL,epoch uuid NOT NULL,seq text NOT NULL CHECK(seq ~ '^[1-9][0-9]{0,18}$'),
+  item_key text NOT NULL CHECK(item_key ~ '^(app|study|office):.+'),sub_id text NOT NULL CHECK(sub_id<>''),
+  base bigint NOT NULL CHECK(base BETWEEN 1 AND 9007199254740990),
+  kind text NOT NULL CHECK(kind IN ('task.done','task.skipped')),
+  operation uuid NOT NULL DEFAULT gen_random_uuid(),
+  PRIMARY KEY(user_id,board_id,epoch,seq)
+);
+ALTER TABLE wf_revision_private.roadmap_requests ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_roadmap_requests ON wf_revision_private.roadmap_requests FOR SELECT TO wf_revision_writer
+  USING(user_id=wf_revision_private.subject());
+GRANT SELECT ON wf_revision_private.roadmap_requests TO wf_revision_writer;
+
+CREATE FUNCTION wf_revision_private.apply_roadmap(p_board text,p_epoch uuid,p_seq text,
+  p_item text,p_sub text,p_base bigint,p_kind text)
+RETURNS TABLE(status text,version bigint,at timestamptz)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE
+  actor uuid:=wf_revision_private.subject();
+  req wf_revision_private.roadmap_requests%ROWTYPE;
+  outcome record;
+  committed_at timestamptz;
+BEGIN
+  IF session_user<>'authenticator' OR actor IS NULL OR p_epoch IS NULL OR
+     nullif(p_board,'') IS NULL OR p_seq IS NULL OR p_seq !~ '^[1-9][0-9]{0,18}$'
+     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990 THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint,NULL::timestamptz; RETURN;
+  END IF;
+  SELECT * INTO req FROM wf_revision_private.roadmap_requests r WHERE r.user_id=actor AND
+    r.board_id=p_board AND r.epoch=p_epoch AND r.seq=p_seq;
+  IF NOT FOUND OR (req.item_key,req.sub_id,req.base,req.kind) IS DISTINCT FROM
+     (p_item,p_sub,p_base,p_kind) THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint,NULL::timestamptz; RETURN;
+  END IF;
+  SELECT * INTO outcome FROM wf_revision_private.apply_flat_change(p_board,p_item,p_epoch,req.operation,p_base,p_sub,
+    CASE p_kind WHEN 'task.done' THEN '{"kind":"done","value":true}'::jsonb
+      ELSE '{"kind":"park"}'::jsonb END,p_seq);
+  IF outcome.status IN ('applied','replayed') THEN
+    SELECT r.applied_at INTO committed_at FROM wf_revision_private.receipts r WHERE r.user_id=actor
+      AND r.board_id=p_board AND r.epoch=p_epoch AND r.item_key='__rm:'||p_seq AND r.operation=req.operation;
+    IF committed_at IS NULL THEN RAISE EXCEPTION 'Roadmap receipt missing'; END IF;
+  END IF;
+  RETURN QUERY SELECT outcome.status,outcome.version,committed_at;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.apply_roadmap(text,uuid,text,text,text,bigint,text) FROM PUBLIC;
+ALTER FUNCTION wf_revision_private.apply_roadmap(text,uuid,text,text,text,bigint,text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION wf_revision_private.apply_roadmap(text,uuid,text,text,text,bigint,text) TO wf_revision_writer;
+
+
+CREATE FUNCTION public.wf_rev_read_mount(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,protocol integer) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.read_mount(p_board)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_mount(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_mount(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_mount(text) TO authenticated;
+CREATE FUNCTION public.wf_rev_list_mount_boards()
+RETURNS TABLE(board_id text) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.list_mount_boards()
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_list_mount_boards() FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_list_mount_boards() OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_list_mount_boards() TO authenticated;
+CREATE FUNCTION public.wf_rev_read_lifecycle(p_board text)
+RETURNS TABLE(epoch uuid,revision bigint,payload jsonb) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.read_lifecycle(p_board)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_lifecycle(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_lifecycle(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_lifecycle(text) TO authenticated;
+CREATE FUNCTION public.wf_rev_read_entry(p_board text,p_item text)
+RETURNS TABLE(epoch uuid,revision bigint,payload jsonb) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.read_entry(p_board,p_item)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_entry(text,text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_entry(text,text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_entry(text,text) TO authenticated;
+CREATE FUNCTION public.wf_rev_complete(p_board text,p_item text,p_epoch uuid,p_operation uuid,p_base bigint,p_sub text,p_done boolean)
+RETURNS TABLE(status text,version bigint) LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.complete(p_board,p_item,p_epoch,p_operation,p_base,p_sub,p_done)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_complete(text,text,uuid,uuid,bigint,text,boolean) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_complete(text,text,uuid,uuid,bigint,text,boolean) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_complete(text,text,uuid,uuid,bigint,text,boolean) TO authenticated;
+CREATE FUNCTION public.wf_rev_edit_task(p_board text,p_item text,p_epoch uuid,p_operation uuid,p_base bigint,p_sub text,p_change jsonb)
+RETURNS TABLE(status text,version bigint) LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.edit_task(p_board,p_item,p_epoch,p_operation,p_base,p_sub,p_change)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_edit_task(text,text,uuid,uuid,bigint,text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_edit_task(text,text,uuid,uuid,bigint,text,jsonb) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_edit_task(text,text,uuid,uuid,bigint,text,jsonb) TO authenticated;
+CREATE FUNCTION public.wf_rev_edit_advanced(p_board text,p_item text,p_epoch uuid,p_operation uuid,p_base bigint,p_sub text,p_change jsonb)
+RETURNS TABLE(status text,version bigint) LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.edit_advanced(p_board,p_item,p_epoch,p_operation,p_base,p_sub,p_change)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_edit_advanced(text,text,uuid,uuid,bigint,text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_edit_advanced(text,text,uuid,uuid,bigint,text,jsonb) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_edit_advanced(text,text,uuid,uuid,bigint,text,jsonb) TO authenticated;
+CREATE FUNCTION public.wf_rev_change_lifecycle(p_board text,p_epoch uuid,p_operation uuid,p_base bigint,p_change jsonb)
+RETURNS TABLE(status text,version bigint) LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.change_lifecycle(p_board,p_epoch,p_operation,p_base,p_change)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_change_lifecycle(text,uuid,uuid,bigint,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_change_lifecycle(text,uuid,uuid,bigint,jsonb) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_change_lifecycle(text,uuid,uuid,bigint,jsonb) TO authenticated;
+CREATE FUNCTION public.wf_rev_apply_roadmap(p_board text,p_epoch uuid,p_seq text,p_item text,p_sub text,p_base bigint,p_kind text)
+RETURNS TABLE(status text,version bigint,at timestamptz) LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.apply_roadmap(p_board,p_epoch,p_seq,p_item,p_sub,p_base,p_kind)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_apply_roadmap(text,uuid,text,text,text,bigint,text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_apply_roadmap(text,uuid,text,text,text,bigint,text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_apply_roadmap(text,uuid,text,text,text,bigint,text) TO authenticated;
+
+-- No trusted CC credential, live inbox population, or enrollment entrypoint.
+-- Remove platform-added default API privileges before commit.
+REVOKE ALL ON ALL TABLES IN SCHEMA wf_revision_private FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA wf_revision_private FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.enrolled(uuid,text) TO authenticated,service_role;
+REVOKE CREATE ON SCHEMA public,wf_revision_private FROM wf_revision_writer;
+DO $verify$
+BEGIN
+ IF EXISTS(SELECT FROM wf_revision_private.enrollment) OR EXISTS(SELECT FROM wf_revision_private.inventory)
+    OR EXISTS(SELECT FROM wf_revision_private.receipts) OR EXISTS(SELECT FROM wf_revision_private.roadmap_requests) THEN
+   RAISE EXCEPTION 'Initial installation must be empty';
+ END IF;
+ IF pg_has_role('authenticated','wf_revision_writer','MEMBER') OR pg_has_role('anon','wf_revision_writer','MEMBER')
+    OR pg_has_role('authenticator','wf_revision_writer','MEMBER') OR pg_has_role('service_role','wf_revision_writer','MEMBER') THEN
+   RAISE EXCEPTION 'Writer role membership is unsafe';
+ END IF;
+END $verify$;
+COMMIT;

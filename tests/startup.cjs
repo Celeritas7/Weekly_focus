@@ -135,6 +135,17 @@ test('offline installation requires only same-origin files, including the pinned
     caches:{open:async()=>({addAll:async xs=>{assert(xs.every(x=>x.startsWith('./')));assets.push(...xs)}})}};
   vm.createContext(ctx);vm.runInContext(source,ctx);let done;listeners.install({waitUntil:p=>done=p});await done;
   assert(skipped);assert(assets.includes('./js/vendor/supabase-2.119.0.js'));
+  // Follow the actual dependency graph; every dormant module must be in
+  // the exact offline install manifest rather than a network-only import.
+  const seen=new Set();
+  function requireCached(path){
+    if(seen.has(path))return;
+    seen.add(path);assert(assets.includes('./'+path),path+' is absent from the offline shell');
+    const source=fs.readFileSync(path,'utf8');
+    for(const m of source.matchAll(/import\s+[^;]+?from\s+["']\.\/([^"']+)["']/g))
+      requireCached('js/'+m[1]);
+  }
+  requireCached('js/wf-revision-mount.mjs');assert.equal(seen.size,7);
 });
 
 test('late optional broadcaster waits for an owner, starts once and cannot abort sign-in',()=>{

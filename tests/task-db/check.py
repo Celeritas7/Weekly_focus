@@ -109,6 +109,8 @@ def check(port, pwd):
                     while True: time.sleep(1)
                 except KeyboardInterrupt:
                     pass
+        from hosted_candidate import check_hosted_candidate
+        check_hosted_candidate(admin, connect, pwd)
         print("PostgreSQL", admin.execute("show server_version").fetchone()[0])
 
 
