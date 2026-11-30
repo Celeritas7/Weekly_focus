@@ -32,8 +32,10 @@ def check_activation_browser(connect, browser):
     calls = []
     allowed = {"wf-revision-completion.mjs", "wf-revision-outbox.mjs"}
 
-    def device(rendered=False, width=1280):
+    def device(rendered=False, width=1280, edits=False):
         context = browser.new_context(viewport={"width":width,"height":800})
+        if edits:
+            context.add_init_script("""localStorage.setItem("wf_ctx_vocab", JSON.stringify([["@train","Train","train",""]]));""")
         if rendered:
             shell = (ROOT/"index.html").read_text()
             app_scripts = {"wf-login.js","wf-task-data.js","wf-task-engine.js",
@@ -83,7 +85,7 @@ def check_activation_browser(connect, browser):
                         (BOARD,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],json.dumps(args[last]))).fetchone()
                 return {"data":[dict(status=status,version=ver)],"error":None}
         page.expose_function("fixtureRpc",rpc)
-        page.goto("http://localhost/")
+        page.goto("http://localhost/?edits=1" if edits else "http://localhost/")
         return context,page
 
     def boot(page, epoch=EPOCH, allow_edits=False):
@@ -221,6 +223,7 @@ def check_activation_browser(connect, browser):
         print("PASS enrolled flat edits: browser add, stale rename review, reload, completion-only refusal and tombstone")
     finally:
         ctx.close();remote.close()
+    check_rendered_edits(connect, device, calls)
 
 
 def check_rendered_completion(connect, device, calls):
@@ -325,5 +328,168 @@ def check_rendered_completion(connect, device, calls):
             assert admin.execute("select count(*) from wf_activation.receipts where user_id=%s and board_id=%s",
                                  (OWNER,BOARD)).fetchone()==(11,)
         print("PASS rendered enrolled completion: actual desktop/mobile-width checklist, offline intent, conflict choices, replay and scope loss")
+    finally:
+        desktop.close();mobile.close()
+
+
+def check_rendered_edits(connect, device, calls):
+    """Exercise existing full-card editing controls through the opted-in view.
+
+    The fixture serves the shell even on offline reopen; this is not a
+    production service-worker or physical-device acceptance test.
+    """
+    from playwright.sync_api import expect
+    desktop, pc = device(rendered=True, width=1280, edits=True)
+    mobile, phone = device(rendered=True, width=390, edits=True)
+
+    def status(page, value):
+        expect(page.locator("#revision-view-status")).to_have_text(value)
+
+    def sync(page, revision):
+        page.get_by_role("button",name="Sync now",exact=True).click()
+        status(page, f"Synced · revision {revision}")
+
+    def card(page):
+        page.get_by_role("button",name="Open sample task",exact=True).click()
+
+    def saved():
+        with connect("fixture_admin") as admin:
+            return admin.execute("""select revision,payload from wf_activation.entries
+                where user_id=%s and board_id=%s and item_key=%s""",(OWNER,BOARD,ITEM)).fetchone()
+
+    def row(page, sid):
+        return page.locator('#bsBody .subs .sub-row[data-sid="'+sid+'"]')
+
+    def command(page, sid, act):
+        row(page,sid).locator('[data-act="'+act+'"]').click()
+
+    def queue(page):
+        return page.evaluate("""() => JSON.parse(localStorage.getItem(
+            'wf_revision_outbox_v2:'+JSON.stringify([document.body.dataset.owner,
+             document.body.dataset.board,document.body.dataset.epoch])))""")
+
+    def rename(page,sid,title):
+        command(page,sid,"subedit-start")
+        page.locator("dialog .wf-writer-input").fill(title)
+        page.locator("dialog").get_by_role("button",name="Save",exact=True).click()
+        expect(page.locator("dialog")).to_have_count(0)
+
+    def add(page,title,revision):
+        page.locator("#bsBody .sub-new").fill(title)
+        page.locator("#bsBody .sub-addbtn").click()
+        status(page, f"Synced · revision {revision}")
+        rev,payload=saved()
+        assert rev==revision
+        return next(t["id"] for t in payload["subtasks"] if t.get("t")==title)
+
+    try:
+        for page in (pc,phone):
+            status(page,"Synced · revision 15")
+            card(page)
+            expect(page.locator("#bsBody .sub-addbtn")).to_be_enabled()
+        first=add(pc,"First preview task",16)
+        second=add(pc,"Second preview task",17)
+        rename(pc,first,"Renamed preview task")
+        status(pc,"Synced · revision 18")
+
+        command(pc,first,"ctxedit")
+        expect(pc.locator("#taskModal")).to_have_class(re.compile(r"\bopen\b"))
+        pc.locator("#tkDateInput").fill("2027-01-05")
+        pc.locator('[data-tktime="09:00"]').click()
+        pc.locator('[data-tkmd="o"]').click()
+        pc.locator('[data-tkloc="Home"]').click()
+        pc.locator('[data-tkctx="@train"]').click()
+        pc.locator("#tkUrg").click()
+        pc.locator("#tkDl").click()
+        pc.locator("#tkSave").click()
+        status(pc,"Synced · revision 19")
+        expect(pc.locator("#taskModal")).not_to_have_class(re.compile(r"\bopen\b"))
+        task=next(t for t in saved()[1]["subtasks"] if t["id"]==first)
+        assert all(task[k]==v for k,v in dict(when="2027-01-05T09:00",md="o",
+            loc="Home",ctx=["@train"],urg=True,dl=True).items()), task
+
+        command(pc,first,"tagcycle")
+        status(pc,"Synced · revision 20")
+        assert next(t for t in saved()[1]["subtasks"] if t["id"]==first)["tag"]=="ca"
+        command(pc,first,"latpark")
+        status(pc,"Synced · revision 21")
+        parked=pc.locator('#bsBody .lat-list [data-sid="'+first+'"]')
+        expect(parked).to_have_count(1)
+        assert next(t for t in saved()[1]["subtasks"] if t["id"]==first)["lat"] is True
+        parked.locator("[data-latrv]").fill("2027-02-01")
+        status(pc,"Synced · revision 22")
+        assert next(t for t in saved()[1]["subtasks"] if t["id"]==first)["rv"]=="2027-02-01"
+        parked.locator('[data-act="latback"]').click()
+        status(pc,"Synced · revision 23")
+        task=next(t for t in saved()[1]["subtasks"] if t["id"]==first)
+        assert task["lat"] is False and task["rv"]==""
+
+        command(pc,second,"subup")
+        status(pc,"Synced · revision 24")
+        assert [t["id"] for t in saved()[1]["subtasks"]]==["leaf","new-task",second,first]
+        command(pc,second,"subdel")
+        status(pc,"Synced · revision 25")
+        assert next(t for t in saved()[1]["subtasks"] if t["id"]==second)["del"] is True
+        expect(row(pc,second)).to_have_count(0)
+
+        # A full card reopened offline must recover the typed intent, not
+        # optimistically replace a newer snapshot or fall back to patch().
+        sync(phone,25)
+        desktop.set_offline(True)
+        before=len(calls)
+        rename(pc,first,"Offline title")
+        expect(pc.locator("#revision-view-status")).to_contain_text("Pending:")
+        expect(pc.locator("#revision-view-status")).to_contain_text("Offline title")
+        pending=queue(pc)["operations"][0]
+        assert pending["base"]==25 and pending["intent"]==dict(field="edit",sub=first,
+            value=dict(kind="edit",fields=dict(t="Offline title")))
+        assert len(calls)==before
+        expect(pc.locator("#bsBody .sub-addbtn")).to_be_disabled()
+        pc.reload()
+        expect(pc.locator("#revision-view-status")).to_contain_text("Offline title")
+        assert queue(pc)["operations"][0]==pending and len(calls)==before
+        card(pc)
+        expect(row(pc,first).locator('[data-act="subedit-start"]')).to_have_text("Renamed preview task")
+        expect(row(pc,first).locator('[data-act="subedit-start"]')).to_be_disabled()
+
+        rename(phone,first,"Competing mobile title")
+        status(phone,"Synced · revision 26")
+        desktop.set_offline(False)
+        expect(pc.locator("#revision-view-status")).to_contain_text("Review needed.")
+        expect(pc.locator("#revision-view-status")).to_contain_text("Competing mobile title")
+        expect(pc.locator("#revision-view-status")).to_contain_text("Offline title")
+        assert queue(pc)["operations"][0]["id"]==pending["id"]
+        pc.get_by_role("button",name="Apply my edit",exact=True).click()
+        status(pc,"Synced · revision 27")
+        expect(row(pc,first).locator('[data-act="subedit-start"]')).to_have_text("Offline title")
+        assert queue(pc)["operations"]==[]
+
+        # Retry the exact operation after a committed response disappears.
+        pc.evaluate("window.loseReply=true")
+        command(pc,first,"tagcycle")
+        expect(pc.locator("#revision-view-status")).to_contain_text("lost commit reply")
+        uncertain=queue(pc)["operations"][0]
+        assert uncertain["base"]==27
+        pc.evaluate("window.loseReply=false")
+        sync(pc,28)
+        sends=[args for name,args in calls if name=="edit_task" and args["p_operation"]==uncertain["id"]]
+        assert len(sends)==2 and sends[0]==sends[1]
+        assert queue(pc)["operations"]==[]
+        rev,payload=saved()
+        assert rev==28 and payload["notes"]=="retain" and payload["ccActive"] is False
+        assert payload["extra"]=={"keep":True} and payload["subtasks"][0]["rating"]==4
+        assert payload["subtasks"][1]["id"]=="new-task" and payload["subtasks"][1]["del"] is True
+        assert next(t for t in payload["subtasks"] if t["id"]==second)["del"] is True
+        task=next(t for t in payload["subtasks"] if t["id"]==first)
+        assert task["t"]=="Offline title" and task["tag"]=="cd" and task["ctx"]==["@train"]
+
+        before=len(calls)
+        pc.evaluate("window.enrolledScope=false")
+        pc.get_by_role("button",name="Sync now",exact=True).click()
+        status(pc,"Account, board or enrollment changed.")
+        expect(row(pc,first)).to_have_count(0)
+        expect(pc.locator("#bsBody .sub-addbtn")).to_be_disabled()
+        assert len(calls)==before
+        print("PASS rendered enrolled flat edits: full card add, rename, settings, tag, park/revisit/unpark, reorder, tombstone, offline reopen, conflict review, receipt replay and scope loss")
     finally:
         desktop.close();mobile.close()

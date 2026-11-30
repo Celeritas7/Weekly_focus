@@ -116,9 +116,19 @@
     input.setAttribute("aria-label", options.title); input.spellcheck = true;
     error.setAttribute("role", "alert"); error.hidden = true;
     ui.body.appendChild(input); ui.body.appendChild(error);
+    var saving=false;
+    function failed(err) {
+      error.textContent = err.message || "Could not save. Your text is still here."; error.hidden = false;
+    }
     function save() {
-      try { options.save(input.value); ui.dialog.close(); }
-      catch (err) { error.textContent = err.message || "Could not save. Your text is still here."; error.hidden = false; }
+      if (saving) return;
+      try {
+        var result=options.save(input.value);
+        if (result && typeof result.then==="function") {
+          saving=true; input.readOnly=true;
+          result.then(function(){ if(ui.dialog.open) ui.dialog.close(); },failed).finally(function(){saving=false;input.readOnly=false;});
+        } else ui.dialog.close();
+      } catch (err) { failed(err); }
     }
     ui.foot.appendChild(node("span", "wf-detail-hint", "Enter adds a new line. Ctrl/⌘ + Enter saves."));
     var actions = node("div", "wf-writer-actions");
