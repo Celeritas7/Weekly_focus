@@ -122,7 +122,7 @@
     busy = true;
     try {
       // 1. WF rows for the board (signed out + RLS on → error/empty → skip quietly).
-      var wf = await s.from('weekly_focus_entries').select('item_key,payload').eq('board_id', board);
+      var wf = await s.from('weekly_focus_entries').select('user_id,item_key,payload,updated_at').eq('board_id', board);
       if (wf.error) throw wf.error;
       var rows = wf.data || [];
       var byKey = {}, boardPayload = null;
@@ -182,11 +182,25 @@
         var desired = (activeTeam != null && sq4 === activeTeam);
         var current = (p4.ccActive === true);
         if (desired !== current) {
-          var merged = Object.assign({}, p4, { ccActive: desired });
+          // A task or note may have changed since step 1. The existing
+          // flat writer has no shared revision yet; compare the exact observed
+          // owner, timestamp and JSONB payload before reflecting our flag.
+          if (typeof row.user_id !== 'string' || !row.user_id ||
+              typeof row.updated_at !== 'string' || !row.updated_at ||
+              !row.payload || typeof row.payload !== 'object' || Array.isArray(row.payload))
+            throw new Error('CC reflection has no complete task snapshot; retry on next sync');
+          var merged = Object.assign({}, row.payload, { ccActive: desired });
           var up = await s.from('weekly_focus_entries')
             .update({ payload: merged, updated_at: nowISO() })
-            .eq('board_id', board).eq('item_key', row.item_key);
+            .eq('user_id', row.user_id).eq('board_id', board).eq('item_key', row.item_key)
+            .eq('updated_at', row.updated_at).eq('payload', JSON.stringify(row.payload))
+            .select('item_key').maybeSingle();
           if (up.error) throw up.error;
+          // Missing, replaced, or concurrently changed rows are not success.
+          // Do not retry a stale payload, recreate a deleted row, or record a
+          // confirmed map entry. The next pass rereads both WF and CC inputs.
+          if (!up.data || up.data.item_key !== row.item_key)
+            throw new Error('CC reflection snapshot changed; retry on next sync');
           byKey[row.item_key] = merged;
         }
         map.items[row.item_key] = { lastSquad: sq4, lastCcActive: desired };
