@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v192", BUILD_N = 192;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v193", BUILD_N = 193;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -3225,11 +3225,11 @@
     var ta2 = $("medNew"); if (ta2) { ta2.value = keep; ta2.focus(); }
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape" && WS_SHOP) closeWishSheet(); if (e.key === "Enter" && e.target && e.target.id === "wsMoveNew") { e.preventDefault(); var g = e.target.parentNode.querySelector("[data-hact=wmovenew]"); if (g) g.click(); } if (e.key === "Enter" && e.target && e.target.id === "wsInp") { e.preventDefault(); var b = e.target.parentNode.querySelector("[data-hact=wsadd]"); if (b) b.click(); } });
-  document.addEventListener("dragstart", function (e) { var c = e.target.closest && e.target.closest("[data-wid]"); if (!c) return; e.dataTransfer.setData("text/plain", c.getAttribute("data-wid")); WISH_SEL = null; document.body.classList.add("wdrag"); });
-  document.addEventListener("dragend", function () { document.body.classList.remove("wdrag"); });
+  document.addEventListener("dragstart", function (e) { var c = e.target.closest && e.target.closest("[data-wid]"); if (!c) return; var id=c.getAttribute("data-wid"); P_DRAG=pAssignment(id); if (!P_DRAG) { e.preventDefault(); return; } e.dataTransfer.setData("text/plain",id); WISH_SEL=null; P_SELECT=null; document.body.classList.add("wdrag"); });
+  document.addEventListener("dragend", function () { P_DRAG=null; document.body.classList.remove("wdrag"); });
   document.addEventListener("dragover", function (e) { var t = e.target.closest && e.target.closest("[data-wshop],#wishTray"); if (!t) return; e.preventDefault(); t.classList.add("drop"); });
   document.addEventListener("dragleave", function (e) { var t = e.target.closest && e.target.closest("[data-wshop],#wishTray"); if (t) t.classList.remove("drop"); });
-  document.addEventListener("drop", function (e) { var t = e.target.closest && e.target.closest("[data-wshop],#wishTray"); if (!t) return; e.preventDefault(); t.classList.remove("drop"); document.body.classList.remove("wdrag"); var id = e.dataTransfer.getData("text/plain"); if (id) wAssign(id, t.id === "wishTray" ? "" : t.getAttribute("data-wshop")); });
+  document.addEventListener("drop", function (e) { var t = e.target.closest && e.target.closest("[data-wshop],#wishTray"); if (!t) return; e.preventDefault(); t.classList.remove("drop"); document.body.classList.remove("wdrag"); var id = e.dataTransfer.getData("text/plain"); var intent=P_DRAG; P_DRAG=null; if (id) wAssign(id, t.id === "wishTray" ? "" : t.getAttribute("data-wshop"),intent); });
   window.addEventListener("resize", function () { if (WISH_VIEW === "flow") wPlaceWalker(); });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape" && BS_ID) closeBuildSheet(); if (e.key === "Escape" && FGS.open) closeFgSheet(); if ((e.key === "Enter" || e.key === " ") && e.target && e.target.classList && e.target.classList.contains("bhero")) { e.preventDefault(); openBuildSheet(e.target.getAttribute("data-hkey")); } });
 
@@ -4537,7 +4537,8 @@
       window.wf.banner=null; window.wf.hub=null; window.wf.purchases=null;
     }
     akHub=null; window.__wfAk=null;
-    PB={rows:[],shops:null,shAt:0,at:0,busy:false,err:"",views:{},closed:{}};
+    PB={rows:[],shops:null,shAt:0,at:0,busy:false,err:"",views:{},closed:{},review:null,planBusy:false};
+    WISH_SEL=null; P_SELECT=null; P_DRAG=null; P_MOVE=null; WS_MOVE=null; WS_DET=null;
   }
   function akStart() {
     var origin=rmScope();
@@ -6768,11 +6769,14 @@
      payload.id. Box = boxOf(row): Cost's real shop once logged (display only), else plan_shop, else Unsorted.
      Boxes come from wf.purchases.shops() (Cost's list); a drop calls planShop / clearPlan.
      Other senders' items: read-only except the shop; delete = hide() on this device. */
-  var PB = { rows: [], shops: null, shAt: 0, at: 0, busy: false, err: "", views: {}, closed: {} };
+  var PB = { rows: [], shops: null, shAt: 0, at: 0, busy: false, err: "", views: {}, closed: {}, review:null, planBusy:false };
   /* v96: Wishlist is a shop assigner, not a purchase record — Cost keeps the history. Open = reply->>'status' is null. */
-  function pOpen(r) { return !(r && r.reply && r.reply.status); }
+  function pOpen(r) { return !!r && (r.reply==null || typeof r.reply==="object" && !Array.isArray(r.reply) && r.reply.status==null); }
+  // A malformed reply can hold planning, but cannot prove a Cost decision
+  // or prune a locally retained sender wish.
+  function pDecided(r) { return !!(r && r.reply && typeof r.reply==="object" && !Array.isArray(r.reply) && typeof r.reply.status==="string" && r.reply.status); }
   function pApi() { return window.wf && window.wf.purchases; }
-  function pShopNames() { return Array.isArray(PB.shops) && PB.shops.length ? PB.shops.map(function (x) { return String(x.name || "").trim(); }).filter(Boolean) : null; }
+  function pShopNames() { var names=Array.isArray(PB.shops) ? PB.shops.filter(function (x) { return x && typeof x.name==="string" && x.name.trim() && PB.shops.filter(function (s) { return s && s.name===x.name; }).length===1; }).map(function (x) { return x.name; }) : []; return names.length?names:null; }
   /* Cost's spelling of a shop name; "" when Cost's list is loaded and the name isn't on it. */
   function pCanon(name) {
     var n = String(name || "").trim(), L = pShopNames(); if (!n || !L) return n;
@@ -6789,22 +6793,22 @@
   }
   function pView(r) {
     var api = pApi(), st = pStatus(r), logged = st === "logged";
-    return { id: "p:" + api.keyOf(r), t: pTitle(r), shop: api.boxOf(r) || "", done: logged,
+    return { id: "p:" + encodeURIComponent(JSON.stringify([r.seq,api.keyOf(r)])), t: pTitle(r), shop: api.boxOf(r) || "", done: logged,
       doneAt: logged ? (Date.parse((r.reply && r.reply.at) || r.created_at) || Date.now()) : null, at: Date.parse(r.created_at) || 0, pr: r, ext: true };
   }
   function pById(id) { return PB.views[id] || null; }
   /* Local items + board rows, for rendering only. Handlers look the real item up again by id. */
   function wishAll() {
-    var api = pApi(), rows = api ? PB.rows : [], own = {}, used = {}, out = [];
-    rows.forEach(function (r) { if (r.from_app === "wf" && r.payload && r.payload.id != null) own[String(r.payload.id)] = r; });
+    var api = pApi(), rows = api ? PB.rows : [], own = Object.create(null), used = new Set(), out = [];
+    rows.forEach(function (r) { if (r.from_app === "wf" && r.src_addr && r.src_addr.board_id===cloud.board && r.payload && r.payload.id != null) { var key=String(r.payload.id); own[key]=Object.prototype.hasOwnProperty.call(own,key) ? null : r; } });
     wishArr().forEach(function (w) {
       var r = w.ak && w.ak.dir === "out" ? own[akReqId(w)] : null;
       if (!r) { out.push(w); return; }
-      used[api.keyOf(r)] = 1;
-      out.push(Object.assign({}, w, { pr: r }));
+      used.add(r);
+      out.push(Object.assign({}, w, { pr:r, shop:api.boxOf(r)||"", t:pTitle(r) }));
     });
     PB.views = {};
-    rows.forEach(function (r) { if (used[api.keyOf(r)]) return; var v = pView(r); PB.views[v.id] = v; out.push(v); });
+    rows.forEach(function (r) { if (used.has(r)) return; var v = pView(r); PB.views[v.id] = v; out.push(v); });
     return out.filter(function (w) { return !w.done; });
   }
   function pWishlistOpen() { var h = $("wishRows"); return !!(h && h.offsetParent !== null); }
@@ -6817,7 +6821,7 @@
       if (!rmCurrent(ctx) || api!==pApi()) return;
       var hid = api.hidden();
       var all = res[0] || []; PB.closed = {};
-      all.forEach(function (r) { if (!pOpen(r) && r.from_app === "wf" && r.payload && r.payload.id != null) PB.closed[String(r.payload.id)] = 1; });
+      all.forEach(function (r) { if (pDecided(r) && r.from_app === "wf" && r.src_addr && r.src_addr.board_id===ctx.board && r.payload && r.payload.id != null) PB.closed[String(r.payload.id)] = 1; });
       PB.rows = all.filter(function (r) { return pOpen(r) && !hid.has(api.keyOf(r)); });
       if (needShops) { PB.shops = res[1] || []; PB.shAt = Date.now(); }
       PB.at = Date.now(); PB.err = "";
@@ -6827,21 +6831,75 @@
     PB.busy = false;
     try { renderWish(); renderHome(); } catch (e) {}
   }
-  /* Box change for a board row (drop on a tile, Move to…, drag back to Unsorted). */
+  /* A drop only opens a review. The snapshot displayed below is immutable;
+     refresh/render cannot submit it or change its revision. */
+  function pPlanRender() { renderWish(); renderHome(); }
   async function pPlan(row, shop) {
-    var api = pApi(),ctx=rmScope(); if (!ctx || !api || !row || PB.rows.indexOf(row)<0) return;
-    var prev = row.plan_shop || null;
-    row.plan_shop = shop || null; renderWish(); renderHome();
+    var api=pApi(),ctx=rmScope();
+    if (!ctx || !api || !row || PB.rows.indexOf(row)<0) { toast("Purchase list changed — select it again"); return; }
+    if (PB.planBusy || PB.review) { toast("Finish or cancel the purchase review first"); return; }
+    PB.planBusy=true;
     try {
-      var r = shop ? await api.planShop(row, shop) : await api.clearPlan(row);
+      var review=shop!==null ? await api.planShop(row,shop,PB.shops) : await api.clearPlan(row);
       if (!rmCurrent(ctx) || api!==pApi()) return;
-      if (r && r.status === "closed") { row.plan_shop = prev; toast("Cost already decided on this \u2014 shop not changed"); pRefresh(); return; }
-      if (row.from_app !== "wf") toast(pTitle(row) + " \u2192 " + (shop || "Unsorted"));
-    } catch (e) {
+      if (PB.rows.indexOf(row)<0) { toast("Purchase list changed during review — select it again"); return; }
+      PB.review=review;
+      if (WS_SHOP) closeWishSheet();
+      toast("Review the exact Cost request and confirm the shop change");
+    } catch(e) {
       if (!rmCurrent(ctx) || api!==pApi()) return;
-      row.plan_shop = prev; console.warn("[ak] planShop failed", e.message); toast("Couldn\u2019t save the shop \u2014 try again");
+      toast("Shop not changed — "+e.message);
+    } finally {
+      if (rmCurrent(ctx) && api===pApi()) { PB.planBusy=false; pPlanRender(); }
     }
-    renderWish(); renderHome();
+  }
+  function pReviewHtml() {
+    var api=pApi(); if (!api) return "";
+    var h="", pending=[];
+    function detail(s) {
+      return '<pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:18rem;overflow:auto;font-size:.8em">' + esc(JSON.stringify(s,null,2)) + '</pre>';
+    }
+    function change(c) { return c.op==="put" ? c.value.shop : "Unsorted (clear plan)"; }
+    if (PB.review) {
+      var v=PB.review;
+      h+='<section class="wpb" style="display:block" aria-label="Review purchase plan"><strong>Review before changing planned shop</strong><p>Only the planned shop changes. Cost keeps purchase decisions and the sender keeps item, quantity and price.</p><p>New shop: '+esc(change(v.change))+'</p><p>Exact current source and plan revision:</p>'+detail(v.snapshot)+
+        '<button type="button" class="tbtn primary" data-hact="pplanconfirm">Confirm reviewed change</button> <button type="button" class="tbtn" data-hact="pplancancel">Cancel</button></section>';
+    }
+    try { pending=api.pending(); }
+    catch(e) { return h+'<p class="wpb-err">Purchase journal needs recovery; stored requests kept. '+esc(e.message)+'</p>'; }
+    pending.forEach(function (v) {
+      var uncertain=v.state==="pending", label=uncertain?"Awaiting exact confirmation":v.state==="conflict"?"Revision conflict — review required":"Rejected — "+v.response.rejection_code;
+      h+='<section class="wpb" style="display:block" aria-label="Retained purchase plan"><strong>'+esc(label)+'</strong><p>'+esc(v.params.p_target.key)+' · #'+esc(String(v.params.p_target.seq))+' → '+esc(change(v.params.p_change))+'</p>'+
+        '<details><summary>Original reviewed request and exact payload</summary>'+detail(v.review)+detail(v.params)+'</details>'+
+        (uncertain?'<button type="button" class="tbtn primary" data-hact="pplanretry" data-hkey="'+esc(v.id)+'">Retry exact request</button>':
+        '<details><summary>Current server state</summary>'+detail(v.response.current)+'</details><p>After acknowledging, select the item again to review a new change. No automatic retry or revision refresh.</p><button type="button" class="tbtn" data-hact="pplanack" data-hkey="'+esc(v.id)+'">Acknowledge and review again</button>')+'</section>';
+    });
+    return h;
+  }
+  async function pPlanAction(action,id) {
+    var api=pApi(),ctx=rmScope(); if (!api || !ctx || PB.planBusy) return;
+    if (action==="pplancancel") { PB.review=null; pPlanRender(); return; }
+    if (action==="pplanack") {
+      try { api.acknowledge(id); toast("Review a fresh change if still needed"); }
+      catch(e) { toast(e.message); }
+      pPlanRender(); return;
+    }
+    var review=PB.review;
+    if (action==="pplanconfirm" && !review) return;
+    PB.planBusy=true;
+    try {
+      var result=action==="pplanconfirm" ? await api.submit(review) : await api.retry(id);
+      if (!rmCurrent(ctx) || api!==pApi()) return;
+      if (result.status==="saved") { toast("Planned shop confirmed by Cost"); pRefresh(true); }
+      else if (result.status==="conflict") toast("Purchase changed — retained for explicit review");
+      else if (result.status==="rejected") toast("Shop change rejected — review the retained outcome");
+      else toast("Purchase confirmation pending");
+    } catch(e) {
+      if (!rmCurrent(ctx) || api!==pApi()) return;
+      toast("Shop not confirmed — review retained requests. "+e.message);
+    } finally {
+      if (rmCurrent(ctx) && api===pApi()) { if (action==="pplanconfirm") PB.review=null; PB.planBusy=false; pPlanRender(); }
+    }
   }
   function pRowOf(w) { return w ? (w.ext ? w.pr : (wishAll().filter(function (v) { return v.id === w.id; })[0] || {}).pr || null) : null; }
   function saveWish() { save(); cloudPushBoard(); }
@@ -6882,9 +6940,10 @@
     meta.wish = wishArr().filter(function (w) { return !w.done && !(w.ak && w.ak.dir === "out" && PB.closed[akReqId(w)]); });
     return meta.wish.length !== before;
   }
+  function pDisplayShop(w) { return w.pr ? String(w.shop || "") : pCanon(w.shop); }
   function wishFor(shopName) {
     var low = String(shopName || "").toLowerCase();
-    return wishAll().filter(function (w) { return !w.done && pCanon(w.shop).toLowerCase() === low && !!low; });
+    return wishAll().filter(function (w) { return !w.done && !!low && (w.pr ? pDisplayShop(w)===shopName : pDisplayShop(w).toLowerCase()===low); });
   }
   /* ---- v54: boxes · journey · unsorted tray · shop sheet ---- */
   /* v96: boxes exist only while they hold something to plan; picking a shop files the selected item or opens its sheet */
@@ -6904,6 +6963,7 @@
     }).join("") + '</div>' : '<div class="bb-none">No Cost shop matches \u201c' + esc(SP_Q.trim()) + '\u201d. Shops are added in Cost; tap \u21bb here afterwards.</div>';
   }
   var WISH_VIEW = "boxes", WISH_SEL = null, WS_SHOP = null, WS_MOVE = null, WS_DET = null;
+  var P_SELECT=null, P_DRAG=null, P_MOVE=null;
   /* v86: item detail (needed-by, notes, request source/budget) — hidden until the item is tapped in its shop sheet */
   function wDetHtml(w) {
     if (w.ext) {
@@ -6933,16 +6993,16 @@
   function wHue(n) { var h = 0; n = String(n || ""); for (var i = 0; i < n.length; i++) h = (h * 31 + n.charCodeAt(i)) >>> 0; return h % 360; }
   function wishFlow() { if (!meta.wishFlow || !Array.isArray(meta.wishFlow.stops)) meta.wishFlow = { name: "Next run", stops: [] }; return meta.wishFlow; }
   function wShops(withEmpty) {
-    var m = {}, order = [], L = pShopNames();
-    if (L && withEmpty) L.forEach(function (n) { var k = n.toLowerCase(); if (!m[k]) { m[k] = { name: n, open: 0, all: 0, items: [] }; order.push(k); } });
+    var m = Object.create(null), order = [], L = pShopNames();
+    if (L && withEmpty) L.forEach(function (n) { var k = n; if (!m[k]) { m[k] = { name: n, open: 0, all: 0, items: [] }; order.push(k); } });
     wishAll().forEach(function (w) {
-      var n = pCanon(w.shop); if (!n) return;
-      var k = n.toLowerCase(); if (!m[k]) { m[k] = { name: n, open: 0, all: 0, items: [] }; order.push(k); }
+      var n = pDisplayShop(w); if (!n) return;
+      var k = n; if (!m[k]) { m[k] = { name: n, open: 0, all: 0, items: [] }; order.push(k); }
       m[k].all++; if (!w.done) m[k].open++; m[k].items.push(w);
     });
     return order.map(function (k) { return m[k]; });
   }
-  function wShop(name) { var low = String(name || "").toLowerCase(), hit = null; wShops(true).forEach(function (s) { if (s.name.toLowerCase() === low) hit = s; }); return hit; }
+  function wShop(name) { return wShops(true).find(function (s) { return s.name===name; }) || null; }
   function wOpenOf(name) { var s = wShop(name); return s ? s.open : 0; }
   function wTileHtml(s, stopState) {
     var near = wishNear(s.name);
@@ -6953,7 +7013,7 @@
   function wChipHtml(w) { return '<button type="button" class="wchip' + (WISH_SEL === w.id ? " sel" : "") + '"' + (w.notes || w.need ? ' title="' + esc([w.need ? "by " + w.need : "", w.notes || ""].filter(Boolean).join(" \u00b7 ")) + '"' : '') + ' draggable="true" data-hact="wchip" data-hkey="' + esc(w.id) + '" data-wid="' + esc(w.id) + '"><span class="g">\u283f</span>' + esc(w.t) + akBadge(w) + '</button>'; }
   function renderWishTray() {
     var host = $("wishTray"); if (!host) return;
-    var un = wishAll().filter(function (w) { return !w.done && !pCanon(w.shop); });
+    var un = wishAll().filter(function (w) { return !w.done && !pDisplayShop(w); });
     if (!un.length) { host.style.display = "none"; host.innerHTML = ""; return; }
     host.style.display = "";
     host.innerHTML = '<div class="wtk">Unsorted <b>' + un.length + '</b><span class="wth">' + (WISH_SEL ? "now tap a box to file it" : "drag onto a box, or tap then tap the box") + '</span></div><div class="wchips">' + un.map(wChipHtml).join("") + '</div>';
@@ -6979,7 +7039,7 @@
       fl.stops = fl.stops.filter(function (n) { return !!wShop(n); });
       var stops = fl.stops, cur = -1;
       for (var i = 0; i < stops.length; i++) if (wOpenOf(stops[i]) > 0) { cur = i; break; }
-      var tot = 0; wishAll().forEach(function (w) { if (stops.some(function (n) { return n.toLowerCase() === pCanon(w.shop).toLowerCase(); })) tot++; });
+      var tot = 0; wishAll().forEach(function (w) { if (stops.some(function (n) { return n.toLowerCase() === pDisplayShop(w).toLowerCase(); })) tot++; });
       h += '<div class="wfl-h"><span class="wfl-n">' + esc(fl.name || "Next run") + '</span><span class="wfl-s">' + (stops.length ? stops.length + " stop" + (stops.length > 1 ? "s" : "") + " \u00b7 " + tot + " to buy" : "no stops yet \u2014 add from the pool below") + '</span>' +
         (stops.length ? '<button type="button" class="tbtn" data-hact="wflclear">Clear route</button>' : '') + '</div>';
       h += '<div class="wjscroll"><div class="wjourney" id="wJourney"><div class="wtrack"><div class="wfillbar' + ((cur <= 0 && !stops.some(function (n) { return wOpenOf(n) === 0; })) ? " empty" : "") + '" id="wFillbar"></div><span class="wwalker" id="wWalker">' + (cur < 0 && stops.length ? "\ud83c\udfc1" : "\ud83d\udeb6") + '</span></div>' +
@@ -6996,7 +7056,7 @@
     }
     if (pApi()) h = '<div class="wpb">' + (PB.err ? '<span class="wpb-err">Cost list didn\u2019t load \u2014 ' + esc(PB.err) + '</span>' : PB.at ? '<span>Cost \u00b7 ' + PB.rows.length + ' request' + (PB.rows.length === 1 ? "" : "s") + ' \u00b7 ' + new Date(PB.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + '</span>' : '<span>Loading Cost\u2019s list\u2026</span>') +
       '<button type="button" class="wpb-r" data-hact="wpbref" title="Refresh from Cost">\u21bb</button></div>' + h;
-    host.innerHTML = h;
+    host.innerHTML = pReviewHtml()+h;
     if (WISH_VIEW === "flow") requestAnimationFrame(wPlaceWalker);
     if (WS_SHOP) paintWishSheet();
   }
@@ -7022,16 +7082,16 @@
       '<button class="sub-del" data-hact="wdel" data-hkey="' + esc(w.id) + '" title="Remove">\u00d7</button></label>';
   }
   /* shop sheet */
-  function openWishSheet(name) { WS_SHOP = name; WS_MOVE = null; WS_DET = null; paintWishSheet(); var m = $("wishSheet"); if (m) m.classList.add("open"); }
+  function openWishSheet(name) { WS_SHOP = name; WS_MOVE = null; P_MOVE=null; WS_DET = null; paintWishSheet(); var m = $("wishSheet"); if (m) m.classList.add("open"); }
   function closeWishSheet() {
     var m = $("wishSheet"); if (m) m.classList.remove("open");
     if (WS_SHOP && WISH_VIEW === "flow") { var st = wishFlow().stops, i = -1; st.forEach(function (n, k) { if (n.toLowerCase() === WS_SHOP.toLowerCase()) i = k; });
       if (i >= 0 && wOpenOf(WS_SHOP) === 0) { var nx = null; for (var k = i + 1; k < st.length; k++) if (wOpenOf(st[k]) > 0) { nx = st[k]; break; } toast(nx ? "Stop cleared \u2192 walking to " + nx : "Route complete \ud83c\udfc1"); } }
-    WS_SHOP = null; WS_MOVE = null; WS_DET = null;
+    WS_SHOP = null; WS_MOVE = null; P_MOVE=null; WS_DET = null;
   }
   function paintWishSheet() {
     var name = WS_SHOP, s = wShop(name), hd = $("wsHead"), bd = $("wsBody"); if (!hd || !bd) return;
-    var items = s ? s.items.slice() : [], open = s ? s.open : 0, near = wishNear(name), pl = wishPlace(name), un = wishAll().filter(function (w) { return !pCanon(w.shop); });
+    var items = s ? s.items.slice() : [], open = s ? s.open : 0, near = wishNear(name), pl = wishPlace(name), un = wishAll().filter(function (w) { return !pDisplayShop(w); });
     var st = wishFlow().stops, fi = -1; st.forEach(function (n, k) { if (n.toLowerCase() === String(name).toLowerCase()) fi = k; });
     var inFlow = WISH_VIEW === "flow" && fi >= 0, nx = null; if (inFlow) for (var k = fi + 1; k < st.length; k++) if (wOpenOf(st[k]) > 0) { nx = st[k]; break; }
     $("wsBox").style.setProperty("--h", wHue(name));
@@ -7042,11 +7102,11 @@
       var row = '<div class="wsit' + (w.done ? " done" : "") + (w.ext ? " ext" : "") + (WS_MOVE === w.id || WS_DET === w.id ? " moving" : "") + '"><button type="button" class="wsck" data-hact="wtog" data-hkey="' + esc(w.id) + '" aria-label="Bought"></button><span class="wst" role="button" data-hact="wdet" data-hkey="' + esc(w.id) + '" title="Details">' + esc(w.t) + '</span>' + akBadge(w) +
         '<button type="button" class="wsmv' + (WS_MOVE === w.id ? " on" : "") + '" data-hact="wmove" data-hkey="' + esc(w.id) + '" title="Move to another shop">' + (WS_MOVE === w.id ? "Cancel" : "Move") + '</button><button type="button" class="sub-del" data-hact="wdel" data-hkey="' + esc(w.id) + '">\u00d7</button></div>';
       if (WS_MOVE === w.id) {
-        var others = wShops(true).filter(function (x) { return x.name.toLowerCase() !== String(name).toLowerCase(); });
+        var others = wShops(true).filter(function (x) { return x.name!==name; });
         row += '<div class="wsmove"><span class="wtk" style="margin:0 6px 0 0">Move to</span>' +
           others.map(function (x) { return '<button type="button" class="wshopchip" style="--h:' + wHue(x.name) + '" data-hact="wmoveto" data-hkey="' + esc(w.id) + '|' + esc(x.name) + '">' + wEmo(x.name) + ' ' + esc(x.name) + '</button>'; }).join("") +
           '<button type="button" class="wshopchip un" data-hact="wmoveto" data-hkey="' + esc(w.id) + '|">\u2b06 Unsorted tray</button>' +
-          (pShopNames() ? '' : '<span class="wsnew"><input id="wsMoveNew" placeholder="new shop\u2026" autocomplete="off"><button type="button" class="tbtn" data-hact="wmovenew" data-hkey="' + esc(w.id) + '">Go</button></span>') + '</div>';
+          (w.pr || pShopNames() ? '' : '<span class="wsnew"><input id="wsMoveNew" placeholder="new shop\u2026" autocomplete="off"><button type="button" class="tbtn" data-hact="wmovenew" data-hkey="' + esc(w.id) + '">Go</button></span>') + '</div>';
       }
       if (WS_DET === w.id) row += wDetHtml(w);
       return row;
@@ -7057,14 +7117,28 @@
         ? '<button type="button" class="tbtn" data-hact="wflskip" data-hkey="' + fi + '">Skip this stop</button><button type="button" class="tbtn wsdone" data-hact="wsdoneall" data-hkey="' + esc(name) + '">Done here' + (nx ? " \u2192 " + esc(nx) : "") + '</button>'
         : (pl ? '<span class="hchip planned">Place \u00b7 ' + esc(pl.name) + '</span>' : '<button type="button" class="tbtn" data-hact="wmkplace" data-hkey="' + esc(name) + '">+ Make a Place</button>') + (pShopNames() ? '' : '<button type="button" class="tbtn" data-hact="wrename" data-hkey="' + esc(name) + '">Rename shop</button>')) + '</div>';
   }
-  function wAssign(id, shop) {
-    WISH_SEL = null;
-    var pv = pById(id);
-    if (pv) { if (pv.done) { toast("Cost already logged this"); renderWish(); return; } pPlan(pv.pr, shop ? (pCanon(shop) || shop) : null); return; }
-    var w = null; wishArr().forEach(function (x) { if (x.id === id) w = x; }); if (!w) return;
-    w.shop = shop ? wishShopName(shop) : ""; saveWish(); akEdit(w);
-    var r = pRowOf(w); if (r && !w.done) pPlan(r, w.shop || null);
-    renderWish(); renderHome(); toast(w.t + " \u2192 " + (w.shop || "Unsorted"));
+  // Capture the actual row at the beginning of an interaction. A board
+  // refresh or scope transition invalidates a delayed drop/tap/move.
+  function pAssignment(id) {
+    var pv=pById(id), w=pv || wishArr().find(function (x) { return x.id===id; });
+    if (!w) return null;
+    return {id:id,generation:boardScope,board:cloud.board,api:pApi(),row:pv?pv.pr:pRowOf(w),local:pv?null:w};
+  }
+  function wAssign(id,shop,intent) {
+    WISH_SEL=null; P_SELECT=null;
+    if (!intent || intent.id!==id || intent.generation!==boardScope || intent.board!==cloud.board || intent.api!==pApi()) {
+      toast("Selection changed — select the item again"); renderWish(); return;
+    }
+    var now=pAssignment(id);
+    if (!now || now.row!==intent.row || now.local!==intent.local) {
+      toast("Purchase list changed — select the item again"); renderWish(); return;
+    }
+    if (now.row) { pPlan(now.row,shop===""?null:shop); return; }
+    var w=now.local;
+    if (!w) return;
+    if (w.ak && w.ak.dir==="out" && (w.ak.on || w.ak.pub)) { toast("Refresh the Cost request before changing its planned shop"); renderWish(); return; }
+    w.shop=shop?wishShopName(shop):""; saveWish(); akEdit(w);
+    renderWish(); renderHome(); toast(w.t+" → "+(w.shop||"Unsorted"));
   }
   function wishPlace(name) { var low = String(name || "").toLowerCase(), hit = null; placeList().forEach(function (p) { if (String(p.name || "").toLowerCase() === low) hit = p; }); return hit; }
   function wishNear(name) { var p = wishPlace(name); return !!(p && (nearIds[p.id] != null || (getEntry("place:" + p.id).plan === hTodayIso()))); }
@@ -7611,7 +7685,7 @@
         if (e.target === spm || e.target.closest("#spClose")) { closeShopPick(); return; }
         var ob = e.target.closest("[data-sp]"); if (!ob) return;
         var n = ob.getAttribute("data-sp"); closeShopPick();
-        if (WISH_SEL) { wAssign(WISH_SEL, n); return; }
+        if (WISH_SEL) { wAssign(WISH_SEL, n, P_SELECT); return; }
         openWishSheet(n);
       });
       spm.addEventListener("input", function (e) { if (e.target && e.target.id === "spSearch") { SP_Q = e.target.value; paintShopPick(); } });
@@ -7966,26 +8040,26 @@
     document.addEventListener("click", function (e) {
       var el = e.target.closest("[data-hact]"); if (!el) return;
       var a = el.getAttribute("data-hact"), k = el.getAttribute("data-hkey");
+      if (["pplanconfirm","pplancancel","pplanretry","pplanack"].includes(a)) { pPlanAction(a,k); return; }
       if (a === "wpbref") { pRefresh(true); toast("Refreshing from Cost\u2026"); return; }
       if ((a === "wtog" || a === "wdsave") && pById(k)) { toast("Only Cost can close this \u2014 it ticks when Cost logs it"); return; }
       if (a === "wdel" && pById(k)) { var hv = pById(k); if (!confirm("Hide \u201c" + hv.t + "\u201d on this device? It stays open in Cost.")) return; pApi().hide(hv.pr); var hk = pApi().keyOf(hv.pr); PB.rows = PB.rows.filter(function (r) { return pApi().keyOf(r) !== hk; }); renderWish(); renderHome(); toast("Hidden here \u2014 still open in Cost"); return; }
       if (a === "wtog") { var tw = akWish(k); if (tw) { tw.done = !tw.done; tw.doneAt = tw.done ? Date.now() : null; } saveWish(); akTick(tw); renderWish(); renderHome(); return; }
       if (a === "wyen") { e.stopPropagation(); akYen(k); return; }
-      if (a === "wdet") { WS_DET = WS_DET === k ? null : k; WS_MOVE = null; paintWishSheet(); return; }
+      if (a === "wdet") { WS_DET = WS_DET === k ? null : k; WS_MOVE = null; P_MOVE=null; paintWishSheet(); return; }
       if (a === "wdsave") { var dw2 = akWish(k); if (!dw2) return; var dn = $("wdNeed"), dt = $("wdNotes"); dw2.need = dn ? dn.value : (dw2.need || ""); dw2.notes = dt ? dt.value.trim() : (dw2.notes || ""); WS_DET = null; saveWish(); akEdit(dw2); renderWish(); toast("Saved"); return; }
       if (a === "wdel") { var dw = akWish(k); meta.wish = wishArr().filter(function (w) { return w.id !== k; }); saveWish(); akRemoved(dw); renderWish(); renderHome(); return; }
       if (a === "wshopadd") { openShopPick(); return; }
-      if (a === "wview") { WISH_VIEW = k === "flow" ? "flow" : "boxes"; WISH_SEL = null; renderWish(); return; }
-      if (a === "wchip") { WISH_SEL = WISH_SEL === k ? null : k; renderWish(); if (WISH_SEL) toast("Now tap a box to file it"); return; }
-      if (a === "wtile") { if (WISH_SEL) { wAssign(WISH_SEL, k); return; } openWishSheet(k); return; }
+      if (a === "wview") { WISH_VIEW = k === "flow" ? "flow" : "boxes"; WISH_SEL = null; P_SELECT=null; renderWish(); return; }
+      if (a === "wchip") { WISH_SEL = WISH_SEL === k ? null : k; P_SELECT=WISH_SEL?pAssignment(k):null; renderWish(); if (WISH_SEL) toast("Now tap a box to file it"); return; }
+      if (a === "wtile") { if (WISH_SEL) { wAssign(WISH_SEL, k, P_SELECT); return; } openWishSheet(k); return; }
       if (a === "wsclose") { closeWishSheet(); return; }
       if (a === "wsadd") { var wi = $("wsInp"), wt = wi ? wi.value.trim() : ""; if (!wt) return; wishArr().push({ id: uid(), shop: wishShopName(k), t: wt, at: Date.now(), done: false }); saveWish(); renderWish(); renderHome(); return; }
       if (a === "wsdoneall") { var dall = []; wishArr().forEach(function (w) { if (String(w.shop || "").toLowerCase() === k.toLowerCase() && !w.done) { w.done = true; w.doneAt = Date.now(); dall.push(w); } }); saveWish(); dall.forEach(akTick); closeWishSheet(); renderWish(); renderHome(); return; }
-      if (a === "wmove") { WS_MOVE = WS_MOVE === k ? null : k; paintWishSheet(); return; }
-      if (a === "wmoveto" && pById(k.split("|")[0])) { var pm = k.split("|"); WS_MOVE = null; wAssign(pm[0], pm.slice(1).join("|")); if (WS_SHOP) paintWishSheet(); return; }
-      if (a === "wmoveto") { var mp = k.split("|"), mid = mp[0], mto = mp.slice(1).join("|"); var mw2 = null; wishArr().forEach(function (x) { if (x.id === mid) mw2 = x; }); if (!mw2) return; mw2.shop = mto ? wishShopName(mto) : ""; WS_MOVE = null; saveWish(); akEdit(mw2); var mr = pRowOf(mw2); if (mr && !mw2.done) pPlan(mr, mw2.shop || null); renderWish(); renderHome(); toast(mw2.t + " \u2192 " + (mto || "Unsorted")); return; }
-      if (a === "wmovenew") { var ni = $("wsMoveNew"), nv = ni ? ni.value.trim() : ""; if (!nv) { if (ni) ni.focus(); return; } var mw3 = null; wishArr().forEach(function (x) { if (x.id === k) mw3 = x; }); if (!mw3) return; mw3.shop = wishShopName(nv); WS_MOVE = null; saveWish(); akEdit(mw3); renderWish(); renderHome(); toast(mw3.t + " \u2192 " + mw3.shop); return; }
-      if (a === "wrename") { var rn = prompt("Rename shop", k); if (!rn || !rn.trim() || rn.trim() === k) return; rn = rn.trim(); var rnw = []; wishArr().forEach(function (w) { if (String(w.shop || "").toLowerCase() === k.toLowerCase()) { w.shop = rn; rnw.push(w); } }); rnw.forEach(akEdit); wishFlow().stops = wishFlow().stops.map(function (n) { return n.toLowerCase() === k.toLowerCase() ? rn : n; }); saveWish(); WS_SHOP = rn; renderWish(); return; }
+      if (a === "wmove") { WS_MOVE=WS_MOVE===k?null:k; P_MOVE=WS_MOVE?pAssignment(k):null; paintWishSheet(); return; }
+      if (a === "wmoveto") { var mp=k.split("|"), mid=mp[0], mto=mp.slice(1).join("|"), intent=WS_MOVE===mid?P_MOVE:pAssignment(mid); WS_MOVE=null; P_MOVE=null; wAssign(mid,mto,intent); if (WS_SHOP) paintWishSheet(); return; }
+      if (a === "wmovenew") { var ni=$("wsMoveNew"),nv=ni?ni.value.trim():""; if (!nv) { if (ni) ni.focus(); return; } var intent=P_MOVE; WS_MOVE=null; P_MOVE=null; wAssign(k,nv,intent); return; }
+      if (a === "wrename") { var rn = prompt("Rename shop", k); if (!rn || !rn.trim() || rn.trim() === k) return; rn = rn.trim(); var rnw = []; wishArr().forEach(function (w) { if (!(w.ak && w.ak.dir==="out" && (w.ak.on || w.ak.pub)) && !pRowOf(w) && String(w.shop || "").toLowerCase() === k.toLowerCase()) { w.shop = rn; rnw.push(w); } }); rnw.forEach(akEdit); wishFlow().stops = wishFlow().stops.map(function (n) { return n.toLowerCase() === k.toLowerCase() ? rn : n; }); saveWish(); WS_SHOP = rn; renderWish(); return; }
       if (a === "wfladd") { if (!wishFlow().stops.some(function (n) { return n.toLowerCase() === k.toLowerCase(); })) wishFlow().stops.push(k); saveWish(); renderWish(); toast(k + " added as stop " + wishFlow().stops.length); return; }
       if (a === "wflclear") { wishFlow().stops = []; saveWish(); renderWish(); return; }
       if (a === "wflskip") { wishFlow().stops.splice(+k, 1); saveWish(); closeWishSheet(); renderWish(); return; }
