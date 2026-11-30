@@ -14,25 +14,83 @@ const canonical = v => Array.isArray(v) ? "[" + v.map(canonical).join(",") + "]"
   : JSON.stringify(v);
 const refusals = new Set(["conflict","blocked","missing","refused","id-reused","missing-precondition"]);
 
-export function eligible(snapshot, sub, done) {
-  const p = snapshot?.payload;
-  if (!object(p) || !Array.isArray(p.subtasks) || (p.taskSchemaVersion != null && p.taskSchemaVersion !== 1)
-      || (p.repeatChecklist !== undefined && p.repeatChecklist !== false) || p.nextWeeklyRun != null
-      || typeof sub !== "string" || !sub || typeof done !== "boolean") return false;
-  const seen = new Set();
-  for (const t of p.subtasks) {
-    if (!object(t) || typeof t.id !== "string" || !t.id || seen.has(t.id) ||
-        typeof t.done !== "boolean" || t.parentId != null || t.occurrenceId != null ||
-        (t.archived != null && t.archived !== false) ||
-        (t.del != null && typeof t.del !== "boolean") ||
-        (t.u != null && (!Number.isSafeInteger(t.u) || t.u < 0 || t.u >= Number.MAX_SAFE_INTEGER))) return false;
+function flatTasks(snapshot,allowEmpty=false) {
+  const p=snapshot?.payload;
+  if (!object(p) || (p.taskSchemaVersion!==undefined && p.taskSchemaVersion!==1) ||
+      (p.repeatChecklist!==undefined && p.repeatChecklist!==false) || p.nextWeeklyRun!=null) return null;
+  const tasks=allowEmpty && p.subtasks==null ? [] : p.subtasks;
+  if (!Array.isArray(tasks)) return null;
+  const seen=new Set();
+  for (const t of tasks) {
+    if (!object(t) || typeof t.id!=="string" || !t.id || seen.has(t.id) ||
+        typeof t.done!=="boolean" || t.parentId!=null || t.occurrenceId!=null ||
+        (t.archived!=null && t.archived!==false) || (t.del!=null && typeof t.del!=="boolean") ||
+        (t.u!=null && (!Number.isSafeInteger(t.u) || t.u<0 || t.u>=Number.MAX_SAFE_INTEGER))) return null;
     seen.add(t.id);
   }
-  const t = p.subtasks.find(t => t.id === sub);
-  return !!t && t.del !== true && t.src == null;
+  return tasks;
+}
+const subId=x=>typeof x==="string" && !!x;
+export function eligible(snapshot,sub,done) {
+  if (!subId(sub) || typeof done!=="boolean") return false;
+  const t=flatTasks(snapshot)?.find(t=>t.id===sub);
+  return !!t && t.del!==true && t.src==null;
+}
+const keys=(x,expected)=>object(x) && Object.keys(x).length===expected.length && expected.every(k=>Object.hasOwn(x,k));
+function validDate(v,time) {
+  if (v==="") return true;
+  if (typeof v!=="string" || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}(T([01][0-9]|2[0-3]):[0-5][0-9])?$/.test(v) ||
+      (!time && v.length!==10) || v.startsWith("0000-")) return false;
+  const d=new Date(v.slice(0,10)+"T00:00:00Z");
+  return !Number.isNaN(+d) && d.toISOString().slice(0,10)===v.slice(0,10);
+}
+function validEdit(sub,change) {
+  if (!object(change)) return false;
+  switch(change.kind) {
+    case "add": return subId(sub) && keys(change,["kind","title"]) && typeof change.title==="string" && !!change.title.trim();
+    case "remove": case "park": case "unpark": return subId(sub) && keys(change,["kind"]);
+    case "reorder": return sub===null && keys(change,["kind","ids"]) && Array.isArray(change.ids) &&
+      change.ids.every(subId) && new Set(change.ids).size===change.ids.length;
+    case "edit": {
+      const f=change.fields;
+      if (!subId(sub) || !keys(change,["kind","fields"]) || !object(f) || !Object.keys(f).length) return false;
+      return Object.entries(f).every(([k,v])=>{
+        switch(k) {
+          case "t": return typeof v==="string" && !!v.trim();
+          case "loc": return typeof v==="string";
+          case "when": return validDate(v,true);
+          case "rv": return validDate(v,false);
+          case "md": return ["b","p","o"].includes(v);
+          case "urg": case "dl": return typeof v==="boolean";
+          case "tag": return [null,"","ca","cd","cw","td"].includes(v);
+          case "ctx": return Array.isArray(v) && v.every(s=>typeof s==="string" && !!s.trim()) && new Set(v).size===v.length;
+          default: return false;
+        }
+      });
+    }
+    default:return false;
+  }
+}
+export function eligibleEdit(snapshot,sub,change) {
+  if (!validEdit(sub,change)) return false;
+  const tasks=flatTasks(snapshot,change.kind==="add");
+  if (!tasks) return false;
+  if (change.kind==="reorder") return tasks.length===change.ids.length &&
+    tasks.every(t=>t.src==null && change.ids.includes(t.id));
+  const t=tasks.find(t=>t.id===sub);
+  if (change.kind==="add") return !t;
+  if (!t || t.del===true || t.src!=null) return false;
+  if (change.kind==="edit") {
+    const f=change.fields,next={...t,...f};
+    if ((Object.hasOwn(f,"when")||Object.hasOwn(f,"dl")) && next.dl===true && !next.when) return false;
+    if (Object.hasOwn(f,"rv") && next.rv && next.lat!==true) return false;
+  }
+  return true;
 }
 
-export function openRevisionCompletion({client, owner, board, epoch, token, current}) {
+// Explicit opt-in: the completion-only view must never dispatch a retained
+// non-completion edit just because it shares the same durable queue.
+export function openRevisionCompletion({client, owner, board, epoch, token, current, allowEdits=false}) {
   if (!uuid(owner) || typeof board !== "string" || !board.trim() || !uuid(epoch) ||
       typeof current !== "function") throw Error("Verified account, board and enrollment required");
   const scope = Object.freeze({owner,board,epoch,token});
@@ -73,11 +131,15 @@ export function openRevisionCompletion({client, owner, board, epoch, token, curr
     const intent=op.intent;
     if (op.owner!==owner || op.board!==board || op.epoch!==epoch || op.batch ||
         !uuid(op.id) || !itemKey(op.item) || !version(op.base) || op.base>=Number.MAX_SAFE_INTEGER ||
-        !object(intent) || Object.keys(intent).length!==3 || intent.field!=="done" ||
-        typeof intent.sub!=="string" || !intent.sub || typeof intent.value!=="boolean")
+        !keys(intent,["field","sub","value"]))
       throw Error("Retained operation needs review");
-    const result=await rpc("complete",{p_board:board,p_item:op.item,p_epoch:epoch,
-      p_operation:op.id,p_base:op.base,p_sub:intent.sub,p_done:intent.value});
+    const args={p_board:board,p_item:op.item,p_epoch:epoch,p_operation:op.id,p_base:op.base,p_sub:intent.sub};
+    let result;
+    if (intent.field==="done" && subId(intent.sub) && typeof intent.value==="boolean")
+      result=await rpc("complete",{...args,p_done:intent.value});
+    else if (allowEdits===true && intent.field==="edit" && validEdit(intent.sub,intent.value))
+      result=await rpc("edit_task",{...args,p_change:intent.value});
+    else throw Error("Retained operation needs an edit-capable review");
     if (result.status==="applied" || result.status==="replayed") {
       if (result.version!==op.base+1) throw Error("Unconfirmed revision acknowledgment");
       // Persist a fresh authoritative read before the outbox may dequeue.
@@ -108,6 +170,17 @@ export function openRevisionCompletion({client, owner, board, epoch, token, curr
     assertScope();
     return id;
   }
+  async function enqueueEdit(item,base,sub,change) {
+    if (allowEdits!==true || !itemKey(item) || !version(base) || !validEdit(sub,change))
+      throw Error("Task edit is not eligible at the displayed revision");
+    const retained=copy(change);
+    const state=await inspect(),snapshot=state.snapshots.find(s=>s.item===item);
+    if (snapshot?.revision!==base || !eligibleEdit(snapshot,sub,retained))
+      throw Error("Task edit is not eligible at the displayed revision");
+    const id=await queue.enqueue(item,base,{field:"edit",sub,value:retained});
+    assertScope();
+    return id;
+  }
   async function sync(item) {
     // An unavailable endpoint, missing enrollment or changed epoch is a
     // blocker, not a signal to activate a legacy write.
@@ -118,15 +191,17 @@ export function openRevisionCompletion({client, owner, board, epoch, token, curr
   async function review(id, observedBase, retry) {
     if (typeof retry!=="boolean") throw Error("Choose an explicit review action");
     const state=await inspect(), draft=state.operations.find(o=>o.id===id && o.status==="review");
-    if (!draft) throw Error("Review draft is not available");
+    if (!draft || (draft.intent?.field!=="done" && !(allowEdits===true && draft.intent?.field==="edit")))
+      throw Error("Review draft is not available to this view");
     if (retry) {
       const snapshot=state.snapshots.find(s=>s.item===draft.item);
       if (draft.reason!=="conflict" || snapshot?.revision!==observedBase ||
-          !eligible(snapshot,draft.intent.sub,draft.intent.value))
+          !(draft.intent.field==="done" ? eligible(snapshot,draft.intent.sub,draft.intent.value)
+            : eligibleEdit(snapshot,draft.intent.sub,draft.intent.value)))
         throw Error("Refresh and review an eligible conflict first");
     }
     await queue.resolveReview(id,observedBase,retry);
     assertScope();
   }
-  return Object.freeze({pull,inspect,enqueue,sync,review});
+  return Object.freeze({pull,inspect,enqueue,enqueueEdit,sync,review});
 }

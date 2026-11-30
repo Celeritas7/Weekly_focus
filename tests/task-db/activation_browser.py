@@ -72,17 +72,22 @@ def check_activation_browser(connect, browser):
                 if name=="read_entry":
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(BOARD,ITEM)).fetchall()
                     return {"data":[dict(epoch=str(e),revision=v,payload=p) for e,v,p in rows],"error":None}
-                assert name=="complete"
-                assert set(args)=={"p_board","p_item","p_epoch","p_operation","p_base","p_sub","p_done"}
-                status,ver=db.execute("select * from wf_activation.complete(%s,%s,%s,%s,%s,%s,%s)",
-                    (BOARD,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],args["p_done"])).fetchone()
+                assert name in ("complete","edit_task")
+                last="p_done" if name=="complete" else "p_change"
+                assert set(args)=={"p_board","p_item","p_epoch","p_operation","p_base","p_sub",last}
+                if name=="complete":
+                    status,ver=db.execute("select * from wf_activation.complete(%s,%s,%s,%s,%s,%s,%s)",
+                        (BOARD,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],args[last])).fetchone()
+                else:
+                    status,ver=db.execute("select * from wf_activation.edit_task(%s,%s,%s,%s,%s,%s,%s::jsonb)",
+                        (BOARD,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],json.dumps(args[last]))).fetchone()
                 return {"data":[dict(status=status,version=ver)],"error":None}
         page.expose_function("fixtureRpc",rpc)
         page.goto("http://localhost/")
         return context,page
 
-    def boot(page, epoch=EPOCH):
-        page.evaluate("""async ([owner,board,epoch,token])=>{
+    def boot(page, epoch=EPOCH, allow_edits=False):
+        page.evaluate("""async ([owner,board,epoch,token,allowEdits])=>{
             const {openRevisionCompletion}=await import('/wf-revision-completion.mjs');
             window.active=true; window.drop=false; window.dropRead=false; window.failRead=false; window.switchAfter=false;
             const client={rpc(name,args){return {async setHeader(key,value){
@@ -94,8 +99,8 @@ def check_activation_browser(connect, browser):
                 if(name==='read_entry' && window.failRead){window.failRead=false;throw Error('lost fresh read');}
                 return reply;
             }}}};
-            window.q=openRevisionCompletion({client,owner,board,epoch,token,current:()=>window.active});
-        }""",[OWNER,BOARD,epoch,TOKEN])
+            window.q=openRevisionCompletion({client,owner,board,epoch,token,allowEdits,current:()=>window.active});
+        }""",[OWNER,BOARD,epoch,TOKEN,allow_edits])
 
     def expect_error(page, expression, needle):
         message=page.evaluate("""async expression=>{try{await eval(expression);return '';}catch(e){return e.message;}}""",expression)
@@ -184,6 +189,38 @@ def check_activation_browser(connect, browser):
     finally:
         ctx.close();other_ctx.close()
     check_rendered_completion(connect, device, calls)
+    ctx,pc=device()
+    remote,phone=device()
+    try:
+        for page in (pc,phone):
+            boot(page,allow_edits=True)
+            assert page.evaluate("q.pull('app:transport')")["revision"]==12
+        pc.evaluate("""q.enqueueEdit('app:transport',12,'new-task',{kind:'add',title:'New checklist item'})""")
+        assert pc.evaluate("q.sync('app:transport')")["revision"]==13
+        expect_error(phone,"q.enqueueEdit('app:transport',12,'leaf',{kind:'edit',fields:{src:'forged'}})","not eligible")
+        phone.evaluate("""q.enqueueEdit('app:transport',12,'leaf',{kind:'edit',fields:{t:'Reviewed title'}})""")
+        assert phone.evaluate("q.sync('app:transport')")["revision"]==13
+        draft=state(phone)["operations"][0]
+        assert draft["reason"]=="conflict" and draft["base"]==12
+        phone.evaluate("id=>q.review(id,13,true)",draft["id"])
+        assert phone.evaluate("q.sync('app:transport')")["revision"]==14
+        assert phone.evaluate("q.pull('app:transport')")["payload"]["subtasks"][0]["t"]=="Reviewed title"
+        assert pc.evaluate("q.pull('app:transport')")["revision"]==14
+        pc.evaluate("""q.enqueueEdit('app:transport',14,'new-task',{kind:'remove'})""")
+        pc.reload();boot(pc)
+        retained=state(pc)["operations"][0]
+        expect_error(pc,"q.sync('app:transport')","edit-capable")
+        assert state(pc)["operations"][0]==retained
+        assert pc.evaluate("q.pull('app:transport')")["revision"]==14
+        boot(pc,allow_edits=True)
+        assert pc.evaluate("q.sync('app:transport')")["revision"]==15
+        final=pc.evaluate("q.pull('app:transport')")["payload"]
+        assert final["notes"]=="retain" and final["subtasks"][0]["rating"]==4
+        assert final["subtasks"][1]["id"]=="new-task" and final["subtasks"][1]["del"] is True
+        assert state(pc)["operations"]==[]
+        print("PASS enrolled flat edits: browser add, stale rename review, reload, completion-only refusal and tombstone")
+    finally:
+        ctx.close();remote.close()
 
 
 def check_rendered_completion(connect, device, calls):
