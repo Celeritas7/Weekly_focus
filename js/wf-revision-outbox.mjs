@@ -41,7 +41,7 @@ export function openTaskOutbox(owner, board, transport, epoch) {
         return id;
       }
       if (epoch !== undefined && (base !== snapshot.revision ||
-          state.operations.some(op => op.item === item || op.batch)))
+          state.operations.some(op => op.item === item || op.batch || item === "__lifecycle" || op.item === "__lifecycle")))
         throw new Error("Refresh or review the pending edit before changing this task");
       state.operations.push({ id, item, base, intent, status: "pending" });
       return id;
