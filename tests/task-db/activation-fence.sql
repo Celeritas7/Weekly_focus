@@ -141,7 +141,10 @@ BEGIN
   END IF;
   -- Serialize against maintenance. Enrollment changes in this fixture are
   -- admin-only and performed under an exclusive entry-table lock.
-  LOCK TABLE wf_activation.entries IN ROW EXCLUSIVE MODE;
+  -- A zero-row UPDATE takes the required table lock using only the
+  -- granted timestamp column privilege (LOCK TABLE would require broader
+  -- table-level privileges). It cannot touch any entry or fire row triggers.
+  UPDATE wf_activation.entries SET updated_at=updated_at WHERE false;
   SELECT n.epoch INTO enrolled_epoch FROM wf_activation.enrollment n
     WHERE n.user_id=actor AND n.board_id=p_board;
   IF NOT FOUND OR enrolled_epoch IS DISTINCT FROM p_epoch THEN
