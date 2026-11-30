@@ -584,8 +584,12 @@ def check_rendered_lifecycle(connect, device, calls):
 
         click(phone,"Sync board")
         status(phone,"Synced · revision 9")
-        click(pc,"Open Renamed project")
         desktop.set_offline(True)
+        # Wait for the intentional transition lock to clear before opening
+        # a new editor. Still prove the edit requires no network and is durable.
+        status(pc,"Offline · saved revision 9")
+        click(pc,"Open Renamed project")
+        expect(pc.locator('#bsBody [data-act="rename"]')).to_be_enabled()
         before=len(calls)
         field(pc,"rename","Offline project")
         expect(pc.locator("#lifecycle-view-status")).to_contain_text("Offline project")
