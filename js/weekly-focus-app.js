@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v194", BUILD_N = 194;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v195", BUILD_N = 195;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -2115,17 +2115,87 @@
   }
 
   var taskReminderPanel = null;
-  function reminderButton() { return '<button type="button" data-act="subreminder" title="Akatsuki reminder schedule and status" aria-label="Akatsuki reminder schedule and status" style="min-height:36px;padding:4px 8px;border:1px solid currentColor;border-radius:8px;background:transparent;color:inherit;cursor:pointer">Reminder</button>'; }
-  async function openSubReminder(key, sid) {
-    try {
-      if(!sb || !session || !cloud.board) throw new Error('Sign in to your board before setting a reminder.');
-      if(!window.AkatsukiBroadcastPanel) throw new Error('Reminder editor did not load. Reopen online.');
-      var task=activeSubs(subs(key)).find(function(x){return x.id===sid;});
-      if(!task) throw new Error('This checklist item is no longer available.');
-      if(!taskReminderPanel)taskReminderPanel=window.AkatsukiBroadcastPanel(sb,{app:'wf',hideLauncher:true}).mount();
-      await taskReminderPanel.openTask({sourceTaskId:JSON.stringify([cloud.board,key,sid]),title:String(task.t||'Checklist task').slice(0,120),type:'do',category:'general',url:'https://celeritas7.github.io/Weekly_focus/',body:'Reminder for a Weekly Focus checklist item. Reminder completion is separate from the checklist checkbox.'});
-    }catch(error){toast(error.message||String(error));}
+  // SEC1-C: the alarm belongs to an authenticated client/account; the
+  // editor additionally belongs to the board generation. Neither uses the
+  // mutable native client to authorize reminder requests.
+  var reminderAccount = null, reminderEditor = null, reminderAuthRevision = 0, reminderLogoutFence = null;
+  function reminderOwner() {
+    if (!syncReady() || reminderLogoutFence && reminderLogoutFence.client===sb) return null;
+    var u=session && session.user, token=session && session.access_token;
+    return u && typeof u.id==="string" && u.id && u.is_anonymous!==true &&
+      typeof token==="string" && token ? u.id : null;
   }
+  function reminderAccountCurrent(scope) {
+    return !!(scope && reminderAccount===scope && scope.native===sb &&
+      scope.owner===reminderOwner() && scope.url===cloud.url && scope.key===cloud.key);
+  }
+  function reminderEditorCurrent(scope) {
+    return !!(scope && reminderEditor===scope && reminderAccountCurrent(scope.account) &&
+      scope.generation===boardScope && scope.board===cloud.board);
+  }
+  function closeReminderEditor() {
+    var panel=taskReminderPanel;
+    reminderEditor=null;taskReminderPanel=null;
+    try { if(panel)panel.unmount(); } catch(e) {}
+  }
+  function stopReminderAccount() {
+    var scope=reminderAccount;
+    reminderAccount=null;closeReminderEditor();
+    if(!scope)return;
+    clearTimeout(scope.timer);
+    var feed=scope.feed;scope.feed=null;scope.client=null;
+    try { if(feed)feed.stop(); } catch(e) {}
+  }
+  function currentReminderAccount() {
+    var owner=reminderOwner();
+    if(reminderAccount && !reminderAccountCurrent(reminderAccount))stopReminderAccount();
+    if(!owner)return null;
+    if(!reminderAccount)reminderAccount={owner:owner,native:sb,url:cloud.url,key:cloud.key,feed:null,client:null,timer:null};
+    return reminderAccount;
+  }
+  function reminderTransport(scope,current) {
+    // Same project, same signed-in owner, separate non-persisted transport.
+    // The SDK's deferred token lookup must never borrow another account.
+    return window.supabase.createClient(scope.url,scope.key,{
+      accessToken:async function(){
+        if(!current())throw Error("Reminder account or board changed. Reopen after signing in.");
+        return session.access_token;
+      },
+      auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},
+      global:{headers:{"x-akatsuki-app":"wf"},fetch:async function(input,init){
+        if(!current())throw Error("Reminder account or board changed. Reopen after signing in.");
+        if(navigator.onLine===false)throw Error("Reminders need a live connection. Reconnect and try again.");
+        var response=await fetch(input,Object.assign({},init,{cache:"no-store"}));
+        if(!current())throw Error("Reminder account or board changed. Reopen after signing in.");
+        return response;
+      }}
+    });
+  }
+  async function openSubReminder(key,sid) {
+    var account=null,editor=null,generation=boardScope,board=cloud&&cloud.board;
+    try {
+      account=currentReminderAccount();
+      if(!account || !board)throw Error("Sign in to your board before setting a reminder.");
+      if(!window.AkatsukiBroadcastPanel)throw Error("Reminder editor did not load. Reopen online.");
+      var task=activeSubs(subs(key)).find(function(x){return x.id===sid;});
+      if(!task)throw Error("This checklist item is no longer available.");
+      if(!reminderEditorCurrent(reminderEditor) || !taskReminderPanel){
+        closeReminderEditor();
+        editor={account:account,board:board,generation:generation};
+        reminderEditor=editor;
+        var current=function(){return reminderEditorCurrent(editor);};
+        var client=reminderTransport(account,current);
+        taskReminderPanel=window.AkatsukiBroadcastPanel(client,{app:"wf",hideLauncher:true,isCurrent:current}).mount();
+      }else editor=reminderEditor;
+      if(!reminderEditorCurrent(editor))return;
+      await taskReminderPanel.openTask({sourceTaskId:JSON.stringify([board,key,sid]),title:String(task.t||"Checklist task").slice(0,120),type:"do",category:"general",url:"https://celeritas7.github.io/Weekly_focus/",body:"Reminder for a Weekly Focus checklist item. Reminder completion is separate from the checklist checkbox."});
+    }catch(error){
+      if(generation===boardScope && board===(cloud&&cloud.board) &&
+        (!account||reminderAccountCurrent(account)) && (!editor||reminderEditorCurrent(editor)))toast(error.message||String(error));
+    }
+  }
+
+  function reminderButton() { return '<button type="button" data-act="subreminder" title="Akatsuki reminder schedule and status" aria-label="Akatsuki reminder schedule and status" style="min-height:36px;padding:4px 8px;border:1px solid currentColor;border-radius:8px;background:transparent;color:inherit;cursor:pointer">Reminder</button>'; }
   function detailHtml(id) {
     var e = getEntry(id), it = itemById(id), pri = priOf(id);
     var editAttrs=previewEditAttrs(id), lifeAttrs=lifecycleAttrs();
@@ -3626,23 +3696,40 @@
     var exp = (session.expires_at || 0) * 1000;
     if (force && Date.now() - FA_T < 60000) force = false;   // a forced refresh at most once a minute
     if (force || (exp && exp < Date.now() + 60000)) {
-      FA_T = Date.now(); var scope = boardScope, owner = session.user.id;
-      try { var r = await sb.auth.refreshSession(); if (scope === boardScope && session && session.user.id === owner &&
-        r && r.data && r.data.session && r.data.session.user.id === owner) session = r.data.session; } catch (e) {}
+      FA_T = Date.now(); var scope = boardScope, owner = session.user.id, client=sb, revision=reminderAuthRevision;
+      try { var r = await client.auth.refreshSession(); if (client===sb && revision===reminderAuthRevision && scope === boardScope &&
+        session && session.user.id === owner && r && r.data && r.data.session && r.data.session.user.id === owner) {
+        session = r.data.session;scheduleBroadcast();
+      } } catch (e) {}
     }
   }
   function syncNow() { return freshAuth().then(function () { if (!syncReady()) return; flushOutbox(); cloudPullInventory(false); cloudPullEntries(); cloudPullGroups(); }); }
 
   function startBroadcast() {
-    if (!sb || !window.AkatsukiBroadcast || window.__wfBroadcast) return;
-    try { window.AkatsukiBroadcast(sb, 'wf').start(); window.__wfBroadcast = true; }
-    catch (e) { console.warn('[wf] Reminder overlay could not start', e && e.message); }
+    var scope=currentReminderAccount();
+    if(!scope||scope.feed||!window.AkatsukiBroadcast)return;
+    try {
+      var current=function(){return reminderAccountCurrent(scope);};
+      scope.client=reminderTransport(scope,current);
+      scope.feed=window.AkatsukiBroadcast(scope.client,"wf",{owner:scope.owner,isCurrent:current});
+      scope.feed.start();
+    } catch(e) {
+      try{if(scope.feed)scope.feed.stop();}catch{}
+      scope.feed=null;scope.client=null;
+      console.warn("[wf] Reminder overlay could not start");
+    }
+  }
+  function scheduleBroadcast() {
+    var scope=currentReminderAccount();
+    if(!scope||scope.feed||!window.AkatsukiBroadcast)return;
+    clearTimeout(scope.timer);
+    scope.timer=setTimeout(function(){if(reminderAccountCurrent(scope))startBroadcast();},0);
   }
   // Optional cross-app downloads may finish before or after the local app.
-  // They must never hold up sign-in, rendering, or service-worker installation.
-  document.addEventListener('load', function (e) {
-    if (e.target && /\/akatsuki-broadcast\.js(?:[?#]|$)/.test(e.target.src || '')) startBroadcast();
-  }, true);
+  // Never hold up sign-in, rendering, or service-worker installation.
+  document.addEventListener("load",function(e){
+    if(e.target&&/\/akatsuki-broadcast\.js(?:[?#]|$)/.test(e.target.src||""))scheduleBroadcast();
+  },true);
   function ensureClient() {
     if (sb) return sb;
     if (!cloudConfigured() || typeof window.supabase === "undefined") return null;
@@ -3652,14 +3739,23 @@
     });
     window.__wfSb = sb;   // shared with wf-cc-bridge-v2.js so it uses this signed-in session
     window.dispatchEvent(new Event("wf-client-change"));
-    startBroadcast();
-
-    var sub = sb.auth.onAuthStateChange(function (event, sess) {
+    var authClient=sb;
+    var sub = authClient.auth.onAuthStateChange(function (event, sess) {
+      // An unsubscribed or replaced client can still have a queued callback.
+      if(authClient!==sb)return;
+      ++reminderAuthRevision;
+      var uidNow=sess&&sess.user?sess.user.id:null, closing=reminderLogoutFence;
+      if(closing&&closing.client===authClient){
+        if(event==="SIGNED_OUT"&&!uidNow || uidNow&&uidNow!==closing.owner ||
+          closing.confirmed&&event==="SIGNED_IN"&&uidNow)reminderLogoutFence=null;
+        else if(closing.confirmed&&uidNow)return;
+      }
       session = sess || null;
-      var uidNow = session && session.user ? session.user.id : null;
-      if (event === "SIGNED_OUT" || (uidNow && lastUid && uidNow !== lastUid)) { if(taskReminderPanel){taskReminderPanel.unmount();taskReminderPanel=null;} resetBoardState(); ENTER = true; renderAll(); }   // v100
+      if(reminderAccount&&!reminderAccountCurrent(reminderAccount))stopReminderAccount();
+      if (event === "SIGNED_OUT" || (uidNow && lastUid && uidNow !== lastUid)) { resetBoardState(); ENTER = true; renderAll(); }   // v100
       if (uidNow) { lastUid = uidNow; try { localStorage.setItem("wf2_last_uid", uidNow); } catch (e) {} }
       renderAuthUI(); updateCloudStatus();
+      scheduleBroadcast(); // defer all optional reminder transport work until after this Auth callback
       var cm = $("cloudModal"); if (cm && cm.classList.contains("open")) cloudSetStatus(cloudSummary());
       if ((event === "SIGNED_IN" || event === "INITIAL_SESSION") && syncReady()) Promise.resolve(initialSync()).then(akStart);
       else if (event === "TOKEN_REFRESHED" && syncReady()) { if (!synced0) Promise.resolve(initialSync()).then(akStart); else flushOutbox(); }   // v105: an offline open with an expired token syncs here, once the token refreshes
@@ -3668,7 +3764,13 @@
     authSub = sub && sub.data ? sub.data.subscription : null;
     return sb;
   }
-  function dropClient() { akReset(); if(taskReminderPanel){taskReminderPanel.unmount();taskReminderPanel=null;} if (authSub) { try { authSub.unsubscribe(); } catch (e) {} authSub = null; } sb = null; window.__wfSb = null; session = null; window.dispatchEvent(new Event("wf-client-change")); }
+  function dropClient() {
+    stopReminderAccount();reminderLogoutFence=null;++reminderAuthRevision;
+    akReset();
+    var sub=authSub;authSub=null;sb=null;window.__wfSb=null;session=null;
+    if(sub){try{sub.unsubscribe();}catch(e){}}
+    window.dispatchEvent(new Event("wf-client-change"));
+  }
 
   function queue(qkey, op) { outbox[qkey] = op; saveOutbox(); flushOutbox(); updateCloudStatus(); }
   /* ---- v102 guards: never let one save empty a list the cloud still has. SNAP = last copy seen in the cloud. ---- */
@@ -5678,6 +5780,7 @@
     if (!next.url || !next.key) { cloudSetStatus("Enter your Supabase Project URL and key, then save.", true); return false; }
     if (!urlLooksRight(next.url)) { cloudSetStatus("That doesn\u2019t look like a Supabase project URL. It must be exactly the <b>Project URL</b> from Settings \u2192 API, like <code>https://abcdwxyz12345678ijkl.supabase.co</code> \u2014 check it for typos.", true); return false; }
     var changed = !cloud || cloud.url !== next.url || cloud.key !== next.key;
+    if(cloud&&cloud.board!==next.board)closeReminderEditor();
     cloud = next; saveCloud();
     if (changed) dropClient();
     cloudSetStatus("Checking the connection\u2026");
@@ -5687,6 +5790,33 @@
     if (syncReady()) { initialSync(); cloudSetStatus("Connection verified \u2713 \u2014 board <b>" + esc(cloud.board) + "</b> is syncing."); }
     else cloudSetStatus("Connection verified \u2713 Now enter your email below and type the <b>6-digit code</b> from the email to start syncing board <b>" + esc(cloud.board) + "</b>.");
     return true;
+  }
+  async function signOutBoard() {
+    var client=sb,generation=boardScope,owner=session&&session.user?session.user.id:null;
+    if(reminderLogoutFence&&reminderLogoutFence.pending)return;
+    if (client && syncReady() && navigator.onLine) { try { await flushOutbox(); } catch (e) {} }   // preserve the existing pre-logout flush/confirmation
+    if(client!==sb||generation!==boardScope||owner!==(session&&session.user?session.user.id:null))return;
+    var n=pendingCount();
+    if(n&&!confirm(n+(n>1?" changes haven\u2019t":" change hasn\u2019t")+" reached the cloud yet"+(navigator.onLine?"":" (you\u2019re offline)")+".\n\nSigning out now discards "+(n>1?"them":"it")+" on this device. Sign out anyway?")){
+      cloudSetStatus("Still signed in. "+n+" change"+(n>1?"s":"")+" waiting to upload \u2014 "+(navigator.onLine?"retrying now.":"they go up when you\u2019re back online."),true);
+      flushOutbox();return;
+    }
+    var gone=[obKey(),heldKey(),cacheKey(),fgScopeKey(),weekRowsKey(),weekDraftSelectionKey(),taskConfirmedKey(),boardConfirmedKey()];
+    var closing={client:client,owner:owner,pending:true,confirmed:false};
+    reminderLogoutFence=closing;++reminderAuthRevision;stopReminderAccount();
+    try {
+      if(client){var result=await client.auth.signOut();if(result&&result.error)throw result.error;}
+    }catch(e){
+      closing.pending=false;
+      if(client===sb&&reminderLogoutFence===closing)cloudSetStatus("Sign-out could not be confirmed. Reminders are closed. Your saved work is kept; retry sign-out or reload.",true);
+      return;
+    }
+    closing.pending=false;closing.confirmed=true;
+    // A new login/board must never be reset by a late old sign-out reply.
+    if(client!==sb||session&&(generation!==boardScope||owner!==session.user.id))return;
+    gone.forEach(function(k){try{if(k)localStorage.removeItem(k);}catch(e){}});
+    session=null;resetBoardState();renderAll();renderAuthUI();updateCloudStatus();
+    cloudSetStatus("Signed out. Sync pauses until you sign in again \u2014 your data stays in the cloud under the account you used.");
   }
   function fillCloud() {}   // connection fields are gone — the build is pre-wired via config.js
   function wireCloud() {
@@ -5728,18 +5858,7 @@
         });
       });
     };
-    $("cloudSignOut").onclick = async function () {
-      if (sb && syncReady() && navigator.onLine) { try { await flushOutbox(); } catch (e) {} }   // v100: upload queued edits before the session goes away
-      var n = pendingCount();   // v105: never sign out over unsent changes without saying so
-      if (n && !confirm(n + (n > 1 ? " changes haven\u2019t" : " change hasn\u2019t") + " reached the cloud yet" + (navigator.onLine ? "" : " (you\u2019re offline)") + ".\n\nSigning out now discards " + (n > 1 ? "them" : "it") + " on this device. Sign out anyway?")) {
-        cloudSetStatus("Still signed in. " + n + " change" + (n > 1 ? "s" : "") + " waiting to upload \u2014 " + (navigator.onLine ? "retrying now." : "they go up when you\u2019re back online."), true); flushOutbox(); return;
-      }
-      var gone = [obKey(), heldKey(), cacheKey(), fgScopeKey(), weekRowsKey(), weekDraftSelectionKey(), taskConfirmedKey(), boardConfirmedKey()];   // v105: this account's local copy and queue leave with it
-      if (sb) { try { await sb.auth.signOut(); } catch (e) {} }
-      gone.forEach(function (k) { try { if (k) localStorage.removeItem(k); } catch (e) {} });
-      session = null; resetBoardState(); renderAll(); renderAuthUI(); updateCloudStatus();   // v100: never carry one account's board into the next
-      cloudSetStatus("Signed out. Sync pauses until you sign in again \u2014 your data stays in the cloud under the account you used.");
-    };
+    $("cloudSignOut").onclick = signOutBoard;
   }
 
   /* ============================================================
@@ -5983,7 +6102,7 @@
      boards AND on sign-out / account change — otherwise the old account's data (incl. meta.cvault)
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
-    boardScope++; flushing = false; boardWriteFlight=null;
+    boardScope++;closeReminderEditor();flushing = false; boardWriteFlight=null;
     fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false; if (typeof weekResetSync === "function") weekResetSync();
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
@@ -5993,7 +6112,6 @@
   var lastUid = null;   // v100: user id of the last pull — a different account must start from a clean board
   function switchBoard(name) {
     if(lifecyclePreview()){closeBoardMenu();toast("This isolated preview is pinned to its reserved board.");return;}
-    if(taskReminderPanel){taskReminderPanel.unmount();taskReminderPanel=null;}
     name = (name || "").trim(); if (!name || name === cloud.board) { closeBoardMenu(); return; }
     cloud.board = name;
     try { localStorage.setItem("wf2_active_board", name); } catch (e) {}

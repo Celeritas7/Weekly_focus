@@ -15,4 +15,7 @@ jobs:
           node-version: '24'
       - run: node --test tests/task-data.cjs tests/task-engine.cjs tests/week-history.cjs tests/roadmap-ack.cjs tests/roadmap-publication.cjs tests/cost-reply-durability.cjs tests/focus-group-scope.cjs tests/outbound-ownership.cjs tests/cc-reflection.cjs
       - run: node tests/task-reminders.cjs
+      - name: Install isolated reminder DOM test dependency
+        run: npm install --no-save --package-lock=false --ignore-scripts happy-dom@20.8.4
+      - run: node --test tests/reminder-account.cjs
       - run: node --check js/weekly-focus-app.js && node --check js/wf-task-data.js && node --check js/wf-task-engine.js && node --check js/akatsuki-client.js && node --check js/akatsuki-banner.js && node --check js/wf-purchase-adapter.js && node --check js/wf-cc-bridge-v2.js

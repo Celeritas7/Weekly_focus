@@ -5,7 +5,10 @@ const start=source.indexOf('  var taskReminderPanel = null;'),end=source.indexOf
 function fixture(){
   const opened=[],errors=[],rows=[{id:'s1',t:'Review chapter',done:false},{id:'gone',t:'Deleted',del:true}];
   const panel={mount(){return this},async openTask(seed){opened.push(seed)},unmount(){}};
-  const ctx={sb:{},session:{user:{id:'one'}},cloud:{board:'board/a'},window:{AkatsukiBroadcastPanel:(client,options)=>{assert.equal(options.app,'wf');assert.equal(client,ctx.sb);assert.equal(options.hideLauncher,true);return panel}},activeSubs:a=>a.filter(x=>!x.del),subs:()=>rows,toast:m=>errors.push(m)};
+  const ctx={sb:{},session:{user:{id:'one'},access_token:'fixture-token'},cloud:{url:'https://fixture.supabase.co',key:'fixture',board:'board/a'},boardScope:0,clearTimeout(){},navigator:{onLine:true},
+    syncReady:()=>!!(ctx.sb&&ctx.session&&ctx.cloud.board),
+    window:{supabase:{createClient:(_url,_key,options)=>({options})},AkatsukiBroadcastPanel:(client,options)=>{assert.equal(options.app,'wf');assert.notEqual(client,ctx.sb);assert.equal(options.hideLauncher,true);assert(options.isCurrent());return panel}},
+    activeSubs:a=>a.filter(x=>!x.del),subs:()=>rows,toast:m=>errors.push(m)};
   vm.createContext(ctx);vm.runInContext(source.slice(start,end),ctx);
   return {ctx,opened,errors,rows};
 }
@@ -26,7 +29,7 @@ test('F3 reminder identity distinguishes boards and projects with identical leaf
 test('F3 signed-out, deleted and unavailable editor requests do not open a reminder',async()=>{
   const {ctx,opened,errors}=fixture();
   ctx.session=null;await ctx.openSubReminder('app:a','s1');assert.match(errors.at(-1),/Sign in/);
-  ctx.session={user:{id:'one'}};await ctx.openSubReminder('app:a','gone');assert.match(errors.at(-1),/no longer available/);
+  ctx.session={user:{id:'one'},access_token:'fixture-token'};await ctx.openSubReminder('app:a','gone');assert.match(errors.at(-1),/no longer available/);
   ctx.window.AkatsukiBroadcastPanel=null;await ctx.openSubReminder('app:a','s1');assert.match(errors.at(-1),/did not load/);
   assert.equal(opened.length,0);
 });
