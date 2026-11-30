@@ -60,7 +60,7 @@ def check_activation_browser(connect, browser):
     def boot(page, epoch=EPOCH):
         page.evaluate("""async ([owner,board,epoch,token])=>{
             const {openRevisionCompletion}=await import('/wf-revision-completion.mjs');
-            window.active=true; window.drop=false; window.dropRead=false; window.switchAfter=false;
+            window.active=true; window.drop=false; window.dropRead=false; window.failRead=false; window.switchAfter=false;
             const client={rpc(name,args){return {async setHeader(key,value){
                 if(key!=='Authorization')throw Error('Missing pinned token');
                 const reply=await fixtureRpc(name,args,value);
@@ -121,6 +121,7 @@ def check_activation_browser(connect, browser):
         pc.evaluate("window.dropRead=true")
         expect_error(pc,"q.sync('app:transport')","lost fresh read")
         assert state(pc)["operations"][0]==pending
+        pc.evaluate("window.dropRead=false")
         assert pc.evaluate("q.sync('app:transport')")["revision"]==5
         assert state(pc)["operations"]==[]
 
