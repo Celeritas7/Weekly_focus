@@ -120,7 +120,7 @@ GRANT EXECUTE ON FUNCTION wf_activation.read_entry(text,text) TO wf_demo_authent
 CREATE FUNCTION wf_activation.apply_flat_change(p_board text,p_item text,p_epoch uuid,
   p_operation uuid,p_base bigint,p_sub text,p_change jsonb)
 RETURNS TABLE(status text,version bigint)
-LANGUAGE plpgsql SET search_path=pg_catalog AS $
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE
   actor uuid := wf_activation.subject();
   enrolled_epoch uuid;
