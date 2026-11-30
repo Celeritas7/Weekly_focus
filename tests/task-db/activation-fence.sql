@@ -115,20 +115,23 @@ $$;
 REVOKE ALL ON FUNCTION wf_activation.read_entry(text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION wf_activation.read_entry(text,text) TO wf_demo_authenticated;
 
--- Narrow existing-flat-checklist completion only. No arbitrary payload or
--- owner/writer argument. No creation, deletion, archive, recurrence or CC
--- authority. Lock the existing row; commit its revision and receipt together.
-CREATE FUNCTION wf_activation.complete(p_board text,p_item text,p_epoch uuid,
-  p_operation uuid,p_base bigint,p_sub text,p_done boolean)
+-- Private shared transaction for flat checklist commands.
+-- Only the explicitly granted wrappers enter as the dedicated writer.
+CREATE FUNCTION wf_activation.apply_flat_change(p_board text,p_item text,p_epoch uuid,
+  p_operation uuid,p_base bigint,p_sub text,p_change jsonb)
 RETURNS TABLE(status text,version bigint)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE
   actor uuid := wf_activation.subject();
   enrolled_epoch uuid;
   entry wf_activation.entries%ROWTYPE;
   saved wf_activation.receipts%ROWTYPE;
-  intent jsonb := jsonb_build_array(p_base,p_sub,p_done);
+  kind text := p_change->>'kind';
+  -- Preserve the existing completion receipt encoding.
+  intent jsonb := CASE WHEN kind='done' THEN jsonb_build_array(p_base,p_sub,p_change->'value')
+    ELSE jsonb_build_array('flat-edit-v1',p_base,p_sub,p_change) END;
   tasks jsonb; target jsonb; idx integer; latest bigint; stamp bigint; next_version bigint;
+  fields jsonb; changed jsonb; field_name text; val jsonb; v text; order_ids jsonb;
 BEGIN
   IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_item IS NULL
      OR p_item !~ '^(app|study|office):.+' THEN
@@ -136,8 +139,22 @@ BEGIN
   END IF;
   IF p_epoch IS NULL OR p_operation IS NULL OR p_base IS NULL
      OR p_base NOT BETWEEN 1 AND 9007199254740990
-     OR nullif(p_sub,'') IS NULL OR p_done IS NULL THEN
+     OR p_change IS NULL OR kind IS NULL
+     OR (kind<>'reorder' AND nullif(p_sub,'') IS NULL)
+     OR (kind='reorder' AND p_sub IS NOT NULL)
+     OR (kind='done' AND (p_change->'value' IS NULL OR p_change->'value'='null'::jsonb)) THEN
     RETURN QUERY SELECT 'missing-precondition'::text,NULL::bigint; RETURN;
+  END IF;
+  IF jsonb_typeof(p_change) IS DISTINCT FROM 'object' OR
+     kind NOT IN ('done','add','edit','remove','park','unpark','reorder') THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+  END IF;
+  IF (kind='done' AND ((p_change-ARRAY['kind','value'])<>'{}'::jsonb OR jsonb_typeof(p_change->'value') IS DISTINCT FROM 'boolean'))
+     OR (kind='add' AND ((p_change-ARRAY['kind','title'])<>'{}'::jsonb OR jsonb_typeof(p_change->'title') IS DISTINCT FROM 'string' OR p_change->>'title' !~ '[^[:space:]]'))
+     OR (kind='edit' AND ((p_change-ARRAY['kind','fields'])<>'{}'::jsonb OR jsonb_typeof(p_change->'fields') IS DISTINCT FROM 'object' OR p_change->'fields'='{}'::jsonb))
+     OR (kind IN ('remove','park','unpark') AND (p_change-'kind')<>'{}'::jsonb)
+     OR (kind='reorder' AND ((p_change-ARRAY['kind','ids'])<>'{}'::jsonb OR jsonb_typeof(p_change->'ids') IS DISTINCT FROM 'array')) THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
   END IF;
   -- Serialize against maintenance. Enrollment changes in this fixture are
   -- admin-only and performed under an exclusive entry-table lock.
@@ -162,6 +179,7 @@ BEGIN
   END IF;
   IF entry.revision<>p_base THEN RETURN QUERY SELECT 'conflict'::text,entry.revision; RETURN; END IF;
   tasks := entry.payload->'subtasks';
+  IF kind='add' AND (tasks IS NULL OR tasks='null'::jsonb) THEN tasks:='[]'::jsonb; END IF;
   IF jsonb_typeof(entry.payload) IS DISTINCT FROM 'object'
      OR coalesce(entry.payload->'taskSchemaVersion','1'::jsonb) <> '1'::jsonb
      OR coalesce(entry.payload->'repeatChecklist','false'::jsonb) <> 'false'::jsonb
@@ -180,16 +198,92 @@ BEGIN
      OR EXISTS(SELECT FROM jsonb_array_elements(tasks) n GROUP BY n->>'id' HAVING count(*)<>1) THEN
     RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
   END IF;
-  SELECT n,(ord-1)::integer INTO target,idx FROM jsonb_array_elements(tasks)
-    WITH ORDINALITY AS t(n,ord) WHERE n->>'id'=p_sub;
-  IF NOT FOUND OR target @> '{"del":true}' OR target->>'src' IS NOT NULL THEN
-    RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
-  END IF;
   SELECT coalesce(max((n->>'u')::bigint),0) INTO latest FROM jsonb_array_elements(tasks) n;
   IF latest>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN; END IF;
   stamp := greatest(latest+1,floor(extract(epoch FROM statement_timestamp())*1000)::bigint);
-  IF (target->>'done')::boolean IS DISTINCT FROM p_done THEN
-    tasks := jsonb_set(tasks,ARRAY[idx::text],target || jsonb_build_object('done',p_done,'u',stamp));
+  IF kind='reorder' THEN
+    order_ids:=p_change->'ids';
+    -- Require every identity, including tombstones; no shared-source reorder.
+    IF jsonb_array_length(order_ids)<>jsonb_array_length(tasks)
+       OR EXISTS(SELECT FROM jsonb_array_elements(order_ids) id WHERE jsonb_typeof(id)<>'string')
+       OR EXISTS(SELECT FROM jsonb_array_elements(order_ids) id GROUP BY id HAVING count(*)<>1)
+       OR EXISTS(SELECT FROM jsonb_array_elements(tasks) n WHERE n->>'src' IS NOT NULL
+          OR NOT (order_ids ? (n->>'id'))) THEN
+      RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+    END IF;
+    SELECT coalesce(jsonb_agg(n ORDER BY i.ord),'[]'::jsonb) INTO tasks
+      FROM jsonb_array_elements_text(order_ids) WITH ORDINALITY i(id,ord)
+      JOIN jsonb_array_elements(tasks) n ON n->>'id'=i.id;
+  ELSE
+    SELECT n,(ord-1)::integer INTO target,idx FROM jsonb_array_elements(tasks)
+      WITH ORDINALITY AS t(n,ord) WHERE n->>'id'=p_sub;
+    IF kind='add' THEN
+      IF FOUND THEN RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN; END IF;
+      tasks:=tasks || jsonb_build_array(jsonb_build_object('id',p_sub,'t',p_change->>'title','done',false,'u',stamp));
+    ELSE
+      IF NOT FOUND OR target @> '{"del":true}' OR target->>'src' IS NOT NULL THEN
+        RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+      END IF;
+      changed:=target;
+      CASE kind
+        WHEN 'done' THEN changed:=target || jsonb_build_object('done',p_change->'value');
+        WHEN 'remove' THEN changed:=target || '{"del":true}'::jsonb;
+        WHEN 'park' THEN
+          IF NOT target @> '{"lat":true}' THEN changed:=target || jsonb_build_object('lat',true,'latAt',stamp); END IF;
+        WHEN 'unpark' THEN changed:=target || '{"lat":false,"latAt":0,"rv":""}'::jsonb;
+        WHEN 'edit' THEN
+          fields:=p_change->'fields';
+          FOR field_name,val IN SELECT key,value FROM jsonb_each(fields) LOOP
+            v:=fields->>field_name;
+            IF field_name IN ('t','when','md','loc','rv') THEN
+              IF jsonb_typeof(val) IS DISTINCT FROM 'string' OR
+                 (field_name='t' AND v !~ '[^[:space:]]') OR
+                 (field_name='md' AND v NOT IN ('b','p','o')) THEN
+                RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+              END IF;
+              IF field_name IN ('when','rv') AND v<>'' THEN
+                IF v !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}(T([01][0-9]|2[0-3]):[0-5][0-9])?$'
+                   OR (field_name='rv' AND length(v)<>10) THEN
+                  RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+                END IF;
+                BEGIN PERFORM v::timestamp;
+                EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN
+                  RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+                END;
+              END IF;
+            ELSIF field_name IN ('urg','dl') THEN
+              IF jsonb_typeof(val) IS DISTINCT FROM 'boolean' THEN
+                RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+              END IF;
+            ELSIF field_name='tag' THEN
+              IF val<>'null'::jsonb AND (jsonb_typeof(val)<>'string' OR v NOT IN ('','ca','cd','cw','td')) THEN
+                RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+              END IF;
+            ELSIF field_name='ctx' THEN
+              IF jsonb_typeof(val) IS DISTINCT FROM 'array' THEN
+                RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+              END IF;
+              IF EXISTS(SELECT FROM jsonb_array_elements(val) c
+                   WHERE jsonb_typeof(c)<>'string' OR c#>>'{}' !~ '[^[:space:]]')
+                 OR EXISTS(SELECT FROM jsonb_array_elements(val) c GROUP BY c HAVING count(*)<>1) THEN
+                RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+              END IF;
+            ELSE
+              -- Identity, source, history, completion and clock are not editable fields.
+              RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+            END IF;
+          END LOOP;
+          changed:=target || fields;
+          IF ((fields ? 'when' OR fields ? 'dl') AND changed @> '{"dl":true}'
+               AND coalesce(changed->>'when','')='')
+             OR (fields ? 'rv' AND coalesce(changed->>'rv','')<>'' AND NOT changed @> '{"lat":true}') THEN
+            RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+          END IF;
+      END CASE;
+      IF changed IS DISTINCT FROM target THEN
+        tasks:=jsonb_set(tasks,ARRAY[idx::text],changed || jsonb_build_object('u',stamp));
+      END IF;
+    END IF;
   END IF;
   UPDATE wf_activation.entries e SET payload=jsonb_set(entry.payload,'{subtasks}',tasks),
     updated_at=statement_timestamp() WHERE e.user_id=actor AND e.board_id=p_board
@@ -198,8 +292,31 @@ BEGIN
   INSERT INTO wf_activation.receipts VALUES(actor,p_board,p_epoch,p_item,p_operation,intent,next_version);
   RETURN QUERY SELECT 'applied'::text,next_version;
 END $$;
-REVOKE ALL ON FUNCTION wf_activation.complete(text,text,uuid,uuid,bigint,text,boolean) FROM PUBLIC;
--- The fixture admin is a superuser. The dedicated function owner has only
--- the explicit table privileges and RLS policies above, not table ownership.
+REVOKE ALL ON FUNCTION wf_activation.apply_flat_change(text,text,uuid,uuid,bigint,text,jsonb) FROM PUBLIC;
+ALTER FUNCTION wf_activation.apply_flat_change(text,text,uuid,uuid,bigint,text,jsonb) OWNER TO wf_activation_writer;
+
+-- The old completion signature and receipt representation are preserved.
+CREATE FUNCTION wf_activation.complete(p_board text,p_item text,p_epoch uuid,
+  p_operation uuid,p_base bigint,p_sub text,p_done boolean)
+RETURNS TABLE(status text,version bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+  SELECT * FROM wf_activation.apply_flat_change(p_board,p_item,p_epoch,p_operation,
+    p_base,p_sub,jsonb_build_object('kind','done','value',p_done))
+$$;
+CREATE FUNCTION wf_activation.edit_task(p_board text,p_item text,p_epoch uuid,
+  p_operation uuid,p_base bigint,p_sub text,p_change jsonb)
+RETURNS TABLE(status text,version bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+  IF p_change->>'kind'='done' THEN
+    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+  END IF;
+  RETURN QUERY SELECT * FROM wf_activation.apply_flat_change(p_board,p_item,p_epoch,p_operation,
+    p_base,p_sub,p_change);
+END $$;
+REVOKE ALL ON FUNCTION wf_activation.complete(text,text,uuid,uuid,bigint,text,boolean),
+  wf_activation.edit_task(text,text,uuid,uuid,bigint,text,jsonb) FROM PUBLIC;
 ALTER FUNCTION wf_activation.complete(text,text,uuid,uuid,bigint,text,boolean) OWNER TO wf_activation_writer;
-GRANT EXECUTE ON FUNCTION wf_activation.complete(text,text,uuid,uuid,bigint,text,boolean) TO wf_demo_authenticated;
+ALTER FUNCTION wf_activation.edit_task(text,text,uuid,uuid,bigint,text,jsonb) OWNER TO wf_activation_writer;
+GRANT EXECUTE ON FUNCTION wf_activation.complete(text,text,uuid,uuid,bigint,text,boolean),
+  wf_activation.edit_task(text,text,uuid,uuid,bigint,text,jsonb) TO wf_demo_authenticated;

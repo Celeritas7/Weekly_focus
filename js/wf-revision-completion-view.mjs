@@ -82,7 +82,7 @@ export function createRevisionCompletionView({transport,item,host,current,
     if (!inScope()) throw Error("Scope changed");
     snapshot=state.snapshots.find(s=>s.item===item);
     const operations=state.operations.filter(o=>o.item===item || o.batch);
-    if (operations.length>1 || operations.some(o=>!["pending","review"].includes(o.status)))
+    if (operations.length>1 || operations.some(o=>!["pending","review"].includes(o.status) || o.intent?.field!=="done"))
       throw Error("Retained edits need recovery; no new edit was sent");
     pending=operations.find(o=>o.status==="pending");
     draft=operations.find(o=>o.status==="review");
