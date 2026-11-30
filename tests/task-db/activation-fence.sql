@@ -21,6 +21,7 @@ CREATE TABLE wf_activation.entries (
   user_id uuid NOT NULL, board_id text NOT NULL, item_key text NOT NULL,
   payload jsonb NOT NULL, updated_at timestamptz NOT NULL,
   revision bigint NOT NULL DEFAULT 1 CHECK (revision BETWEEN 1 AND 9007199254740991),
+  removed boolean NOT NULL DEFAULT false,
   PRIMARY KEY(user_id,board_id,item_key)
 );
 -- A fresh epoch is required for any separately approved future enrollment.
@@ -35,6 +36,32 @@ CREATE TABLE wf_activation.receipts (
   applied_revision bigint NOT NULL,
   PRIMARY KEY(user_id,board_id,epoch,item_key,operation)
 );
+-- A2B-7: synthetic inventory/board identity, pre-provisioned only by the
+-- fixture administrator. Revision zero is a reserved, not-yet-created board.
+-- This models the inventory boundary, not a hosted installation schema.
+CREATE TABLE wf_activation.inventory (
+  user_id uuid NOT NULL, board_id text NOT NULL,
+  revision bigint NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
+  created boolean NOT NULL DEFAULT false, closed boolean NOT NULL DEFAULT false,
+  projects jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(projects)='object'),
+  PRIMARY KEY(user_id,board_id),
+  CHECK (created=(revision>0)), CHECK (NOT closed OR created)
+);
+ALTER TABLE wf_activation.inventory ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_inventory ON wf_activation.inventory
+  TO wf_demo_authenticated,wf_activation_writer
+  USING (user_id=wf_activation.subject()) WITH CHECK (user_id=wf_activation.subject());
+GRANT SELECT ON wf_activation.inventory TO wf_demo_authenticated,wf_activation_writer;
+GRANT UPDATE(revision,created,closed,projects) ON wf_activation.inventory TO wf_activation_writer;
+GRANT INSERT(user_id,board_id,item_key,payload,updated_at),UPDATE(removed) ON wf_activation.entries TO wf_activation_writer;
+-- Same board lock for every enrolled task and lifecycle mutation. A hash
+-- collision can only serialize unrelated boards, never grant access.
+CREATE FUNCTION wf_activation.lock_board(p_owner uuid,p_board text) RETURNS void
+LANGUAGE sql SET search_path=pg_catalog AS $$
+  SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(p_owner,p_board)::text,0))
+$$;
+REVOKE ALL ON FUNCTION wf_activation.lock_board(uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION wf_activation.lock_board(uuid,text) TO wf_activation_writer;
 ALTER TABLE wf_activation.entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE wf_activation.enrollment ENABLE ROW LEVEL SECURITY;
 ALTER TABLE wf_activation.receipts ENABLE ROW LEVEL SECURITY;
@@ -59,20 +86,30 @@ LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE old_enrolled boolean := false; new_enrolled boolean := false;
 BEGIN
   IF TG_OP <> 'INSERT' THEN
-    old_enrolled := OLD.item_key ~ '^(app|study|office):' AND EXISTS(
+    old_enrolled := EXISTS(
       SELECT FROM wf_activation.enrollment e
-      WHERE e.user_id=OLD.user_id AND e.board_id=OLD.board_id);
+      WHERE e.user_id=OLD.user_id AND e.board_id=OLD.board_id AND
+        (OLD.item_key ~ '^(app|study|office):' OR EXISTS(SELECT FROM wf_activation.inventory i
+          WHERE i.user_id=e.user_id AND i.board_id=e.board_id)));
   END IF;
   IF TG_OP <> 'DELETE' THEN
-    new_enrolled := NEW.item_key ~ '^(app|study|office):' AND EXISTS(
+    new_enrolled := EXISTS(
       SELECT FROM wf_activation.enrollment e
-      WHERE e.user_id=NEW.user_id AND e.board_id=NEW.board_id);
+      WHERE e.user_id=NEW.user_id AND e.board_id=NEW.board_id AND
+        (NEW.item_key ~ '^(app|study|office):' OR EXISTS(SELECT FROM wf_activation.inventory i
+          WHERE i.user_id=e.user_id AND i.board_id=e.board_id)));
   END IF;
   IF old_enrolled OR new_enrolled THEN
-    IF current_user <> 'wf_activation_writer' OR TG_OP <> 'UPDATE' THEN
+    IF current_user <> 'wf_activation_writer' OR TG_OP = 'DELETE' THEN
       RAISE EXCEPTION 'Revision writer required; retain pending edits' USING ERRCODE='42501';
     END IF;
-    IF NOT (old_enrolled AND new_enrolled) OR
+    IF TG_OP='INSERT' THEN
+      IF NOT new_enrolled OR NEW.item_key !~ '^(app|study|office):.+' OR NOT EXISTS(
+        SELECT FROM wf_activation.inventory i WHERE i.user_id=NEW.user_id AND
+          i.board_id=NEW.board_id AND i.created AND NOT i.closed) THEN
+        RAISE EXCEPTION 'Protected entry requires a registered open board' USING ERRCODE='42501';
+      END IF;
+    ELSIF NOT (old_enrolled AND new_enrolled) OR NEW.item_key !~ '^(app|study|office):.+' OR
        (OLD.user_id,OLD.board_id,OLD.item_key) IS DISTINCT FROM
        (NEW.user_id,NEW.board_id,NEW.item_key) THEN
       RAISE EXCEPTION 'Protected entry identity cannot change' USING ERRCODE='42501';
@@ -110,7 +147,9 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
   SELECT n.epoch,e.revision,e.payload FROM wf_activation.entries e
   JOIN wf_activation.enrollment n USING(user_id,board_id)
   WHERE e.user_id=wf_activation.subject() AND e.board_id=p_board
-    AND e.item_key=p_item AND e.item_key ~ '^(app|study|office):'
+    AND e.item_key=p_item AND e.item_key ~ '^(app|study|office):' AND NOT e.removed
+    AND NOT EXISTS(SELECT FROM wf_activation.inventory i WHERE i.user_id=e.user_id
+      AND i.board_id=e.board_id AND (NOT i.created OR i.closed))
 $$;
 REVOKE ALL ON FUNCTION wf_activation.read_entry(text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION wf_activation.read_entry(text,text) TO wf_demo_authenticated;
@@ -167,6 +206,7 @@ BEGIN
   IF NOT FOUND OR enrolled_epoch IS DISTINCT FROM p_epoch THEN
     RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
   END IF;
+  PERFORM wf_activation.lock_board(actor,p_board);
   SELECT * INTO entry FROM wf_activation.entries e
     WHERE e.user_id=actor AND e.board_id=p_board AND e.item_key=p_item FOR UPDATE;
   IF NOT FOUND THEN RETURN QUERY SELECT 'missing'::text,NULL::bigint; RETURN; END IF;
@@ -178,6 +218,10 @@ BEGIN
     RETURN;
   END IF;
   IF entry.revision<>p_base THEN RETURN QUERY SELECT 'conflict'::text,entry.revision; RETURN; END IF;
+  IF entry.removed OR EXISTS(SELECT FROM wf_activation.inventory i WHERE i.user_id=actor
+      AND i.board_id=p_board AND (NOT i.created OR i.closed OR i.revision>=9007199254740991)) THEN
+    RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
+  END IF;
   tasks := entry.payload->'subtasks';
   IF kind='add' AND (tasks IS NULL OR tasks='null'::jsonb) THEN tasks:='[]'::jsonb; END IF;
   IF jsonb_typeof(entry.payload) IS DISTINCT FROM 'object'
@@ -289,6 +333,10 @@ BEGIN
     updated_at=statement_timestamp() WHERE e.user_id=actor AND e.board_id=p_board
     AND e.item_key=p_item RETURNING e.revision INTO next_version;
   IF next_version IS DISTINCT FROM p_base+1 THEN RAISE EXCEPTION 'Revision not confirmed'; END IF;
+  -- A registered board revision covers every constituent checklist edit.
+  -- This makes a reviewed closure stale after any competing task mutation.
+  UPDATE wf_activation.inventory i SET revision=i.revision+1
+    WHERE i.user_id=actor AND i.board_id=p_board;
   INSERT INTO wf_activation.receipts VALUES(actor,p_board,p_epoch,p_item,p_operation,intent,next_version);
   RETURN QUERY SELECT 'applied'::text,next_version;
 END $$;

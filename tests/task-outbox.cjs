@@ -42,3 +42,29 @@ test("offline edit, fresh process recovery, lost acknowledgment and legacy draft
       assert.equal((await q.inspect()).operations.length,2);`);
   } finally {rmSync(dir,{recursive:true,force:true});}
 });
+
+test("enrolled lifecycle intent and ordinary task intent cannot coexist in the durable queue", () => {
+  const dir=mkdtempSync(join(tmpdir(),"wf-lifecycle-"));
+  try {
+    const result=spawnSync(process.execPath,["--experimental-webstorage","--localstorage-file="+join(dir,"board"),
+      "--input-type=module","-e",`
+      import assert from 'node:assert/strict';
+      import {openTaskOutbox} from './js/wf-revision-outbox.mjs';
+      import {validLifecycleChange,eligibleLifecycle} from './js/wf-revision-lifecycle.mjs';
+      const q=openTaskOutbox('owner','board',async()=>{throw Error('unexpected send')},'epoch');
+      await q.observe('app:a',1,{subtasks:[]});
+      await q.observe('__lifecycle',0,{created:false,closed:false,projects:{},entries:{},unsupported:false});
+      assert.equal(eligibleLifecycle({revision:0,payload:{created:false,closed:false,projects:{},entries:{},unsupported:false}},{kind:'create_board'}),true);
+      assert.equal(validLifecycleChange({kind:'edit_entry',item:'app:a',entryBase:1,fields:{subtasks:[]}}),false);
+      await q.enqueue('app:a',1,{field:'done',sub:'leaf',value:true},'task');
+      await assert.rejects(q.enqueue('__lifecycle',0,{field:'lifecycle',change:{kind:'create_board'}},'board'),/pending edit/);
+      const q2=openTaskOutbox('owner','board',async()=>{throw Error('unexpected send')},'epoch2');
+      await q2.observe('__lifecycle',0,{});
+      await q2.observe('app:a',1,{});
+      await q2.enqueue('__lifecycle',0,{field:'lifecycle',change:{kind:'create_board'}},'board');
+      await assert.rejects(q2.enqueue('app:a',1,{field:'done',sub:'leaf',value:true},'task'),/pending edit/);
+      assert.equal((await q2.inspect()).operations.length,1);
+      `],{cwd:join(__dirname,".."),encoding:"utf8"});
+    assert.equal(result.status,0,result.stderr);
+  } finally {rmSync(dir,{recursive:true,force:true});}
+});

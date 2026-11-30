@@ -17,6 +17,7 @@ ITEM = "app:transport"
 EPOCH = "33333333-3333-4333-8333-333333333333"
 OTHER = "44444444-4444-4444-8444-444444444444"
 TOKEN = "fixture-pinned-owner-a"
+LIFECYCLE_BOARD = "rendered-lifecycle-board"
 
 
 def check_activation_browser(connect, browser):
@@ -29,10 +30,15 @@ def check_activation_browser(connect, browser):
             admin.execute("lock table wf_activation.entries in share row exclusive mode")
             admin.execute("insert into wf_activation.enrollment values(%s,%s,%s)",(OWNER,BOARD,EPOCH))
 
+    with connect("fixture_admin") as admin, admin.transaction():
+        admin.execute("lock table wf_activation.entries in share row exclusive mode")
+        admin.execute("insert into wf_activation.enrollment values(%s,%s,%s)",(OWNER,LIFECYCLE_BOARD,EPOCH))
+        admin.execute("insert into wf_activation.inventory(user_id,board_id) values(%s,%s)",(OWNER,LIFECYCLE_BOARD))
     calls = []
-    allowed = {"wf-revision-completion.mjs", "wf-revision-outbox.mjs"}
+    allowed = {"wf-revision-completion.mjs", "wf-revision-outbox.mjs", "wf-revision-lifecycle.mjs"}
 
-    def device(rendered=False, width=1280, edits=False):
+    def device(rendered=False, width=1280, edits=False, lifecycle=False):
+        board = LIFECYCLE_BOARD if lifecycle else BOARD
         context = browser.new_context(viewport={"width":width,"height":800})
         if edits:
             context.add_init_script("""localStorage.setItem("wf_ctx_vocab", JSON.stringify([["@train","Train","train",""]]));""")
@@ -47,11 +53,11 @@ def check_activation_browser(connect, browser):
             toolbar = """<aside id="activation-view" style="position:fixed;bottom:0;left:0;
                 z-index:350;background:white;color:black;padding:.5rem;max-width:100%;
                 border:1px solid #999;font:14px system-ui"></aside>"""
-            shell = re.sub(r"<body\b([^>]*)>",lambda m:f'<body{m[1]} data-owner="{OWNER}" data-board="{BOARD}" data-epoch="{EPOCH}" data-item="{ITEM}">'+toolbar,shell,count=1)
+            shell = re.sub(r"<body\b([^>]*)>",lambda m:f'<body{m[1]} data-owner="{OWNER}" data-board="{board}" data-epoch="{EPOCH}" data-item="{ITEM}">'+toolbar,shell,count=1)
         def route(r):
             path = urlsplit(r.request.url).path
             name = Path(path).name
-            if name in allowed or rendered and name in app_scripts | {"wf-revision-completion-view.mjs"}:
+            if name in allowed or rendered and name in app_scripts | {"wf-revision-completion-view.mjs","wf-revision-lifecycle-view.mjs"}:
                 return r.fulfill(content_type="text/javascript",body=(ROOT/"js"/name).read_bytes())
             if not rendered:
                 return r.fulfill(content_type="text/html",body="<title>Enrolled transport fixture</title>")
@@ -68,9 +74,19 @@ def check_activation_browser(connect, browser):
         page = context.new_page()
         def rpc(name,args,authorization):
             assert authorization == "Bearer "+TOKEN
-            assert args["p_board"]==BOARD and args["p_item"]==ITEM
+            assert args["p_board"]==board
             calls.append((name,args.copy()))
             with connect("wf_demo_gateway") as db, request(db,json.dumps({"sub":OWNER})):
+                if lifecycle:
+                    if name=="read_lifecycle":
+                        assert set(args)=={"p_board"}
+                        rows=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchall()
+                        return {"data":[dict(epoch=str(e),revision=v,payload=p) for e,v,p in rows],"error":None}
+                    assert name=="change_lifecycle" and set(args)=={"p_board","p_epoch","p_operation","p_base","p_change"}
+                    status,ver=db.execute("select * from wf_activation.change_lifecycle(%s,%s,%s,%s,%s::jsonb)",
+                        (board,args["p_epoch"],args["p_operation"],args["p_base"],json.dumps(args["p_change"]))).fetchone()
+                    return {"data":[dict(status=status,version=ver)],"error":None}
+                assert args["p_item"]==ITEM
                 if name=="read_entry":
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(BOARD,ITEM)).fetchall()
                     return {"data":[dict(epoch=str(e),revision=v,payload=p) for e,v,p in rows],"error":None}
@@ -85,7 +101,7 @@ def check_activation_browser(connect, browser):
                         (BOARD,ITEM,args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],json.dumps(args[last]))).fetchone()
                 return {"data":[dict(status=status,version=ver)],"error":None}
         page.expose_function("fixtureRpc",rpc)
-        page.goto("http://localhost/?edits=1" if edits else "http://localhost/")
+        page.goto("http://localhost/?lifecycle=1" if lifecycle else "http://localhost/?edits=1" if edits else "http://localhost/")
         return context,page
 
     def boot(page, epoch=EPOCH, allow_edits=False):
@@ -224,6 +240,7 @@ def check_activation_browser(connect, browser):
     finally:
         ctx.close();remote.close()
     check_rendered_edits(connect, device, calls)
+    check_rendered_lifecycle(connect, device, calls)
 
 
 def check_rendered_completion(connect, device, calls):
@@ -491,5 +508,132 @@ def check_rendered_edits(connect, device, calls):
         expect(pc.locator("#bsBody .sub-addbtn")).to_be_disabled()
         assert len(calls)==before
         print("PASS rendered enrolled flat edits: full card add, rename, settings, tag, park/revisit/unpark, reorder, tombstone, offline reopen, conflict review, receipt replay and scope loss")
+    finally:
+        desktop.close();mobile.close()
+
+
+def check_rendered_lifecycle(connect, device, calls):
+    """Real add dialog and project card, with a reserved synthetic board."""
+    from playwright.sync_api import expect
+    desktop, pc = device(rendered=True,lifecycle=True)
+    mobile, phone = device(rendered=True,width=390,lifecycle=True)
+    def status(page,value):
+        expect(page.locator("#lifecycle-view-status")).to_have_text(value)
+    def saved():
+        with connect("fixture_admin") as admin:
+            return admin.execute("select revision,closed,projects from wf_activation.inventory where user_id=%s and board_id=%s",
+                (OWNER,LIFECYCLE_BOARD)).fetchone()
+    def payload(item):
+        with connect("fixture_admin") as admin:
+            return admin.execute("select revision,removed,payload from wf_activation.entries where user_id=%s and board_id=%s and item_key=%s",
+                (OWNER,LIFECYCLE_BOARD,item)).fetchone()
+    def queue(page):
+        return page.evaluate("""() => JSON.parse(localStorage.getItem(
+            'wf_revision_outbox_v2:'+JSON.stringify([document.body.dataset.owner,
+            document.body.dataset.board,document.body.dataset.epoch])))""")
+    def click(page,label):
+        page.locator("#activation-view").get_by_role("button",name=label,exact=True).click()
+    def add(page,name,rev):
+        click(page,"Add project")
+        page.locator("#addName").fill(name)
+        page.locator("#addGroup").fill("General")
+        page.locator("#addSave").click()
+        status(page,f"Synced · revision {rev}")
+        expect(page.locator("#addModal")).not_to_have_class(re.compile(r"\bopen\b"))
+    def field(page,act,value):
+        field=page.locator('#bsBody [data-act="'+act+'"]')
+        field.fill(value)
+        field.press("Tab")
+    def confirm(page,selector):
+        page.once("dialog",lambda d:d.accept())
+        page.locator(selector).click()
+    try:
+        status(pc,"Reserved board · revision 0")
+        status(phone,"Reserved board · revision 0")
+        click(pc,"Create reserved board")
+        status(pc,"Synced · revision 1")
+        add(pc,"Lifecycle project",2)
+        _,_,projects=saved()
+        item=next(iter(projects))
+        assert projects[item]["name"]=="Lifecycle project"
+        click(pc,"Open Lifecycle project")
+        field(pc,"rename","Renamed project")
+        status(pc,"Synced · revision 3")
+        assert saved()[2][item]["name"]=="Renamed project"
+        field(pc,"group","Research")
+        status(pc,"Synced · revision 4")
+        assert saved()[2][item]["group"]=="Research"
+        field(pc,"obj","Retain the original entry")
+        status(pc,"Synced · revision 5")
+        pc.locator('#bsBody [data-act="notesexpand"]').click()
+        pc.locator("dialog.wf-writer .wf-writer-input").fill("Keep these notes")
+        pc.locator("dialog.wf-writer").get_by_role("button",name="Save",exact=True).click()
+        expect(pc.locator("dialog.wf-writer")).to_have_count(0)
+        status(pc,"Synced · revision 6")
+        pc.locator('#bsBody [data-pri="H"]').click()
+        status(pc,"Synced · revision 7")
+        original=payload(item)[2]
+        assert original==dict(active=True,subtasks=[],objective="Retain the original entry",notes="Keep these notes",pri="H"),original
+        confirm(pc,'#bsBody [data-act="del"]')
+        status(pc,"Synced · revision 8")
+        assert payload(item)[1:]==(True,original)
+        expect(pc.locator("#buildSheet")).not_to_have_class(re.compile(r"\bopen\b"))
+        click(pc,"Restore Renamed project")
+        status(pc,"Synced · revision 9")
+        assert payload(item)[1:]==(False,original)
+
+        click(phone,"Sync board")
+        status(phone,"Synced · revision 9")
+        click(pc,"Open Renamed project")
+        desktop.set_offline(True)
+        before=len(calls)
+        field(pc,"rename","Offline project")
+        expect(pc.locator("#lifecycle-view-status")).to_contain_text("Offline project")
+        pending=queue(pc)["operations"][0]
+        assert pending["base"]==9 and pending["intent"]["change"]["fields"]=={"name":"Offline project"}
+        assert len(calls)==before
+        pc.reload()
+        expect(pc.locator("#lifecycle-view-status")).to_contain_text("Offline project")
+        assert queue(pc)["operations"][0]==pending
+        click(phone,"Open Renamed project")
+        field(phone,"rename","Mobile project")
+        status(phone,"Synced · revision 10")
+        desktop.set_offline(False)
+        expect(pc.locator("#lifecycle-view-status")).to_contain_text("Review needed.")
+        expect(pc.locator("#lifecycle-view-status")).to_contain_text("Offline project")
+        expect(pc.locator("#activation-view")).to_contain_text("Open Mobile project")
+        assert queue(pc)["operations"][0]["id"]==pending["id"]
+        click(pc,"Keep saved board")
+        status(pc,"Synced · revision 10")
+        assert queue(pc)["operations"]==[]
+        assert saved()[2][item]["name"]=="Mobile project"
+
+        # Lost response: re-send exactly the original typed operation.
+        click(pc,"Open Mobile project")
+        pc.evaluate("window.loseReply=true")
+        field(pc,"obj","Changed once")
+        expect(pc.locator("#lifecycle-view-status")).to_contain_text("lost commit reply")
+        uncertain=queue(pc)["operations"][0]
+        assert uncertain["base"]==10
+        pc.evaluate("window.loseReply=false")
+        click(pc,"Sync board")
+        status(pc,"Synced · revision 11")
+        sends=[args for name,args in calls if name=="change_lifecycle" and args["p_operation"]==uncertain["id"]]
+        assert len(sends)==2 and sends[0]==sends[1]
+        assert payload(item)[2]["notes"]=="Keep these notes"
+        assert payload(item)[2]["objective"]=="Changed once"
+        # A real close action is atomic and leaves retained evidence.
+        confirm(pc,'#activation-view button:text-is("Close board")')
+        status(pc,"Board closed · revision 12")
+        assert saved()[:2]==(12,True)
+        assert payload(item)[1] is True
+        expect(pc.locator("#activation-view").get_by_role("button",name="Create reserved board")).to_be_disabled()
+        expect(pc.locator("#activation-view").get_by_role("button",name="Add project")).to_be_disabled()
+        before=len(calls)
+        pc.evaluate("window.enrolledScope=false")
+        click(pc,"Sync board")
+        status(pc,"Account, board or enrollment changed.")
+        assert len(calls)==before
+        print("PASS rendered enrolled lifecycle: real project controls, retained restore, offline reload, competing rename, explicit review, exact replay and closure")
     finally:
         desktop.close();mobile.close()

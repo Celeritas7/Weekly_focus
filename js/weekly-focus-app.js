@@ -75,6 +75,22 @@
   function getEntry(k) { return entries[k] || {}; }
   function taskWriteIssue(k, next) { return TASK_LOCKS[k] || TaskData.writeIssue(entries[k]) || TaskData.writeIssue(next); }
   var previewSync = null; // Installed only by the isolated, seeded test app.
+  function lifecyclePreview() { return !!(previewSync && previewSync.lifecycleEnabled); }
+  function lifecycleBase(source) {
+    if (!lifecyclePreview()) return null;
+    var base=previewSync.revision(), detail=source && source.closest("[data-lifecycle-base]");
+    return detail && detail.getAttribute("data-lifecycle-base")!==String(base) ? null : base;
+  }
+  async function lifecycleCommand(base, change) {
+    try {
+      if (lifecyclePreview() && base!==null && await previewSync.command(base,change)) return true;
+    } catch(e) { console.warn("[lifecycle preview]",e); }
+    toast("Board edit not saved. Refresh or review the pending edit first.");
+    return false;
+  }
+  function lifecycleAttrs() {
+    return lifecyclePreview() && lifecycleBase(null)===null ? ' disabled aria-disabled="true"' : '';
+  }
   function patch(k, p) {
     if (previewSync) { toast("The sync preview supports checklist completion only."); return false; }
     var previous = entries[k] || null, next = Object.assign({}, previous, p), issue = taskWriteIssue(k, next);
@@ -137,6 +153,7 @@
     if (applySeed) Object.keys(n.seedActive).forEach(function (id) { if (entries[id] == null || entries[id].active == null) entries[id] = Object.assign({ active: true }, entries[id]); });
   }
   function saveInv(pushUp) {
+    if (lifecyclePreview()) return;
     invTs = nowISO();
     if (pushUp !== false) cloudPushInv();   // inventory lives in Supabase, not localStorage
   }
@@ -146,6 +163,7 @@
 
   /* ---------------- CRUD ---------------- */
   function addItem(kind, name, group, goalId) {
+    if (lifecyclePreview()) return null;
     name = (name || "").trim(); if (!name) return null;
     group = (group || "").trim() || (kind === "app" ? "Other" : "General");
     var id = kind + ":" + uid();
@@ -153,9 +171,10 @@
     patch(id, goalId ? { active: true, goals: [goalId] } : { active: true });
     saveInv(); renderAll(); return id;
   }
-  function renameItem(id, name) { var it = itemById(id); if (!it) return; it.name = (name || "").trim() || it.name; CORE_MEMO = null; saveInv(); }
-  function regroupItem(id, group) { var it = itemById(id); if (!it) return; it.group = (group || "").trim() || it.group; saveInv(); renderAll(); }
+  function renameItem(id, name) { if (lifecyclePreview()) return; var it = itemById(id); if (!it) return; it.name = (name || "").trim() || it.name; CORE_MEMO = null; saveInv(); }
+  function regroupItem(id, group) { if (lifecyclePreview()) return; var it = itemById(id); if (!it) return; it.group = (group || "").trim() || it.group; saveInv(); renderAll(); }
   function deleteItem(id) {
+    if (lifecyclePreview()) return;
     var issue = taskWriteIssue(id); if (STALE || issue) { toast(issue || "Update Weekly Focus before deleting from this newer board."); return; }
     var arr = arrFor(kindOf(id)), i = arr.findIndex(function (x) { return x.id === id; });
     if (i >= 0) arr.splice(i, 1);
@@ -2109,7 +2128,7 @@
   }
   function detailHtml(id) {
     var e = getEntry(id), it = itemById(id), pri = priOf(id);
-    var editAttrs=previewEditAttrs(id);
+    var editAttrs=previewEditAttrs(id), lifeAttrs=lifecycleAttrs();
     var rows = activeSubs(subs(id)).map(function (x) {   // backfill ids so data-sid matches the handlers
       var t = x.t || "";
       return '<li class="sub-row" data-sid="' + esc(x.id) + '"><span class="sub-grip" title="Drag to reorder">\u22ee\u22ee</span><button class="sub-check' + (x.done ? " on" : "") + '" data-act="subtoggle" aria-label="done"' + subCompletionAttrs(id, x) + '></button>' +
@@ -2120,7 +2139,7 @@
     }).join("");
     var priCtl = '<div class="pri-row"><span class="pri-lbl">Priority</span>' +
       '<div class="pri-seg">' + ["H", "M", "L"].map(function (p) {
-        return '<button class="pseg pseg-' + p + (p === pri ? " on" : "") + '" data-pri="' + p + '">' + priName(p) + '</button>';
+        return '<button class="pseg pseg-' + p + (p === pri ? " on" : "") + '" data-pri="' + p + '"' + lifeAttrs + '>' + priName(p) + '</button>';
       }).join("") + '</div></div>';
     var listId = "grp-" + kindOf(id);
     var lks = (it && Array.isArray(it.links)) ? it.links : [];
@@ -2140,19 +2159,19 @@
       '<option value="">Made with\u2026</option>' +
       GEN_TAGS.map(function (g) { return '<option value="' + esc(g) + '"' + (it && it.gen === g ? " selected" : "") + '>' + esc(g) + '</option>'; }).join("") + '</select>';
     var manage = '<div class="manage-row">' +
-      '<input class="mg-name" data-act="rename" value="' + esc(it ? it.name : "") + '" placeholder="Name">' +
-      '<input class="mg-group" data-act="group" list="' + listId + '" value="' + esc(it ? it.group : "") + '" placeholder="Group">' + genSel +
-      '<button class="mg-del" data-act="del" title="Delete forever">' + IC.trash + '</button>' +
+      '<input class="mg-name" data-act="rename"' + lifeAttrs + ' value="' + esc(it ? it.name : "") + '" placeholder="Name">' +
+      '<input class="mg-group" data-act="group"' + lifeAttrs + ' list="' + listId + '" value="' + esc(it ? it.group : "") + '" placeholder="Group">' + genSel +
+      '<button class="mg-del" data-act="del"' + lifeAttrs + ' title="' + (lifecyclePreview() ? "Remove project (restorable)" : "Delete forever") + '">' + IC.trash + '</button>' +
       '</div>';
-    return '<div class="detail' + (id === OPENING ? ' opening' : '') + '"' + (previewSync ? ' data-preview-edit-base="' + previewEditBase(id) + '"' : '') + '>' + priCtl +
-      '<input class="obj" data-act="obj" placeholder="Objective \u2014 what does done look like?" value="' + esc(e.objective || "") + '">' +
+    return '<div class="detail' + (id === OPENING ? ' opening' : '') + '"' + (previewSync ? ' data-preview-edit-base="' + previewEditBase(id) + '"' : '') + (lifecyclePreview() ? ' data-lifecycle-base="' + lifecycleBase(null) + '"' : '') + '>' + priCtl +
+      '<input class="obj" data-act="obj"' + lifeAttrs + ' placeholder="Objective \u2014 what does done look like?" value="' + esc(e.objective || "") + '">' +
       goalRowHtml(id) + taskReadOnlyHtml(id) +
       '<div class="wf-task-tree">' + taskTreeHtml(id, e.subtasks) + taskDiagramButton(id) + '</div>' + archivePanelHtml(id, subs(id)) +
       '<ul class="subs">' + rows + '</ul>' +
       '<div class="sub-add"><textarea class="sub-new" rows="2" data-act="subnew" aria-label="New checklist item" placeholder="Add a task or improvement\u2026"' + editAttrs + '></textarea><button class="sub-addbtn" data-act="subadd"' + editAttrs + '>Add</button></div>' +
       latStripHtml(id) +
-      '<div class="notes-block"><div class="notes-heading"><span class="notes-lbl">\u270e Notes</span><button type="button" class="notes-expand" data-act="notesexpand" aria-haspopup="dialog">Expand editor</button></div>' +
-      '<textarea class="notes" data-act="notes" rows="5" aria-label="App notes" placeholder="Longer notes \u2014 thinking, blockers, links\u2026">' + esc(e.notes || "") + '</textarea><p class="notes-hint">Notes save as you type.</p></div>' +
+      '<div class="notes-block"><div class="notes-heading"><span class="notes-lbl">\u270e Notes</span><button type="button" class="notes-expand" data-act="notesexpand"' + lifeAttrs + ' aria-haspopup="dialog">Expand editor</button></div>' +
+      '<textarea class="notes" data-act="notes"' + lifeAttrs + ' rows="5" aria-label="App notes" placeholder="Longer notes \u2014 thinking, blockers, links\u2026">' + esc(e.notes || "") + '</textarea><p class="notes-hint">' + (lifecyclePreview() ? "Notes save when you finish editing." : "Notes save as you type.") + '</p></div>' +
       linksRow +
       manage +
     '</div>';
@@ -2897,8 +2916,13 @@
   /* ============================================================
      ADD-ITEM MODAL
      ============================================================ */
-  var addKind = "app";
+  var addKind = "app", lifecycleAddBase = null;
   function openAdd(kind) {
+    if (lifecyclePreview()) {
+      lifecycleAddBase=lifecycleBase(null);
+      if (lifecycleAddBase===null) { toast("Refresh or review the pending board edit first."); return; }
+      $("addModal").style.zIndex="400";
+    }
     addKind = kind;
     $("addTitle").textContent = kind === "app" ? "Add app" : kind === "office" ? "Add office task" : "Add topic";
     $("addName").value = ""; $("addGroup").value = "";
@@ -2911,6 +2935,14 @@
   function closeAdd() { $("addModal").classList.remove("open"); }
   function commitAdd() {
     var name = $("addName").value.trim(); if (!name) { $("addName").focus(); return; }
+    if (lifecyclePreview()) {
+      var kind=addKind, group=$("addGroup").value.trim() || (kind==="app"?"Other":"General");
+      var button=$("addSave"); if(button.disabled)return;button.disabled=true;
+      lifecycleCommand(lifecycleAddBase,{kind:"create_project",item:kind+":"+crypto.randomUUID(),name:name,group:group}).then(function(ok){
+        button.disabled=false;if(ok)closeAdd();
+      });
+      return;
+    }
     addItem(addKind, name, $("addGroup").value);
     toast((addKind === "app" ? "App" : addKind === "office" ? "Office task" : "Topic") + " added \u2014 it\u2019s active this week.");
     $("addName").value = ""; $("addGroup").value = ""; $("addName").focus();
@@ -2929,7 +2961,10 @@
     if (RANK_OPEN && !e.target.closest(".rankpop") && !e.target.closest("[data-act=\"rank\"]")) { RANK_OPEN = null; renderCols(); renderFive(); }
     if (FG_OPEN && !e.target.closest(".fgpop") && !e.target.closest("[data-act=\"fgpick\"]")) { FG_OPEN = null; renderCols(); }
     var seg = e.target.closest("[data-pri]");
-    if (seg) { patch(keyOf(seg), { pri: seg.getAttribute("data-pri") }); renderCols(); return; }
+    if (seg) {
+      if(lifecyclePreview()){lifecycleCommand(lifecycleBase(seg),{kind:"edit_entry",item:keyOf(seg),fields:{pri:seg.getAttribute("data-pri")}});return;}
+      patch(keyOf(seg), { pri: seg.getAttribute("data-pri") }); renderCols(); return;
+    }
     var act = e.target.closest("[data-act]");
     if (!act) return;
     var a = act.getAttribute("data-act");
@@ -2950,9 +2985,12 @@
     if (a === "goalpick") { openAppGoals(keyOf(act), act); return; }
     if (a === "notesexpand") {
       var nk = keyOf(act); if (!nk || !window.WFDetailUI) return;
+      var lifeBase=lifecycleBase(act);if(lifecyclePreview() && lifeBase===null)return;
       WFDetailUI.openWriter({ title: "Edit notes", subtitle: labelFor(nk).name, value: getEntry(nk).notes || "", source: act,
         returnFocus: function () { return detailFocus(nk, '[data-act="notesexpand"]'); },
-        save: function (value) { if (!patch(nk, { notes: value })) throw new Error("Notes were not saved. Keep this editor open and copy your draft before updating."); renderCols(); }
+        save: function (value) {
+          if(lifecyclePreview())return lifecycleCommand(lifeBase,{kind:"edit_entry",item:nk,fields:{notes:value}}).then(function(ok){if(!ok)throw Error("Notes draft not saved; retain your text.");});
+          if (!patch(nk, { notes: value })) throw new Error("Notes were not saved. Keep this editor open and copy your draft before updating."); renderCols(); }
       }); return;
     }
     if (a === "goaltog" || a === "goalnew") {   // v143: goals on the app card
@@ -2974,6 +3012,18 @@
     if (a === "sphrm") { var srk = keyOf(act); if (srk) { sphereRemove(srk); renderAll(); toast(labelFor(srk).name + " taken out of the sphere"); } return; }
 
     var key = keyOf(act);
+    if (lifecyclePreview() && key && /^(off|on|sparch|spunarch|flagupd|del)$/.test(a)) {
+      var base=lifecycleBase(act);if(base===null)return;
+      if(a==="del"){
+        var project=itemById(key);
+        if(project&&confirm("Remove "+project.name+"? Its notes and checklist will be retained for restoration."))
+          lifecycleCommand(base,{kind:"remove_project",item:key});
+      }else{
+        var fields=a==="off"||a==="on"?{active:a==="on"}:a==="flagupd"?{upd:!getEntry(key).upd}:{arch:a==="sparch"};
+        lifecycleCommand(base,{kind:"edit_entry",item:key,fields:fields});
+      }
+      return;
+    }
     if (previewSync && /^(subadd|subdel|subedit-start|whenedit|ctxedit|urgtoggle|tagcycle|latpark|latback|subup|subdown)$/.test(a) &&
         (act.disabled || previewBaseFor(key,act) === null)) { toast("Refresh or review the pending edit first."); return; }
     if (a === "subreminder") { var reminderRow=act.closest('[data-sid]'); if(key && reminderRow) openSubReminder(key,reminderRow.getAttribute('data-sid')); return; }
@@ -3270,6 +3320,7 @@
   document.addEventListener("input", function (e) {
     var a = e.target.getAttribute && e.target.getAttribute("data-act"); if (!a) return;
     var key = keyOf(e.target);
+    if (lifecyclePreview() && /^(obj|notes|rename|group|links)$/.test(a)) { if(a==="notes")sizeNotes(e.target);return; }
     if (a === "obj") patch(key, { objective: e.target.value });
     else if (a === "notes") { patch(key, { notes: e.target.value }); sizeNotes(e.target); }
     else if (a === "rename") renameItem(key, e.target.value);
@@ -3277,8 +3328,23 @@
     else if (a === "week") setSelectedWeek(e.target.value);
     else if (a === "eowDone" || a === "eowCarry" || a === "eowNotes") editWeekDraft();
   });
+  // Commit the actual card fields against their displayed board revision.
+  document.addEventListener("change", function(e){
+    if(!lifecyclePreview())return;
+    var el=e.target,a=el.getAttribute&&el.getAttribute("data-act");
+    var field={obj:"objective",notes:"notes",rename:"name",group:"group"}[a];
+    if(!field)return;
+    var key=keyOf(el),base=lifecycleBase(el),value=el.value;
+    if(a==="rename"||a==="group")value=value.trim();
+    var fields={};fields[field]=value;
+    el.blur();
+    lifecycleCommand(base,{kind:a==="rename"||a==="group"?"edit_project":"edit_entry",item:key,fields:fields}).then(function(ok){
+      if(!ok){var next=detailFocus(key,'[data-act="'+a+'"]');if(next&&!next.disabled)next.value=value;}
+    });
+  });
   /* group changes apply on commit (change), not each keystroke, to avoid re-render churn */
   document.addEventListener("change", function (e) {
+    if(lifecyclePreview())return;
     if (e.target.getAttribute && e.target.getAttribute("data-act") === "group") { var key = keyOf(e.target); if (key) { detailOpen[key] = true; regroupItem(key, e.target.value); } }
   });
 
@@ -3327,7 +3393,7 @@
      Per-item curation is one row per item_key. Board-level state
      (The Five + week/EOW notes) rides on a synthetic "__board" row.
      ============================================================ */
-  function cloudConfigured() { return !!(cloud && cloud.url && cloud.key && cloud.board); }
+  function cloudConfigured() { return !lifecyclePreview() && !!(cloud && cloud.url && cloud.key && cloud.board); }
   function signedIn() { return !!(session && session.user); }
   function syncReady() { return !!(sb && cloudConfigured() && signedIn()); }
   function looksSecret(k) { return /^sb_secret_/i.test(k) || /service_role/i.test(k); }
@@ -3712,6 +3778,7 @@
      chats, Vault, wishlist etc. in the cloud. The edit is held and pushed right after the first pull. */
   var boardPulled = false, boardDirty = false;   // v105: board keys edited before the first pull live in HELD.dk (persisted), re-applied on top of the pull
   function cloudPushBoard(force) {
+    if(lifecyclePreview())return;
     if (!boardPulled) {
       boardDirty = true; var cm = CONF.meta || {};
       Object.keys(meta).forEach(function (k) { if (k !== "cvault" && k !== "cchats" && k !== "vord" && k !== "cord" && JSON.stringify(meta[k]) !== JSON.stringify(cm[k])) heldSet("dk", meta[k], cm[k], k); });
@@ -5912,6 +5979,7 @@
   }
   var lastUid = null;   // v100: user id of the last pull — a different account must start from a clean board
   function switchBoard(name) {
+    if(lifecyclePreview()){closeBoardMenu();toast("This isolated preview is pinned to its reserved board.");return;}
     if(taskReminderPanel){taskReminderPanel.unmount();taskReminderPanel=null;}
     name = (name || "").trim(); if (!name || name === cloud.board) { closeBoardMenu(); return; }
     cloud.board = name;
@@ -5923,6 +5991,12 @@
   }
 
   function createBoard() {
+    if(lifecyclePreview()){
+      closeBoardMenu();
+      if(previewSync.canCreateBoard())lifecycleCommand(lifecycleBase(null),{kind:"create_board"});
+      else toast("The reserved board cannot be created again.");
+      return;
+    }
     var name = (prompt("New board name (e.g. Job hunt, App dev, Study):") || "").trim();
     if (!name) return;
     switchBoard(name);
@@ -5931,6 +6005,14 @@
   }
 
   async function deleteBoard(name) {
+    if(lifecyclePreview()){
+      if(name!==previewSync.board||!previewSync.canCloseBoard())return;
+      var base=lifecycleBase(null);
+      if(confirm("Close board "+name+"? Every project and checklist will be retained as a tombstone. This board cannot be reopened here.")){
+        closeBoardMenu();await lifecycleCommand(base,{kind:"close_board"});
+      }
+      return;
+    }
     if (!confirm("Delete board \u201c" + name + "\u201d and everything in it? This can\u2019t be undone.")) return;
     if (syncReady()) {
       try { await sb.from("weekly_focus_inventory").delete().match({ user_id: session.user.id, board_id: name }); } catch (e) {}
@@ -5942,6 +6024,7 @@
   }
 
   async function listBoards() {
+    if(lifecyclePreview())return [previewSync.board];
     var set = {}; set[cloud.board] = 1;
     if (syncReady()) {
       try { var r = await sb.from("weekly_focus_inventory").select("board_id"); (r.data || []).forEach(function (x) { set[x.board_id] = 1; }); } catch (e) {}
@@ -5962,6 +6045,7 @@
       m.appendChild(row);
     });
     var add = document.createElement("button"); add.className = "bm-new"; add.id = "bmNew"; add.textContent = "+ New board";
+    if(lifecyclePreview())add.disabled=!previewSync.canCreateBoard();
     m.appendChild(add);
   }
 
@@ -8317,7 +8401,18 @@
         ENTER = true; refreshGroupLists(); renderAll();
         if (SD.previewSync) {
           previewSync = SD.previewSync;
-          previewSync.mount(function (key, payload) {
+          if(lifecyclePreview()){
+            cloud.board=previewSync.board;updateBoardUI();
+            previewSync.mountLifecycle(function(board,saved){
+              state={apps:[],study:[],office:[]};entries={};targetOrder=[];meta={};
+              if(saved && saved.created && !saved.closed)Object.keys(saved.projects).forEach(function(id){
+                var entry=saved.entries[id];if(entry.removed)return;
+                arrFor(kindOf(id)).push(deep(saved.projects[id]));entries[id]=deep(entry.payload);
+              });
+              rebuildIndex();if(BS_ID&&!itemById(BS_ID))closeBuildSheet();
+              refreshGroupLists();renderAll();
+            },{open:openBuildSheet,add:openAdd,createBoard:createBoard,closeBoard:deleteBoard});
+          }else previewSync.mount(function (key, payload) {
             if (!itemById(key)) return;
             entries[key] = payload;
             renderAll(); refreshBuildSheet();

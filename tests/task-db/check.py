@@ -85,6 +85,8 @@ def check(port, pwd):
         check_activation_fence(admin, connect, race)
         from activation_edits import check_activation_edits
         check_activation_edits(admin, connect)
+        from activation_lifecycle import check_activation_lifecycle
+        check_activation_lifecycle(admin, connect, race)
         from roadmap_ack import check_roadmap_ack
         check_roadmap_ack(admin, connect, race)
         from lifecycle import check_lifecycle, check_branch_restore, check_repeat, check_weekly_schedule
