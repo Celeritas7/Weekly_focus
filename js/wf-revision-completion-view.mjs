@@ -72,7 +72,8 @@ export function createRevisionCompletionView({transport,item,host,current,
         "Review needed. The saved edit was refused; no fallback write was sent.";
     } else if (pending) message="Edit saved on this device.";
     else if (!snapshot) message="Connect to load the saved checklist.";
-    else if (!canEdit() && !error) message="Saved checklist is read-only in this preview.";
+    else if (error) message="Last saved revision "+snapshot.revision;
+    else if (!canEdit()) message="Saved checklist is read-only in this preview.";
     else message=(online()?"Synced · revision ":"Offline · saved revision ")+snapshot.revision;
     status.textContent=message+(error?" · "+error:"");
   }
