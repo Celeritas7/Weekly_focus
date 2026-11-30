@@ -45,7 +45,7 @@ def check_activation_browser(connect, browser):
             shell = shell.replace('<script defer src="js/wf-detail-ui',
                                   '<script type="module" src="/activation-view-fixture.mjs"></script>\n<script defer src="js/wf-detail-ui')
             toolbar = """<aside id="activation-view" style="position:fixed;bottom:0;left:0;
-                z-index:2147483647;background:white;color:black;padding:.5rem;max-width:100%;
+                z-index:350;background:white;color:black;padding:.5rem;max-width:100%;
                 border:1px solid #999;font:14px system-ui"></aside>"""
             shell = re.sub(r"<body\b([^>]*)>",lambda m:f'<body{m[1]} data-owner="{OWNER}" data-board="{BOARD}" data-epoch="{EPOCH}" data-item="{ITEM}">'+toolbar,shell,count=1)
         def route(r):

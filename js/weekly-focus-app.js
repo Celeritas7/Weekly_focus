@@ -1095,6 +1095,10 @@
     TSK.editBase = editBase;
     $("tkName").textContent = x.t || "task";
     renderTaskSheet();
+    // The enrolled full card may sit above the Sphere Draft (z-index 320).
+    // Its task settings must receive real pointer events above that card.
+    // Keep the ordinary production modal stacking unchanged until mounting.
+    if (previewSync) $("taskModal").style.zIndex = "400";
     $("taskModal").classList.add("open");
   }
   function tkDateChips() {
