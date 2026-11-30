@@ -72,6 +72,8 @@ def check_browser_queue(connect):
         with request(db, json.dumps({"sub":owner})):
             revision, payload = db.execute("select * from wf_demo.read_entry('board','entry')").fetchone()
         assert revision == 3 and payload["subtasks"][0]["done"]
+        from activation_browser import check_activation_browser
+        check_activation_browser(connect, browser)
         from pilot import check_pilot, check_shared_writers, check_completion_views
         check_shared_writers(connect)
         check_pilot(connect, browser)

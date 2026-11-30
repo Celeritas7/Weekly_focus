@@ -1,8 +1,12 @@
 // Revision transport is opt-in. Instantiate only for a verified account/board
 // with a revision-aware endpoint; the legacy whole-row sender cannot drain it.
-export function openTaskOutbox(owner, board, transport) {
+export function openTaskOutbox(owner, board, transport, epoch) {
   if (!owner || !board) throw new Error("An account and board are required");
-  const key = "wf_revision_outbox_v1:" + JSON.stringify([owner, board]);
+  // Keep the historical pilot queue untouched. An enrolled writer must not
+  // discover or drain a prior enrollment's operations, even for the same board.
+  const key = epoch === undefined
+    ? "wf_revision_outbox_v1:" + JSON.stringify([owner, board])
+    : "wf_revision_outbox_v2:" + JSON.stringify([owner, board, epoch]);
 
   async function access(work, write = true) {
     return navigator.locks.request(key, () => {
@@ -20,6 +24,8 @@ export function openTaskOutbox(owner, board, transport) {
       const snapshot = state.snapshots.find(row => row.item === item);
       if (!snapshot) state.snapshots.push({ item, revision, payload });
       else if (snapshot.revision < revision) Object.assign(snapshot, { revision, payload });
+      else if (epoch !== undefined && snapshot.revision > revision)
+        throw new Error("Revision observation moved backwards");
     });
   }
 
@@ -34,6 +40,9 @@ export function openTaskOutbox(owner, board, transport) {
             JSON.stringify(existing.intent) !== JSON.stringify(intent)) throw new Error("Operation ID reused");
         return id;
       }
+      if (epoch !== undefined && (base !== snapshot.revision ||
+          state.operations.some(op => op.item === item || op.batch)))
+        throw new Error("Refresh or review the pending edit before changing this task");
       state.operations.push({ id, item, base, intent, status: "pending" });
       return id;
     });
@@ -79,7 +88,7 @@ export function openTaskOutbox(owner, board, transport) {
       const pending = await access(s => s.operations.filter(op => op.status === "pending"), false);
       for (const op of pending) {
         // A lost response leaves the original ID, base and intent on disk.
-        const reply = await transport({ owner, board, ...op });
+        const reply = await transport({ ...op, owner, board, ...(epoch === undefined ? {} : {epoch}) });
         const committed = ["applied", "replayed"].includes(reply.status);
         if (committed && !op.batch && (!Number.isSafeInteger(reply.version) || reply.version !== op.base + 1))
           throw new Error("Invalid acknowledgment");
