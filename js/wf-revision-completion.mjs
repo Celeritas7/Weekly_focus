@@ -14,7 +14,7 @@ const canonical = v => Array.isArray(v) ? "[" + v.map(canonical).join(",") + "]"
   : JSON.stringify(v);
 const refusals = new Set(["conflict","blocked","missing","refused","id-reused","missing-precondition"]);
 
-function eligible(snapshot, sub, done) {
+export function eligible(snapshot, sub, done) {
   const p = snapshot?.payload;
   if (!object(p) || !Array.isArray(p.subtasks) || (p.taskSchemaVersion != null && p.taskSchemaVersion !== 1)
       || (p.repeatChecklist !== undefined && p.repeatChecklist !== false) || p.nextWeeklyRun != null
