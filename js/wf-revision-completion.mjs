@@ -88,9 +88,72 @@ export function eligibleEdit(snapshot,sub,change) {
   return true;
 }
 
-// Explicit opt-in: the completion-only view must never dispatch a retained
-// non-completion edit just because it shares the same durable queue.
-export function openRevisionCompletion({client, owner, board, epoch, token, current, allowEdits=false}) {
+// Advanced validation uses the same existing pure task engine as the UI.
+// The server independently validates the raw graph, identities and clocks.
+export function advancedGraph(snapshot,engine,allowEmpty=false) {
+  const p=snapshot?.payload;
+  if (!object(p) || !engine || (p.taskSchemaVersion!==undefined && p.taskSchemaVersion!==1) ||
+      (p.repeatChecklist!==undefined && typeof p.repeatChecklist!=="boolean") ||
+      (p.nextWeeklyRun!=null && (p.repeatChecklist!==true || !version(p.nextWeeklyRun))) ||
+      (p.checklistRuns!==undefined && !Array.isArray(p.checklistRuns))) return null;
+  const tasks=allowEmpty && p.subtasks==null ? [] : p.subtasks;
+  if (!Array.isArray(tasks)) return null;
+  const seen=new Set();
+  for (const t of tasks) {
+    if (!object(t) || !subId(t.id) || seen.has(t.id) || typeof t.done!=="boolean" ||
+        (t.parentId!=null && !subId(t.parentId)) || t.src!=null || t.occurrenceId!=null ||
+        (t.archived!=null && typeof t.archived!=="boolean") ||
+        (t.del!=null && typeof t.del!=="boolean") ||
+        (t.u!=null && (!Number.isSafeInteger(t.u) || t.u<0 || t.u>=Number.MAX_SAFE_INTEGER))) return null;
+    seen.add(t.id);
+  }
+  const graph=engine.analyze(tasks);
+  return graph.issues.length ? null : graph;
+}
+function validAdvanced(sub,c) {
+  if (validEdit(sub,c)) return true;
+  if (!object(c)) return false;
+  switch(c.kind) {
+    case "done": return subId(sub)&&keys(c,["kind","value"])&&typeof c.value==="boolean";
+    case "addChild": return subId(sub)&&keys(c,["kind","title","parentId"])&&typeof c.title==="string"&&!!c.title.trim()&&subId(c.parentId);
+    case "reparent": return subId(sub)&&keys(c,["kind","parentId"])&&(c.parentId===null||subId(c.parentId));
+    case "archive": case "restore": return subId(sub)&&keys(c,["kind"]);
+    case "repeat": case "weeklySchedule": return sub===null&&keys(c,["kind","value"])&&typeof c.value==="boolean";
+    case "nextRun": case "scheduledRun": return sub===null&&keys(c,["kind"]);
+    default:return false;
+  }
+}
+export function eligibleAdvanced(snapshot,sub,c,engine) {
+  if (!validAdvanced(sub,c)) return false;
+  const g=advancedGraph(snapshot,engine,c.kind==="add"),p=snapshot?.payload;
+  if(!g)return false;
+  const t=g.byId.get(sub),leaf=g.order.some(id=>g.active.has(id)&&!g.children.get(id).length);
+  const full=leaf&&g.order.every(id=>!g.active.has(id)||g.byId.get(id).done);
+  switch(c.kind) {
+    case "repeat":return !c.value||leaf;
+    case "weeklySchedule":return p.repeatChecklist===true&&(!c.value||leaf);
+    case "nextRun":return p.repeatChecklist===true&&full;
+    // The server is the authority on due time. The UI can conservatively
+    // request a check only when its observed schedule looks due.
+    case "scheduledRun":return p.repeatChecklist===true&&full&&version(p.nextWeeklyRun)&&p.nextWeeklyRun<=Date.now();
+    case "add":return !t;
+    case "addChild":return !t&&g.active.has(c.parentId);
+    case "reorder":return c.ids.length===g.nodes.length&&g.nodes.every(n=>c.ids.includes(n.id));
+    case "restore":return !!t&&!t.del&&t.archived===true&&(t.parentId==null||g.active.has(t.parentId));
+    default:if(!t||!g.active.has(sub))return false;
+  }
+  if(c.kind==="done")return !c.value||engine.completion(p.subtasks,sub).allowed;
+  if(c.kind==="reparent")return engine.command(p.subtasks,{type:"reparent",id:sub,parentId:c.parentId}).ok;
+  if(c.kind==="edit") {
+    const f=c.fields,next={...t,...f};
+    if ((Object.hasOwn(f,"when")||Object.hasOwn(f,"dl")) && next.dl===true && !next.when) return false;
+    if (Object.hasOwn(f,"rv") && next.rv && next.lat!==true) return false;
+  }
+  return true;
+}
+// Explicit opt-in: narrower views must never dispatch a retained operation
+// outside their capability just because they share the durable queue.
+export function openRevisionCompletion({client, owner, board, epoch, token, current, allowEdits=false, allowAdvanced=false, engine}) {
   if (!uuid(owner) || typeof board !== "string" || !board.trim() || !uuid(epoch) ||
       typeof current !== "function") throw Error("Verified account, board and enrollment required");
   const scope = Object.freeze({owner,board,epoch,token});
@@ -139,6 +202,8 @@ export function openRevisionCompletion({client, owner, board, epoch, token, curr
       result=await rpc("complete",{...args,p_done:intent.value});
     else if (allowEdits===true && intent.field==="edit" && validEdit(intent.sub,intent.value))
       result=await rpc("edit_task",{...args,p_change:intent.value});
+    else if (allowAdvanced===true && intent.field==="advanced" && validAdvanced(intent.sub,intent.value))
+      result=await rpc("edit_advanced",{...args,p_change:intent.value});
     else throw Error("Retained operation needs an edit-capable review");
     if (result.status==="applied" || result.status==="replayed") {
       if (result.version!==op.base+1) throw Error("Unconfirmed revision acknowledgment");
@@ -181,6 +246,26 @@ export function openRevisionCompletion({client, owner, board, epoch, token, curr
     assertScope();
     return id;
   }
+  async function enqueueAdvanced(item,base,sub,change) {
+    if (allowAdvanced!==true || !itemKey(item) || !version(base) || !validAdvanced(sub,change))
+      throw Error("Advanced command is not eligible");
+    const retained=copy(change);
+    const state=await inspect(),snapshot=state.snapshots.find(s=>s.item===item);
+    if (snapshot?.revision!==base || !eligibleAdvanced(snapshot,sub,retained,engine))
+      throw Error("Advanced command is not eligible at the displayed revision");
+    // Two devices checking the same weekly boundary use the same operation
+    // identity. Other commands retain the usual random durable identity.
+    let id;
+    if(retained.kind==="scheduledRun") {
+      const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify([owner,board,epoch,item,base,snapshot.payload.nextWeeklyRun,"scheduledRun"])));
+      const hex=Array.from(new Uint8Array(bytes).slice(0,16),n=>n.toString(16).padStart(2,"0")).join("");
+      id=hex.slice(0,8)+"-"+hex.slice(8,12)+"-"+hex.slice(12,16)+"-"+hex.slice(16,20)+"-"+hex.slice(20);
+    }
+    assertScope();
+    const operation=await queue.enqueue(item,base,{field:"advanced",sub,value:retained},id);
+    assertScope();
+    return operation;
+  }
   async function sync(item) {
     // An unavailable endpoint, missing enrollment or changed epoch is a
     // blocker, not a signal to activate a legacy write.
@@ -191,17 +276,22 @@ export function openRevisionCompletion({client, owner, board, epoch, token, curr
   async function review(id, observedBase, retry) {
     if (typeof retry!=="boolean") throw Error("Choose an explicit review action");
     const state=await inspect(), draft=state.operations.find(o=>o.id===id && o.status==="review");
-    if (!draft || (draft.intent?.field!=="done" && !(allowEdits===true && draft.intent?.field==="edit")))
+    if (!draft || (draft.intent?.field!=="done" && !(allowEdits===true && draft.intent?.field==="edit") &&
+        !(allowAdvanced===true && draft.intent?.field==="advanced")))
       throw Error("Review draft is not available to this view");
     if (retry) {
       const snapshot=state.snapshots.find(s=>s.item===draft.item);
       if (draft.reason!=="conflict" || snapshot?.revision!==observedBase ||
           !(draft.intent.field==="done" ? eligible(snapshot,draft.intent.sub,draft.intent.value)
-            : eligibleEdit(snapshot,draft.intent.sub,draft.intent.value)))
+            : draft.intent.field==="advanced" ?
+              !snapshot.payload.repeatChecklist && !snapshot.payload.checklistRuns?.length &&
+                !["nextRun","scheduledRun","repeat","weeklySchedule"].includes(draft.intent.value.kind) &&
+                eligibleAdvanced(snapshot,draft.intent.sub,draft.intent.value,engine)
+              : eligibleEdit(snapshot,draft.intent.sub,draft.intent.value)))
         throw Error("Refresh and review an eligible conflict first");
     }
     await queue.resolveReview(id,observedBase,retry);
     assertScope();
   }
-  return Object.freeze({pull,inspect,enqueue,enqueueEdit,sync,review});
+  return Object.freeze({pull,inspect,enqueue,enqueueEdit,enqueueAdvanced,sync,review});
 }
