@@ -137,14 +137,22 @@ test('offline installation requires only same-origin files, including the pinned
   assert(skipped);assert(assets.includes('./js/vendor/supabase-2.119.0.js'));
 });
 
-test('late optional broadcaster starts once and an overlay error cannot abort sign-in',()=>{
+test('late optional broadcaster waits for an owner, starts once and cannot abort sign-in',()=>{
   const source=fs.readFileSync('js/weekly-focus-app.js','utf8');
-  const part=source.slice(source.indexOf('  function startBroadcast()'),source.indexOf('  function ensureClient()'));
-  let listener,starts=0;const ctx={sb:{},window:{},console:{warn(){}},document:{addEventListener:(name,fn)=>{listener=fn}}};
-  vm.createContext(ctx);vm.runInContext(part,ctx);ctx.startBroadcast();assert.equal(starts,0);
-  ctx.window.AkatsukiBroadcast=()=>({start(){starts++}});
+  const part=source.slice(source.indexOf('  var taskReminderPanel = null;'),source.indexOf('  function detailHtml(id)'))+
+    source.slice(source.indexOf('  function startBroadcast()'),source.indexOf('  function ensureClient()'));
+  let listener,starts=0,stops=0;
+  const ctx={sb:{},session:null,cloud:{url:'https://fixture.supabase.co',key:'fixture',board:'fixture'},boardScope:0,
+    syncReady:()=>!!ctx.session,window:{supabase:{createClient:()=>({})}},console:{warn(){}},navigator:{onLine:true},
+    document:{addEventListener:(name,fn)=>{listener=fn}},clearTimeout(){},setTimeout(fn){fn();return 1;}};
+  vm.createContext(ctx);vm.runInContext(part,ctx);
+  ctx.startBroadcast();assert.equal(starts,0);
+  ctx.window.AkatsukiBroadcast=(_client,_app,options)=>({start(){assert.equal(options.owner,'A');starts++},stop(){stops++}});
+  listener({target:{src:'https://example.invalid/Akatsuki/js/akatsuki-broadcast.js'}});assert.equal(starts,0);
+  ctx.session={user:{id:'A'},access_token:'fixture-token'};
   listener({target:{src:'https://example.invalid/Akatsuki/js/akatsuki-broadcast.js'}});ctx.startBroadcast();
   assert.equal(starts,1);
-  delete ctx.window.__wfBroadcast;ctx.window.AkatsukiBroadcast=()=>{throw Error('optional failure')};
-  assert.doesNotThrow(()=>ctx.startBroadcast());assert(!ctx.window.__wfBroadcast);
+  ctx.stopReminderAccount();assert.equal(stops,1);
+  ctx.window.AkatsukiBroadcast=()=>{throw Error('optional failure')};
+  assert.doesNotThrow(()=>ctx.startBroadcast());assert.equal(ctx.reminderAccount.feed,null);
 });

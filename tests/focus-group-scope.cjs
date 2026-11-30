@@ -20,7 +20,7 @@ function context(storage=new Map()) {
     document:{},window:{},console:{warn(){},info(){}},cloud:{board:"same"},session:null,
     navigator:{onLine:true},lastUid:"A",boardScope:0,STALE:false,flushing:false,
     synced0:true,offlineOpened:true,localLoaded:false,outbox:{},sb:null,
-    weekDraftSelections:new Map(),weekOwnedDrafts:new Map(),weekRecent:new Map(),treeOpen:new Map(),
+    weekDraftSelections:new Map(),weekOwnedDrafts:new Map(),weekRecent:new Map(),treeOpen:new Map(),closeReminderEditor(){},
     state:{apps:[],study:[],office:[]},itemIndex:{},rebuildIndex(){},entries:{},meta:{},targetOrder:[],
     TASK_LOCKS:{},detailOpen:{},invTs:"",invPulled:false,firstPull:true,boardU:0,lastCloudSig:"",boardPulled:false,boardDirty:false,
     REC_SIG:{},recMigrating:false,TRASH:{},HELD:{},CONF:{},SEEN:{},
