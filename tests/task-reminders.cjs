@@ -228,3 +228,30 @@ test('N6B actual local-only Wishlist assignment remains local and uses no RPC',(
   const {f,drag,drop,local}=callerFixture();drag('local');drop('Shop A');
   assert.equal(local.shop,'Shop A');assert.equal(f.writes.length,0);assert.equal(f.rpcReads.length,0);
 });
+
+test('N6B empty or unavailable Cost catalog does not erase local shop display; malformed replies are not closure',()=>{
+  const a=source.indexOf('  function pOpen(r)'),b=source.indexOf('  var P_SENDER',a);
+  assert(a>=0&&b>a);
+  const c={PB:{shops:[]}};vm.createContext(c);vm.runInContext(source.slice(a,b),c);
+  assert.equal(c.pShopNames(),null);assert.equal(c.pCanon('Local shop'),'Local shop');
+  for(const reply of [null,{},[],{status:''},{status:123},'logged'])assert.equal(c.pDecided({reply}),false);
+  assert.equal(c.pDecided({reply:{status:'logged'}}),true);
+  assert.equal(c.pOpen({reply:{status:''}}),false);
+  c.PB.shops=[{name:'Shop A'},{name:'Shop A'}];assert.equal(c.pShopNames(),null);
+});
+test('N6B actual refresh reads only, holds malformed reply and scopes sender wish closure to current board',async()=>{
+  const f=purchaseFixture(),ctx=f.current(),base=f.row();
+  const rows=[{...base,from_app:'wf',payload:{id:'bad'},src_addr:{board_id:'one'},reply:[]},
+    {...base,from_app:'wf',payload:{id:'other'},src_addr:{board_id:'two'},reply:{status:'logged'}},
+    {...base,from_app:'wf',payload:{id:'closed'},src_addr:{board_id:'one'},reply:{status:'logged'}},base];
+  const api={board:async()=>rows,shops:async()=>f.shops,hidden:()=>new Set(),keyOf:r=>r.from_app+':'+r.payload.id};
+  const c={PB:{rows:[],shops:null,at:0,shAt:0,busy:false,closed:{}},pApi:()=>api,rmScope:()=>ctx,rmCurrent:x=>x===ctx,
+    akNotReady:()=>false,akLog(){},renderWish(){},renderHome(){},console};
+  vm.createContext(c);
+  const a=source.indexOf('  function pOpen(r)'),b=source.indexOf('  function pApi()',a);
+  const i=source.indexOf('  async function pRefresh(force)'),j=source.indexOf('  /* A drop only opens a review',i);
+  assert(a>=0&&b>a&&i>=0&&j>i);
+  vm.runInContext(source.slice(a,b)+source.slice(i,j),c);
+  await c.pRefresh(true);assert.deepEqual(plain(c.PB.closed),{closed:1});
+  assert.deepEqual(plain(c.PB.rows),[base]);assert.equal(f.writes.length,0);assert.equal(f.rpcReads.length,0);
+});

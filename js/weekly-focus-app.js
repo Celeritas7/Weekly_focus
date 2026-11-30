@@ -6772,8 +6772,11 @@
   var PB = { rows: [], shops: null, shAt: 0, at: 0, busy: false, err: "", views: {}, closed: {}, review:null, planBusy:false };
   /* v96: Wishlist is a shop assigner, not a purchase record — Cost keeps the history. Open = reply->>'status' is null. */
   function pOpen(r) { return !!r && (r.reply==null || typeof r.reply==="object" && !Array.isArray(r.reply) && r.reply.status==null); }
+  // A malformed reply can hold planning, but cannot prove a Cost decision
+  // or prune a locally retained sender wish.
+  function pDecided(r) { return !!(r && r.reply && typeof r.reply==="object" && !Array.isArray(r.reply) && typeof r.reply.status==="string" && r.reply.status); }
   function pApi() { return window.wf && window.wf.purchases; }
-  function pShopNames() { return Array.isArray(PB.shops) ? PB.shops.filter(function (x) { return x && typeof x.name==="string" && x.name.trim() && PB.shops.filter(function (s) { return s && s.name===x.name; }).length===1; }).map(function (x) { return x.name; }) : null; }
+  function pShopNames() { var names=Array.isArray(PB.shops) ? PB.shops.filter(function (x) { return x && typeof x.name==="string" && x.name.trim() && PB.shops.filter(function (s) { return s && s.name===x.name; }).length===1; }).map(function (x) { return x.name; }) : []; return names.length?names:null; }
   /* Cost's spelling of a shop name; "" when Cost's list is loaded and the name isn't on it. */
   function pCanon(name) {
     var n = String(name || "").trim(), L = pShopNames(); if (!n || !L) return n;
@@ -6818,7 +6821,7 @@
       if (!rmCurrent(ctx) || api!==pApi()) return;
       var hid = api.hidden();
       var all = res[0] || []; PB.closed = {};
-      all.forEach(function (r) { if (!pOpen(r) && r.from_app === "wf" && r.src_addr && r.src_addr.board_id===ctx.board && r.payload && r.payload.id != null) PB.closed[String(r.payload.id)] = 1; });
+      all.forEach(function (r) { if (pDecided(r) && r.from_app === "wf" && r.src_addr && r.src_addr.board_id===ctx.board && r.payload && r.payload.id != null) PB.closed[String(r.payload.id)] = 1; });
       PB.rows = all.filter(function (r) { return pOpen(r) && !hid.has(api.keyOf(r)); });
       if (needShops) { PB.shops = res[1] || []; PB.shAt = Date.now(); }
       PB.at = Date.now(); PB.err = "";
