@@ -1,0 +1,26 @@
+name: OL-3C Technical source compatibility (isolated)
+on:
+  pull_request:
+    paths:
+      - 'js/japanese_source.js'
+      - 'js/ol3c/**'
+      - 'technical-connect.html'
+      - 'tests/ol3c-*.mjs'
+      - 'docs/OL-3C-TECHNICAL-COMPATIBILITY.md'
+      - '.github/workflows/ol3c-technical-compatibility.yml'
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --check js/japanese_source.js && node --check js/ol3c/connect.mjs
+      - run: node --test tests/ol3c-*.mjs tests/startup.cjs tests/task-data.cjs tests/outbound-ownership.cjs
