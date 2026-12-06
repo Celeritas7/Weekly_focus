@@ -40,14 +40,104 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the nine namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the ten namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
-  const client=hostedRevisionClient(native),names=["read_mount","list_mount_boards","read_lifecycle","read_entry",
+  const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
     "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,9);assert.equal(client.from,undefined);
+  assert.equal(calls.length,10);assert.equal(client.from,undefined);
+});
+
+
+const OWNER="00000000-0000-4000-8000-000000000001",OTHER="00000000-0000-4000-8000-000000000002";
+const EPOCH="11111111-1111-4111-8111-111111111111";
+function scopeStorage(initial=[]){
+  const values=new Map(initial);
+  return {get length(){return values.size;},key:i=>[...values.keys()][i]??null,
+    getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,String(v)),values};
+}
+function accessFixture({owner=OWNER,board="weekly",reply,current=()=>true,token="pinned"}={}){
+  const calls=[];
+  const context={owner,board,token,current,client:{rpc(name,args){
+    calls.push([name,args]);
+    return {setHeader(k,v){
+      assert.equal(k,"Authorization");assert.equal(v,"Bearer "+token);
+      return reply();
+    }};
+  }}};
+  return {context,calls};
+}
+const disposition=(mode,epoch=mode==="legacy"?null:EPOCH,owner=OWNER,board="weekly")=>
+  ({data:[{owner_id:owner,board_id:board,epoch,protocol:1,mode}],error:null});
+
+test("scope routing requires an exact explicit authenticated disposition, never absence or cache",async()=>{
+  const {resolveBoardAccess}=await import("../js/wf-revision-mount.mjs");
+  const storage=scopeStorage();
+  const key="wf_revision_protection_v1:"+JSON.stringify([OWNER,"weekly"]);
+  let response=disposition("legacy");
+  const {context,calls}=accessFixture({reply:async()=>response});
+  assert.deepEqual(await resolveBoardAccess(context,()=>true,storage),
+    {mode:"legacy",owner_id:OWNER,board_id:"weekly",epoch:null,protocol:1});
+  assert.equal(storage.length,0);
+  assert.deepEqual(calls[0],["read_scope",{p_board:"weekly"}]);
+  for(const malformed of [
+    {data:[],error:null},{data:null,error:{message:"missing RPC"}},
+    disposition("revision",EPOCH,OTHER),disposition("revision",EPOCH,OWNER,"other"),
+    disposition("revision",null),disposition("legacy",EPOCH),
+    disposition("unknown"),{data:[...disposition("legacy").data,...disposition("legacy").data],error:null},
+    {data:[{...disposition("legacy").data[0],protocol:2}],error:null}
+  ]){
+    response=malformed;
+    assert.equal((await resolveBoardAccess(context,()=>true,storage)).mode,"held");
+    assert.equal(storage.length,0);
+  }
+  response=disposition("revision");
+  assert.equal((await resolveBoardAccess(context,()=>true,storage)).epoch,EPOCH);
+  assert.equal(storage.getItem(key),"revision");
+  const before=calls.length;
+  assert.equal((await resolveBoardAccess(context,()=>false,storage)).reason,"offline");
+  assert.equal(calls.length,before);
+  response=disposition("legacy");
+  assert.equal((await resolveBoardAccess(context,()=>true,storage)).reason,"retirement-unverified");
+  assert.equal(storage.getItem(key),"held");
+  response=disposition("held",null);
+  assert.equal((await resolveBoardAccess(context,()=>true,storage)).reason,"server-held");
+  for(const [owner,board] of [[OWNER,"other"],[OTHER,"weekly"]]){
+    const f=accessFixture({owner,board,reply:async()=>disposition("legacy",null,owner,board)});
+    assert.equal((await resolveBoardAccess(f.context,()=>true,storage)).mode,"legacy");
+  }
+});
+
+test("scope route holds retained prior-epoch queues, failed requests and late Auth replies without deleting evidence",async()=>{
+  const {resolveBoardAccess}=await import("../js/wf-revision-mount.mjs");
+  const prior="wf_revision_outbox_v2:"+JSON.stringify([OWNER,"weekly",EPOCH]);
+  const old="wf_revision_binding_v1:"+JSON.stringify([OWNER,"weekly"]);
+  const marker="wf_revision_protection_v1:"+JSON.stringify([OWNER,"weekly"]);
+  for(const name of [prior,old,"wf_revision_handoff_v1:"+JSON.stringify([OWNER,"weekly",EPOCH])]){
+    const storage=scopeStorage([[name,"unreadable retained evidence"]]);
+    const f=accessFixture({reply:async()=>disposition("legacy")});
+    assert.equal((await resolveBoardAccess(f.context,()=>true,storage)).reason,"retirement-unverified");
+    assert.equal(storage.getItem(name),"unreadable retained evidence");
+  }
+  const storage=scopeStorage([[prior,"keep"]]);
+  const failed=accessFixture({reply:async()=>{throw Error("network unavailable");}});
+  assert.equal((await resolveBoardAccess(failed.context,()=>true,storage)).mode,"held");
+  assert.equal(storage.getItem(prior),"keep");
+  assert.equal(storage.getItem(marker),null);
+  let active=true,finish;
+  const pending=new Promise(resolve=>{finish=resolve;});
+  const f=accessFixture({current:()=>active,reply:()=>pending});
+  const result=resolveBoardAccess(f.context,()=>true,storage);
+  active=false;finish(disposition("revision"));
+  assert.equal((await result).mode,"held");
+  assert.equal(storage.getItem(marker),null);
+  assert.equal(storage.getItem(prior),"keep");
+  const broken=scopeStorage();
+  broken.setItem=()=>{throw Error("storage unavailable");};
+  const enrolled=accessFixture({reply:async()=>disposition("revision")});
+  assert.equal((await resolveBoardAccess(enrolled.context,()=>true,broken)).mode,"held");
 });
