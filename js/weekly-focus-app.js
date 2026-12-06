@@ -4340,13 +4340,22 @@
 
   async function flushOutbox() {
     if (!syncReady() || flushing) return;
+    var scoped=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true,permit=scoped?rmScope():null;
+    function active(){return !scoped||rmCurrent(permit);}
+    function pin(query){return scoped?rmQuery(permit,query):query;}
     try { taskRestoreConfirmed(); }
     catch (e) { OB_ERR = "Task confirmation recovery could not be read; queue retained."; updateCloudStatus(); return; }
     flushing = true;
     var uidv = session.user.id, keys = Object.keys(outbox), scope = boardScope;
     for (var i = 0; i < keys.length; i++) {
-      if (scope !== boardScope) return;
+      if (scope !== boardScope || !active()) return;
       var op = outbox[keys[i]];
+      if(scoped&&op){
+        var address=op.row||op.match;
+        if(!address||address.board_id!==permit.board||(address.user_id!=null&&address.user_id!==permit.owner)){
+          OB_ERR="Queued operation does not match the verified legacy board; retained.";continue;
+        }
+      }
       if (!op || (keys[i] === "entry:" + BOARD_ITEM && (!boardPulled || weekLegacyBlocked)) || (keys[i] === "inv" && !invPulled)) continue;   // v104 (R1): a whole-document write never goes up before its first pull
       if (STALE) continue;   // hold every queued write until this client updates
       if ((op.table === "weekly_focus_groups" || op.table === "weekly_focus_group_apps") &&
@@ -4371,7 +4380,7 @@
           if (!taskValidPair(taskQueuePair(outbox,taskKey),taskKey)) throw new Error("Task queue scope or format mismatch; kept unsent.");
           if (!saveOutbox()) throw new Error(OB_ERR || "Task queue could not be stored; kept unsent.");
           var confirmed = await taskLocalWrite(op,keys[i]);
-          if (scope !== boardScope) return;
+          if (scope !== boardScope || !active()) return;
           taskLocalConfirmed(taskKey,op,confirmed,keys[i]);
           r = {error:null};
         } else if (keys[i] === "entry:" + BOARD_ITEM) {
@@ -4387,19 +4396,19 @@
           rmAssertScope(ctx);
           if (r.error) throw r.error;
           boardConfirmWrite(op,submitted); // durable before any dequeue
-        } else if (op.method === "delete") r = await sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match));
-        else r = await sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), {
+        } else if (op.method === "delete") r = await pin(sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match)));
+        else r = await pin(sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), {
           onConflict: op.onConflict, ignoreDuplicates: op.method === "week-insert"
-        });
-        if (scope !== boardScope) return;
+        }));
+        if (scope !== boardScope || !active()) return;
         if (r.error) throw r.error;
         if (op.method === "week-insert") {
           // Insert-only: even a lost response followed by replay cannot replace
           // the first capture. Confirm the stored content before dequeuing.
-          var confirmation = await sb.from(op.table).select("payload").match({
+          var confirmation = await pin(sb.from(op.table).select("payload").match({
             user_id:uidv,board_id:op.row.board_id,item_key:op.row.item_key
-          }).maybeSingle();
-          if (scope !== boardScope) return;
+          }).maybeSingle());
+          if (scope !== boardScope || !active()) return;
           if (confirmation.error) throw confirmation.error;
           var stored = confirmation.data && confirmation.data.payload;
           if (!isWeekReview(op.row.item_key,stored) || weekReviewSignature(stored) !== weekReviewSignature(op.row.payload)) {
@@ -4417,7 +4426,7 @@
         else if (keys[i] === "entry:" + TL_ITEM || keys[i] === "entry:" + IB_ITEM) { var hs2 = keys[i] === "entry:" + TL_ITEM ? "tl" : "ib"; CONF[hs2] = deep(op.row.payload); if (!outbox[keys[i]]) heldClear(hs2); }
         if (!saveOutbox()) throw new Error(OB_ERR || "Local queue update could not be stored.");
         OB_ERR = null;
-      } catch (e) { if (scope !== boardScope) return; if (navigator.onLine) { OB_ERR = String((e && (e.message || e.code)) || "upload failed"); console.warn("[wf] upload failed (" + keys[i] + "): " + OB_ERR); } continue; }
+      } catch (e) { if (scope !== boardScope || !active()) return; if (navigator.onLine) { OB_ERR = String((e && (e.message || e.code)) || "upload failed"); console.warn("[wf] upload failed (" + keys[i] + "): " + OB_ERR); } continue; }
       finally {
         if (flight && boardWriteFlight===flight) {
           boardWriteFlight=null;
@@ -4450,10 +4459,11 @@
   async function cloudPullGroups() {
     if (!syncReady() || !FG_SCOPE || FG_SCOPE !== fgScopeKey()) return;
     var scope = boardScope, board = cloud.board, owner = fgOwner(), key = FG_SCOPE, client = sb;
+    var scoped=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true,permit=scoped?rmScope():null;
     var read = ++FG_READ, mutation = FG_MUTATION;
     function current() {
       return scope === boardScope && client === sb && signedIn() && key === FG_SCOPE && key === fgScopeKey() &&
-        read === FG_READ && mutation === FG_MUTATION;
+        read === FG_READ && mutation === FG_MUTATION && (!scoped||rmCurrent(permit));
     }
     // R2E: both tables have scoped primary keys. Use all remaining key
     // columns for deterministic ordering; an exact count avoids mistaking a
@@ -4463,7 +4473,8 @@
       while (current()) {
         var q = client.from(table).select(columns, { count: "exact" }).eq("user_id", owner).eq("board_id", board);
         keys.forEach(function (k) { q = q.order(k, { ascending: true }); });
-        var page = await q.range(rows.length, rows.length + PAGE - 1);
+        q=q.range(rows.length, rows.length + PAGE - 1);
+        var page = await (scoped?rmQuery(permit,q):q);
         if (!current()) return null;
         if (!page || page.error) throw (page && page.error) || new Error("Missing Focus group page");
         if (!Array.isArray(page.data) || !Number.isSafeInteger(page.count) || page.count < 0)
@@ -4691,9 +4702,12 @@
   async function cloudPullInventory(force) {
     if (!syncReady()) return false;
     var scope = boardScope, board = cloud.board;
+    var scoped=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true,permit=scoped?rmScope():null;
     try {
-      var r = await sb.from("weekly_focus_inventory").select("apps,study,office,updated_at").eq("board_id", board).limit(1);
-      if (scope !== boardScope) return false;
+      var query=sb.from("weekly_focus_inventory").select("apps,study,office,updated_at").eq("board_id", board);
+      if(scoped)query=rmQuery(permit,query.eq("user_id",permit.owner));
+      var r = await query.limit(1);
+      if (scope !== boardScope||scoped&&!rmCurrent(permit)) return false;
       if (r.error) throw r.error;
       if (!(r.data || []).length && boardKnown("inv")) { emptyWarn("app list"); return false; }
       if ((r.data || []).length && (((r.data[0].apps || []).length) || ((r.data[0].study || []).length))) SEEN.inv = true;   // v106   // v106: never merge unsent edits against an untrusted empty list
