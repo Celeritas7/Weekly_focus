@@ -269,7 +269,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==9
+    assert len(endpoints)==10
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -279,6 +279,9 @@ def check_hosted_candidate(admin,connect,pwd):
     with connect("authenticator") as db:
         with auth_request(db):
             assert not db.execute("select * from public.wf_rev_read_mount(%s)",(BOARD,)).fetchall()
+            assert db.execute("select * from public.wf_rev_read_scope(%s)",(BOARD,)).fetchone()==(UUID(FIRST),BOARD,None,1,"legacy")
+            assert db.execute("select * from public.wf_rev_read_scope('legacy')").fetchone()==(UUID(FIRST),"legacy",None,1,"legacy")
+            assert db.execute("select * from public.wf_rev_read_scope('  ')").fetchall()==[]
             assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,1,'leaf',true)",(BOARD,ITEM,EPOCH,UUID(int=1))).fetchone()==("refused",None)
             denied(db,"truncate public.weekly_focus_history")
             denied(db,"truncate public.weekly_focus_entries")
@@ -288,13 +291,21 @@ def check_hosted_candidate(admin,connect,pwd):
               revision=99,removed=true where board_id='legacy' and item_key=%s returning revision,removed""",(ITEM,)).fetchone()==(1,False)
         with auth_request(db,role="anon"):
             denied(db,"select * from public.wf_rev_list_mount_boards()")
+            denied(db,"select * from public.wf_rev_read_scope(%s)",(BOARD,))
         with auth_request(db,role="service_role"):
             denied(db,"select * from public.wf_rev_list_mount_boards()")
+            denied(db,"select * from public.wf_rev_read_scope(%s)",(BOARD,))
         # Test-only seed, no enrollment procedure is installed. Populate
         # sidecar definitions from existing public card definitions, not a
         # second copy of task payloads.
         with admin.transaction():
             admin.execute("lock table public.weekly_focus_entries,public.weekly_focus_inventory,public.weekly_focus_groups,public.weekly_focus_group_apps in share row exclusive mode")
+            # Test-only incomplete enrollment and evidence without active registration.
+            admin.execute("insert into wf_revision_private.enrollment values(%s,'incomplete',%s)",(FIRST,EPOCH))
+            admin.execute("""insert into wf_revision_private.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision)
+                             values(%s,'retired-evidence',%s,%s,%s,'{}',1)""",(FIRST,EPOCH,ITEM,UUID(int=100)))
+            admin.execute("""insert into wf_revision_private.roadmap_requests(user_id,board_id,epoch,seq,item_key,sub_id,base,kind)
+                             values(%s,'pending-inbox',%s,'1',%s,'leaf',1,'task.done')""",(FIRST,EPOCH,ITEM))
             for board in ("unknown","mismatch","no-inventory","project-no-inventory","shared"):
                 if board not in ("no-inventory","project-no-inventory"):
                     admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps) values(%s,%s,%s::jsonb)",
@@ -318,6 +329,14 @@ def check_hosted_candidate(admin,connect,pwd):
                    from public.weekly_focus_inventory i where i.user_id=%s and i.board_id=%s""",(FIRST,board))
         with auth_request(db):
             assert db.execute("select * from public.wf_rev_read_mount(%s)",(BOARD,)).fetchone()==(UUID(FIRST),BOARD,EPOCH,1)
+            assert db.execute("select * from public.wf_rev_read_scope(%s)",(BOARD,)).fetchone()==(UUID(FIRST),BOARD,EPOCH,1,"revision")
+            assert db.execute("select * from public.wf_rev_read_scope('legacy')").fetchone()==(UUID(FIRST),"legacy",None,1,"legacy")
+            for board in ("unsupported","unknown","mismatch","no-inventory","project-no-inventory","shared","incomplete"):
+                assert db.execute("select * from public.wf_rev_read_scope(%s)",(board,)).fetchone()==(UUID(FIRST),board,EPOCH,1,"held"),board
+            assert db.execute("select * from public.wf_rev_read_mount('incomplete')").fetchall()==[]
+            for board in ("retired-evidence","pending-inbox"):
+                assert db.execute("select * from public.wf_rev_read_scope(%s)",(board,)).fetchone()==(UUID(FIRST),board,None,1,"held")
+            denied(db,"select * from wf_revision_private.read_scope(%s)",(BOARD,))
             assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported","unknown","mismatch","no-inventory","project-no-inventory","shared"}
             # Mixed boards still cannot mount as writable in the existing
             # UI. Only the narrow completion RPC is rehearsed here.
@@ -371,10 +390,13 @@ def check_hosted_candidate(admin,connect,pwd):
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
+            assert db.execute("select * from public.wf_rev_read_scope(%s)",(BOARD,)).fetchone()==(UUID(SECOND),BOARD,None,1,"legacy")
+            assert db.execute("select * from public.wf_rev_read_scope('retired-evidence')").fetchone()==(UUID(SECOND),"retired-evidence",None,1,"legacy")
             assert not db.execute("select * from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchall()
             assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,5,'leaf',false)",(BOARD,ITEM,EPOCH,UUID(int=8))).fetchone()==("refused",None)
             assert db.execute("select payload from public.weekly_focus_entries where board_id=%s and item_key=%s",(BOARD,ITEM)).fetchone()==(original,)
         with auth_request(db,anonymous=True):
+            assert not db.execute("select * from public.wf_rev_read_scope(%s)",(BOARD,)).fetchall()
             assert not db.execute("select * from public.wf_rev_read_mount(%s)",(BOARD,)).fetchall()
             assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,5,'leaf',false)",(BOARD,ITEM,EPOCH,UUID(int=9))).fetchone()==("refused",None)
         with auth_request(db,role="service_role"):
@@ -382,7 +404,8 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(5,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(6,)
+    print("PASS A2C authoritative scope disposition: owner-isolated legacy/revision/held, incomplete enrollment and retained private evidence holds")
     try:
         with admin.transaction():
             admin.execute("delete from auth.users where id=%s",(FIRST,))
