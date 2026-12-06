@@ -13,7 +13,7 @@ mount switch remains false. **Do not execute the SQL on General_apps.**
   trigger definitions. It mirrors project definition changes to the
   existing arrays transactionally (existing order is retained; restored
   or new cards append). No second authoritative checklist copy.
-- Nine explicitly named `public.wf_rev_*` functions form the Data API
+- Ten explicitly named `public.wf_rev_*` functions form the Data API
   contract. Functions use a non-login, non-bypass-RLS writer, pinned
   search paths, verified gateway actor and narrow grants. No public
   enrollment API, browser CC credential or live inbox population.
@@ -28,7 +28,7 @@ mount switch remains false. **Do not execute the SQL on General_apps.**
   names or payloads. The project-only count is an upper bound, not a
   compatibility decision. The exact live fingerprint is not captured here.
 - Application build v196 refreshes the cache manifest for all seven
-  dormant revision modules and uses only the nine namespaced RPCs.
+  dormant revision modules and uses only the namespaced RPCs.
   No activation, credential changes, enrollment or live SQL.
 
 ## Verification boundaries
@@ -198,3 +198,14 @@ fingerprint expression is modified. Both UNQUALIFIED guards stay in place,
 the production switch stays false, and no hosted SQL or new enrollment is
 authorized. No application release change is needed for this review-only
 candidate.
+
+
+### A2C — Scope disposition prerequisite
+
+See `docs/enrolled-application-mount.md`. The unqualified candidate now
+includes the read-only explicit owner/board disposition endpoint, and the
+dormant revision mount uses it for live admission. The original structural
+screen and installation fingerprint are unchanged. No server result is
+inferred from an absent row or cache. The existing production switch remains
+false; a verified legacy result is exposed to the subsequent application
+route integration, not silently used as a fallback in the old global mode.

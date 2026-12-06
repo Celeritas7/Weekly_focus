@@ -16,11 +16,12 @@ const canonical=x=>Array.isArray(x)?"["+x.map(canonical).join(",")+"]":object(x)
   "{"+Object.keys(x).sort().map(k=>JSON.stringify(k)+":"+canonical(x[k])).join(",")+"}":JSON.stringify(x);
 const copy=x=>JSON.parse(JSON.stringify(x));
 const bindingKey=(owner,board)=>"wf_revision_binding_v1:"+JSON.stringify([owner,board]);
+const protectionKey=(owner,board)=>"wf_revision_protection_v1:"+JSON.stringify([owner,board]);
 const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===board&&uuid(x.epoch)&&x.protocol===1;
 
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
-const HOSTED_RPC=new Set(["read_mount","list_mount_boards","read_lifecycle","read_entry",
+const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
   "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
@@ -36,18 +37,74 @@ async function scopedRead({client,token,current},name,args) {
   if(!result||result.error||!Array.isArray(result.data))throw Error("Revision admission endpoint unavailable");
   return result.data;
 }
+// Persisted evidence may HOLD fallback, never authorize a live writer.
+function retainedProtection(storage,owner,board){
+  const tuple=JSON.stringify([owner,board]);
+  if(storage.getItem(bindingKey(owner,board))!==null||
+     storage.getItem(protectionKey(owner,board))!==null||
+     storage.getItem("wf_revision_outbox_v1:"+tuple)!==null)return true;
+  for(let j=0;j<storage.length;j++){
+    const k=storage.key(j);
+    if(typeof k!=="string")continue;
+    for(const prefix of ["wf_revision_outbox_v2:","wf_revision_handoff_v1:"]){
+      if(!k.startsWith(prefix))continue;
+      let parts;
+      try{parts=JSON.parse(k.slice(prefix.length));}catch{continue;}
+      if(Array.isArray(parts)&&parts.length===3&&parts[0]===owner&&parts[1]===board)return true;
+    }
+  }
+  return false;
+}
+
+// A fresh explicit server legacy response is distinct from unavailable,
+// malformed, stale or held enrollment. This selects a route but does
+// not start either transport. An offline cache cannot choose a live route.
+export async function resolveBoardAccess(context,online=()=>navigator.onLine,storage=localStorage){
+  const {owner,board,current}=context;
+  const held=reason=>Object.freeze({mode:"held",owner_id:owner,board_id:board,reason});
+  if(!uuid(owner)||!text(board)||typeof current!=="function"||!current())return held("scope-unverified");
+  if(!online())return held("offline");
+  try{
+    const rows=await scopedRead(context,"read_scope",{p_board:board});
+    const row=rows[0];
+    if(rows.length!==1||!object(row)||row.owner_id!==owner||row.board_id!==board||
+       row.protocol!==1||!["legacy","held","revision"].includes(row.mode)||
+       (row.mode==="revision"?!uuid(row.epoch):row.mode==="legacy"?row.epoch!==null:row.epoch!==null&&!uuid(row.epoch)))
+      return held("invalid-disposition");
+    if(!current())return held("scope-changed");
+    const key=protectionKey(owner,board);
+    if(row.mode==="held"){
+      storage.setItem(key,"held");
+      return held("server-held");
+    }
+    if(row.mode==="legacy"){
+      if(retainedProtection(storage,owner,board)){
+        storage.setItem(key,"held");
+        return held("retirement-unverified");
+      }
+      return Object.freeze({mode:"legacy",owner_id:owner,board_id:board,epoch:null,protocol:1});
+    }
+    storage.setItem(key,"revision");
+    if(!current())return held("scope-changed");
+    return Object.freeze({mode:"revision",owner_id:owner,board_id:board,epoch:row.epoch,protocol:1});
+  }catch{
+    return held("disposition-unavailable");
+  }
+}
+
 export async function discoverRevisionScope(context,online=()=>navigator.onLine) {
   const {owner,board,current}=context;
   if(!uuid(owner)||!text(board)||typeof current!=="function"||!current())throw Error("Verified account and board required");
   const key=bindingKey(owner,board);
   if(!online()){
     const raw=localStorage.getItem(key),cached=raw===null?null:JSON.parse(raw);
-    if(!validBinding(cached,owner,board)||!current())throw Error("Connect to verify this board's enrollment first");
+    if(localStorage.getItem(protectionKey(owner,board))==="held"||
+       !validBinding(cached,owner,board)||!current())throw Error("Connect to verify this board's enrollment first");
     return Object.freeze(cached);
   }
-  const rows=await scopedRead(context,"read_mount",{p_board:board});
-  if(rows.length!==1||!validBinding(rows[0],owner,board))throw Error("Board is not admitted to the revision mount");
-  const b={owner_id:owner,board_id:board,epoch:rows[0].epoch,protocol:1};
+  const admission=await resolveBoardAccess(context,online);
+  if(admission.mode!=="revision"||!current())throw Error("Board is not admitted to the revision mount");
+  const b={owner_id:owner,board_id:board,epoch:admission.epoch,protocol:1};
   localStorage.setItem(key,JSON.stringify(b));
   if(!current())throw Error("Account or board changed");
   return Object.freeze(b);
@@ -68,12 +125,16 @@ export function createMountedRevisionView({client,owner,board,epoch,token,curren
   const guard=()=>{if(!inScope())throw Error("Account, board or enrollment changed");};
   const handoff=openLegacyHandoff({owner,board,epoch,current:inScope});
   const rawScope={client,owner,board,epoch,token,current:inScope};
+  const protectionHeld=()=>{try{return localStorage.getItem(protectionKey(owner,board))==="held";}catch{return true;}};
   const mutation=new Set(["complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap"]);
   const guardedClient={rpc(name,args){return {async setHeader(header,value){
     guard();
     if(header!=="Authorization"||value!=="Bearer "+token)throw Error("Unpinned revision credential");
     if(mutation.has(name)){
-      if(!online()||!snapshot||snapshot.payload.unsupported)throw Error("Board is not ready for revision writes");
+      if(!online()||!snapshot||snapshot.payload.unsupported||protectionHeld())throw Error("Board is not ready for revision writes");
+      const admission=await resolveBoardAccess(rawScope,online);
+      guard();
+      if(admission.mode!=="revision"||admission.epoch!==epoch)throw Error("Revision scope changed; retained edit is held");
       handoff.assertClear();
     }
     const result=await client.rpc(name,args).setHeader(header,value);
@@ -87,7 +148,7 @@ export function createMountedRevisionView({client,owner,board,epoch,token,curren
     ["pending","review"].includes(o.status)&&
     (o.item==="__lifecycle"?o.intent?.field==="lifecycle":
       item(o.item)&&["done","edit","advanced"].includes(o.intent?.field));
-  const ready=()=>inScope()&&!busy&&!error&&handoffState.clear&&operations.length===0&&!!snapshot&&!snapshot.payload.unsupported;
+  const ready=()=>inScope()&&!busy&&!error&&!protectionHeld()&&handoffState.clear&&operations.length===0&&!!snapshot&&!snapshot.payload.unsupported;
   const boardBase=()=>ready()?snapshot.revision:null;
   function entry(key){
     const e=snapshot?.payload?.entries[key];
@@ -142,9 +203,10 @@ export function createMountedRevisionView({client,owner,board,epoch,token,curren
     busy=true;error="";let accepted=false;paint();
     try{
       handoffState=await handoff.capture();guard();
-      if(action){await action();accepted=true;}
+      if(action){if(protectionHeld())throw Error("Board access is held");await action();accepted=true;}
       do{
         again=false;await load();
+        if(!online()&&protectionHeld())throw Error("Board access is held; connect to verify enrollment");
         if(online()){
           await pullBoard();await drain();await load();
           const next=handoffState.clear&&!operations.length&&due();
