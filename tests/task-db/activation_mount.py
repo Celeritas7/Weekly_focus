@@ -36,7 +36,7 @@ def check_mounted_revision(connect,browser):
         insert(admin,FIRST,BOARD,EPOCH,"Owner A project")
         insert(admin,FIRST,RESERVED,EPOCH)
         insert(admin,SECOND,BOARD,OTHER,"Owner B private project")
-    calls=[]; pending=[]; acks=[]; defers=[]
+    calls=[]; pending=[]; acks=[]; defers=[]; held_scopes=set()
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
         "row":{"board_id":BOARD,"item_key":ITEM,"payload":{"notes":"Original offline draft"}}}})
     prior=json.dumps({"snapshots":[],"operations":[{"id":"older","item":ITEM,"status":"pending","intent":{"field":"done","value":True}}]})
@@ -116,7 +116,8 @@ def check_mounted_revision(connect,browser):
                     # bindings. The actual hosted candidate's legacy/held
                     # branches are exercised in hosted_candidate.py.
                     rows=db.execute("select * from wf_activation.read_mount(%s)",(board,)).fetchall()
-                    return {"data":[dict(owner_id=str(o),board_id=b,epoch=str(e),protocol=p,mode="revision") for o,b,e,p in rows],"error":None}
+                    return {"data":[dict(owner_id=str(o),board_id=b,epoch=str(e),protocol=p,
+                                         mode="held" if (str(o),b) in held_scopes else "revision") for o,b,e,p in rows],"error":None}
                 if name=="read_mount":
                     raise AssertionError("Mount must use explicit scope disposition")
                 if name in ("read_entry","read_lifecycle"):
@@ -252,6 +253,19 @@ def check_mounted_revision(connect,browser):
         pc.evaluate("owner=>fixtureAuth(owner)",FIRST)
         status(pc,"Synced · board revision 10")
         assert saved()[1]==p and read_key(pc,prior_key)==prior
+        # A newly held disposition must never start a legacy writer or
+        # re-enable edits from the already-mounted offline snapshot.
+        held_scopes.add((FIRST,BOARD))
+        before=len(writes());queue_before=read_key(pc,qkey)
+        click(pc,"Sync board")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Revision sync held")
+        expect(pc.locator("#revisionMountHost").get_by_role("button",name="Add project")).to_be_disabled()
+        desktop.set_offline(True)
+        expect(pc.locator("#revisionMountHost").get_by_role("button",name="Add project")).to_be_disabled()
+        assert len(writes())==before and read_key(pc,qkey)==queue_before
+        held_scopes.clear();desktop.set_offline(False)
+        status(pc,"Synced · board revision 10")
+        assert len(writes())==before and read_key(pc,legacy_key)==changed
         assert pc.evaluate("window.fixtureLegacyCalls")==0
         assert pc.evaluate("typeof window.__wfSb.from")== "undefined"
         pc.evaluate("fixtureAuth(null,'SIGNED_OUT')")
