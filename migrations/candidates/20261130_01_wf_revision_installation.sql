@@ -75,6 +75,23 @@ BEGIN
        IS DISTINCT FROM ARRAY['user_id','board_id'] THEN RAISE EXCEPTION 'Target shape mismatch'; END IF;
 END $catalog$;
 
+-- A2C: RLS never mediates TRUNCATE. Remove only this privilege on the
+-- five Weekly Focus tables (including inventory, already absent in the
+-- observed catalog). Do not change other applications, role membership,
+-- default privileges, service roles or ordinary DML. Inherited/PUBLIC
+-- privilege is a qualification failure, not authority to revoke broadly.
+REVOKE TRUNCATE ON public.weekly_focus_entries,public.weekly_focus_inventory,
+ public.weekly_focus_groups,public.weekly_focus_group_apps,public.weekly_focus_history FROM authenticated;
+DO $truncate_grants$
+BEGIN
+ IF EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname='public' AND c.relname IN ('weekly_focus_entries','weekly_focus_inventory',
+     'weekly_focus_groups','weekly_focus_group_apps','weekly_focus_history')
+   AND has_table_privilege('authenticated',c.oid,'TRUNCATE')) THEN
+   RAISE EXCEPTION 'Weekly Focus effective authenticated TRUNCATE remains; review grant origin';
+ END IF;
+END $truncate_grants$;
+
 CREATE SCHEMA wf_revision_private;
 REVOKE ALL ON SCHEMA wf_revision_private FROM PUBLIC,anon,authenticated,service_role;
 CREATE ROLE wf_revision_writer NOLOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
@@ -155,12 +172,47 @@ GRANT INSERT(user_id,board_id,item_key,payload,updated_at),UPDATE(payload,update
 GRANT INSERT(user_id,board_id,apps,study,office,updated_at),UPDATE(apps,study,office,updated_at) ON public.weekly_focus_inventory TO wf_revision_writer;
 CREATE FUNCTION wf_revision_private.unsupported(p_owner uuid,p_board text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
- SELECT EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=p_owner AND e.board_id=p_board AND e.item_key !~ '^(app|study|office):.+')
+ SELECT EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=p_owner AND e.board_id=p_board AND  (e.item_key !~ '^(app|study|office):.+$' OR e.item_key='app:cost-requests'))
  OR EXISTS(SELECT FROM public.weekly_focus_groups g WHERE g.user_id=p_owner AND g.board_id=p_board)
  OR EXISTS(SELECT FROM public.weekly_focus_group_apps g WHERE g.user_id=p_owner AND g.board_id=p_board)
 $$;
 REVOKE ALL ON FUNCTION wf_revision_private.unsupported(uuid,text) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION wf_revision_private.unsupported(uuid,text) TO wf_revision_writer;
+
+-- A2C: completion of a single ordinary, mapped checklist need not rewrite
+-- or convert co-resident board metadata, Vault/Code, reviews, Cost or groups.
+-- This is deliberately NOT a mixed-board mount/admission decision. Unknown
+-- row kinds, shared/occurrence tasks and missing/ambiguous inventory hold.
+-- Full lifecycle and every legacy write fence remain unchanged.
+CREATE FUNCTION wf_revision_private.mixed_completion_ready(p_owner uuid,p_board text,p_item text)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT p_item ~ '^(app|study|office):.+$' AND p_item<>'app:cost-requests'
+ AND NOT EXISTS(SELECT FROM public.weekly_focus_entries e
+   WHERE e.user_id=p_owner AND e.board_id=p_board
+     AND e.item_key !~ '^(app|study|office):.+$'
+     AND e.item_key NOT IN ('__board','__timeline','__inbox')
+     AND e.item_key !~ '^(__v|__c|__week_review):.+$')
+ AND NOT EXISTS(SELECT FROM public.weekly_focus_entries e
+   CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(e.payload->'subtasks')='array'
+     THEN e.payload->'subtasks' ELSE '[]'::jsonb END) t
+   WHERE e.user_id=p_owner AND e.board_id=p_board
+     AND (t->>'src' IS NOT NULL OR t->>'occurrenceId' IS NOT NULL))
+ AND EXISTS(SELECT FROM public.weekly_focus_inventory i
+   JOIN wf_revision_private.inventory b USING(user_id,board_id)
+   WHERE i.user_id=p_owner AND i.board_id=p_board AND b.created AND NOT b.closed
+     AND jsonb_typeof(i.apps)='array' AND jsonb_typeof(i.study)='array' AND jsonb_typeof(i.office)='array'
+     AND (SELECT count(*) FROM (VALUES ('app',i.apps),('study',i.study),('office',i.office)) a(kind,items)
+       CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(a.items)='array'
+          THEN a.items ELSE '[]'::jsonb END) n(card)
+       WHERE n.card->>'id'=p_item)=1
+     AND EXISTS(SELECT FROM (VALUES ('app',i.apps),('study',i.study),('office',i.office)) a(kind,items)
+       CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(a.items)='array'
+          THEN a.items ELSE '[]'::jsonb END) n(card)
+       WHERE a.kind=split_part(p_item,':',1) AND jsonb_typeof(n.card->'id')='string'
+          AND n.card->>'id'=p_item AND n.card=b.projects->p_item))
+ $$;
+REVOKE ALL ON FUNCTION wf_revision_private.mixed_completion_ready(uuid,text,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.mixed_completion_ready(uuid,text,text) TO wf_revision_writer;
 
 CREATE FUNCTION wf_revision_private.fence() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog AS $$
@@ -243,7 +295,11 @@ BEGIN
  RETURN NEW;
 END $$;
 REVOKE ALL ON FUNCTION wf_revision_private.mirror_inventory() FROM PUBLIC,anon,authenticated,service_role;
-CREATE TRIGGER wf_revision_mirror AFTER UPDATE ON wf_revision_private.inventory FOR EACH ROW EXECUTE FUNCTION wf_revision_private.mirror_inventory();
+-- Checklist writes advance only the revision. Do not regenerate or
+-- timestamp the legacy inventory arrays for a completion. Lifecycle writes
+-- explicitly update these columns, including remove/restore with the same
+-- project map, so their existing transactional mirror still runs.
+CREATE TRIGGER wf_revision_mirror AFTER UPDATE OF projects,created,closed ON wf_revision_private.inventory FOR EACH ROW EXECUTE FUNCTION wf_revision_private.mirror_inventory();
 -- Existing owner and history trigger definitions are not replaced.
 
 CREATE FUNCTION wf_revision_private.read_entry(p_board text,p_item text)
@@ -313,7 +369,7 @@ DECLARE
                     + interval '7 days') AT TIME ZONE 'Asia/Tokyo'))*1000)::bigint;
 BEGIN
   IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_item IS NULL
-     OR p_item !~ '^(app|study|office):.+' THEN
+     OR p_item !~ '^(app|study|office):.+$' OR p_item='app:cost-requests' THEN
     RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
   END IF;
   IF p_epoch IS NULL OR p_operation IS NULL OR p_base IS NULL
@@ -369,7 +425,11 @@ BEGIN
   END IF;
   IF entry.revision<>p_base THEN RETURN QUERY SELECT 'conflict'::text,entry.revision; RETURN; END IF;
   IF NOT EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=actor AND i.board_id=p_board)
-     OR wf_revision_private.unsupported(actor,p_board) OR entry.removed OR EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=actor
+     OR NOT EXISTS(SELECT FROM public.weekly_focus_inventory i WHERE i.user_id=actor AND i.board_id=p_board)
+     OR (wf_revision_private.unsupported(actor,p_board) AND NOT
+        (kind='done' AND NOT p_advanced AND p_request IS NULL
+         AND wf_revision_private.mixed_completion_ready(actor,p_board,p_item)))
+      OR entry.removed OR EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=actor
       AND i.board_id=p_board AND (NOT i.created OR i.closed OR i.revision>=9007199254740991)) THEN
     RETURN QUERY SELECT 'blocked'::text,entry.revision; RETURN;
   END IF;
@@ -678,7 +738,9 @@ BEGIN
     RETURN;
   END IF;
   IF b.revision<>p_base THEN RETURN QUERY SELECT 'conflict'::text,b.revision; RETURN; END IF;
-  IF b.closed OR wf_revision_private.unsupported(actor,p_board) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+  IF b.closed OR wf_revision_private.unsupported(actor,p_board)
+     OR (b.created AND NOT EXISTS(SELECT FROM public.weekly_focus_inventory i
+         WHERE i.user_id=actor AND i.board_id=p_board)) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
   -- Never accept a partial or ambiguous inventory. A closed board cannot
   -- be recreated and deleted identities cannot be recycled.
   IF EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
@@ -690,7 +752,8 @@ BEGIN
   END IF;
   IF kind='create_board' THEN
     IF p_change-'kind'<>'{}'::jsonb OR b.created OR b.projects<>'{}'::jsonb OR
-       EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board) THEN
+       EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board) OR
+       EXISTS(SELECT FROM public.weekly_focus_inventory i WHERE i.user_id=actor AND i.board_id=p_board) THEN
       RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
     END IF;
     b.created:=true;
@@ -708,7 +771,7 @@ BEGIN
       WHERE x.user_id=actor AND x.board_id=p_board AND NOT x.removed;
     b.closed:=true;
   ELSE
-    IF jsonb_typeof(p_change->'item') IS DISTINCT FROM 'string' OR item !~ '^(app|study|office):.+' THEN
+    IF jsonb_typeof(p_change->'item') IS DISTINCT FROM 'string' OR item !~ '^(app|study|office):.+$' OR item='app:cost-requests' THEN
       RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
     END IF;
     SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
