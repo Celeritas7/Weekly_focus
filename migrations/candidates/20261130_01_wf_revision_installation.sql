@@ -425,6 +425,7 @@ BEGIN
   END IF;
   IF entry.revision<>p_base THEN RETURN QUERY SELECT 'conflict'::text,entry.revision; RETURN; END IF;
   IF NOT EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=actor AND i.board_id=p_board)
+     OR NOT EXISTS(SELECT FROM public.weekly_focus_inventory i WHERE i.user_id=actor AND i.board_id=p_board)
      OR (wf_revision_private.unsupported(actor,p_board) AND NOT
         (kind='done' AND NOT p_advanced AND p_request IS NULL
          AND wf_revision_private.mixed_completion_ready(actor,p_board,p_item)))
@@ -737,7 +738,9 @@ BEGIN
     RETURN;
   END IF;
   IF b.revision<>p_base THEN RETURN QUERY SELECT 'conflict'::text,b.revision; RETURN; END IF;
-  IF b.closed OR wf_revision_private.unsupported(actor,p_board) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+  IF b.closed OR wf_revision_private.unsupported(actor,p_board)
+     OR (b.created AND NOT EXISTS(SELECT FROM public.weekly_focus_inventory i
+         WHERE i.user_id=actor AND i.board_id=p_board)) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
   -- Never accept a partial or ambiguous inventory. A closed board cannot
   -- be recreated and deleted identities cannot be recycled.
   IF EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
@@ -749,7 +752,8 @@ BEGIN
   END IF;
   IF kind='create_board' THEN
     IF p_change-'kind'<>'{}'::jsonb OR b.created OR b.projects<>'{}'::jsonb OR
-       EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board) THEN
+       EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board) OR
+       EXISTS(SELECT FROM public.weekly_focus_inventory i WHERE i.user_id=actor AND i.board_id=p_board) THEN
       RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
     END IF;
     b.created:=true;
