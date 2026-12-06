@@ -87,6 +87,8 @@ def check_hosted_candidate(admin,connect,pwd):
           using(user_id=auth.uid()) with check(user_id=auth.uid())""")
         admin.execute(f"grant select,insert,update,delete,truncate on public.weekly_focus_{name} to authenticated,service_role")
     admin.execute("alter table public.weekly_focus_history enable row level security")
+    admin.execute("grant truncate on public.weekly_focus_history to authenticated,service_role")
+    admin.execute("grant truncate on public.akatsuki_requests to authenticated")
     history=(ROOT/"migrations/20261015_01_wf_keep_history_records_always.sql").read_text()
     history=history[history.index("create or replace function public.wf_keep_history()"):history.index("-- 2) VERIFY")]
     admin.execute(history)
@@ -121,6 +123,15 @@ def check_hosted_candidate(admin,connect,pwd):
                           (owner,board,key,json.dumps(original)))
     admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported','__board','{\"meta\":{}}')",(FIRST,))
     admin.execute("insert into public.weekly_focus_groups values(%s,'unsupported','g')",(FIRST,))
+    admin.execute("insert into public.weekly_focus_group_apps values(%s,'unsupported',%s,'g')",(FIRST,ITEM))
+    for key in ("__timeline","__inbox","__v:one","__c:one","__week_review:2026-12-07"):
+        admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported',%s,%s::jsonb)",
+                      (FIRST,key,json.dumps({"retain":key})))
+    cost_card={"id":"app:cost-requests","name":"Cost requests","group":"Cost"}
+    admin.execute("update public.weekly_focus_inventory set apps=%s::jsonb where user_id=%s and board_id='unsupported'",
+                  (json.dumps([card,cost_card]),FIRST))
+    admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported','app:cost-requests',%s::jsonb)",
+                  (FIRST,json.dumps({"subtasks":[],"special":"cost"})))
     def legacy_snapshot():
         return (
           admin.execute("select user_id,board_id,item_key,payload,updated_at from public.weekly_focus_entries order by user_id,board_id,item_key").fetchall(),
@@ -232,8 +243,25 @@ def check_hosted_candidate(admin,connect,pwd):
         assert catalog_digest()==digest, label+" rollback changed the fingerprint"
         assert legacy_snapshot()==before
     print("PASS A2C catalog drift: default grants, schema ACL and incoming foreign keys; unchanged legacy evidence")
+    # Even a freshly fingerprinted candidate must refuse an effective grant
+    # through PUBLIC; do not broaden revocations or silently accept it.
+    admin.execute("grant truncate on public.weekly_focus_history to public")
+    try:
+        inherited=candidate.replace("expected text:='UNQUALIFIED'","expected text:='"+catalog_digest()+"'")
+        refused_install(inherited,"effective authenticated TRUNCATE remains")
+    finally:
+        admin.execute("revoke truncate on public.weekly_focus_history from public")
+    assert catalog_digest()==digest
     admin.execute(qualified)
     assert legacy_snapshot()==before
+    for name in ("entries","inventory","groups","group_apps","history"):
+        table="public.weekly_focus_"+name
+        assert admin.execute("select has_table_privilege('authenticated',%s,'TRUNCATE'),has_table_privilege('service_role',%s,'TRUNCATE')",
+                             (table,table)).fetchone()==(False,True)
+    assert admin.execute("select has_table_privilege('authenticated','public.akatsuki_requests','TRUNCATE')").fetchone()==(True,)
+    for name in ("entries","inventory","groups","group_apps"):
+        assert admin.execute("select has_table_privilege('authenticated',%s,'UPDATE')",("public.weekly_focus_"+name,)).fetchone()==(True,)
+    print("PASS A2C targeted authenticated TRUNCATE correction; inherited grant hold; unrelated grants retained")
     assert admin.execute("select count(*) from wf_revision_private.enrollment").fetchone()==(0,)
     assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(0,)
     endpoints=admin.execute("""select p.proname,pg_get_userbyid(p.proowner),p.prosecdef,p.proconfig,
@@ -252,6 +280,8 @@ def check_hosted_candidate(admin,connect,pwd):
         with auth_request(db):
             assert not db.execute("select * from public.wf_rev_read_mount(%s)",(BOARD,)).fetchall()
             assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,1,'leaf',true)",(BOARD,ITEM,EPOCH,UUID(int=1))).fetchone()==("refused",None)
+            denied(db,"truncate public.weekly_focus_history")
+            denied(db,"truncate public.weekly_focus_entries")
             # Ordinary legacy DML remains usable before enrollment, and
             # caller-supplied metadata cannot choose a revision or tombstone.
             assert db.execute("""update public.weekly_focus_entries set payload=payload||'{"legacy":true}',
@@ -265,6 +295,18 @@ def check_hosted_candidate(admin,connect,pwd):
         # second copy of task payloads.
         with admin.transaction():
             admin.execute("lock table public.weekly_focus_entries,public.weekly_focus_inventory,public.weekly_focus_groups,public.weekly_focus_group_apps in share row exclusive mode")
+            for board in ("unknown","mismatch","no-inventory","shared"):
+                if board!="no-inventory":
+                    admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps) values(%s,%s,%s::jsonb)",
+                                  (FIRST,board,json.dumps([card])))
+                payload=original if board!="shared" else {**original,"subtasks":[{**original["subtasks"][0],"src":"shared"}]}
+                for key,value in ((ITEM,payload),("__unknown" if board=="unknown" else "__board",{"retain":True})):
+                    admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,%s,%s::jsonb)",
+                                  (FIRST,board,key,json.dumps(value)))
+                admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(FIRST,board,EPOCH))
+                mapped={ITEM:card if board!="mismatch" else {**card,"name":"Different mapping"}}
+                admin.execute("insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects) values(%s,%s,1,true,%s::jsonb)",
+                              (FIRST,board,json.dumps(mapped)))
             for board in (BOARD,"unsupported"):
                 admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(FIRST,board,EPOCH))
                 admin.execute("""insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects)
@@ -273,9 +315,34 @@ def check_hosted_candidate(admin,connect,pwd):
                    from public.weekly_focus_inventory i where i.user_id=%s and i.board_id=%s""",(FIRST,board))
         with auth_request(db):
             assert db.execute("select * from public.wf_rev_read_mount(%s)",(BOARD,)).fetchone()==(UUID(FIRST),BOARD,EPOCH,1)
-            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported"}
+            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported","unknown","mismatch","no-inventory","shared"}
+            # Mixed boards still cannot mount as writable in the existing
+            # UI. Only the narrow completion RPC is rehearsed here.
             assert db.execute("select payload->'unsupported' from public.wf_rev_read_lifecycle('unsupported')").fetchone()==(True,)
-            assert db.execute("select * from public.wf_rev_complete('unsupported',%s,%s,%s,1,'leaf',true)",(ITEM,EPOCH,UUID(int=2))).fetchone()==("blocked",1)
+            def retained():
+                return (
+                  db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key<>%s order by item_key",(ITEM,)).fetchall(),
+                  db.execute("select * from public.weekly_focus_inventory where board_id='unsupported'").fetchall(),
+                  db.execute("select * from public.weekly_focus_groups where board_id='unsupported'").fetchall(),
+                  db.execute("select * from public.weekly_focus_group_apps where board_id='unsupported'").fetchall())
+            mixed_before=retained()
+            denied(db,"update public.weekly_focus_entries set payload='{}' where board_id='unsupported' and item_key='__board'")
+            assert db.execute("select * from public.wf_rev_complete('unsupported',%s,%s,%s,1,'leaf',true)",(ITEM,EPOCH,UUID(int=2))).fetchone()==("applied",2)
+            assert db.execute("select * from public.wf_rev_complete('unsupported',%s,%s,%s,1,'leaf',true)",(ITEM,EPOCH,UUID(int=2))).fetchone()==("replayed",2)
+            assert db.execute("select * from public.wf_rev_complete('unsupported',%s,%s,%s,1,'leaf',false)",(ITEM,EPOCH,UUID(int=20))).fetchone()==("conflict",2)
+            rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry('unsupported',%s)",(ITEM,)).fetchone()
+            assert rev==2 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
+            assert db.execute("select revision from public.wf_rev_read_lifecycle('unsupported')").fetchone()==(2,)
+            assert db.execute("select * from public.wf_rev_change_lifecycle('unsupported',%s,%s,2,%s::jsonb)",
+                              (EPOCH,UUID(int=21),json.dumps({"kind":"close_board"}))).fetchone()==("blocked",2)
+            assert db.execute("select * from public.wf_rev_complete('unsupported','app:cost-requests',%s,%s,1,'leaf',true)",
+                              (EPOCH,UUID(int=22))).fetchone()==("refused",None)
+            for n,board in enumerate(("unknown","mismatch","no-inventory","shared"),30):
+                assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,1,'leaf',true)",
+                                  (board,ITEM,EPOCH,UUID(int=n))).fetchone()==("blocked",1),board
+                assert db.execute("select revision from public.wf_rev_read_lifecycle(%s)",(board,)).fetchone()==(1,)
+            assert retained()==mixed_before
+            print("PASS A2C mixed-board completion and replay: retained metadata, Vault/Code, Cost, groups, membership and inventory unchanged; unsupported scope and lifecycle holds")
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
             denied(db,"insert into public.weekly_focus_groups values(%s,%s,'new')",(FIRST,BOARD))
@@ -310,7 +377,7 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(4,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(5,)
     try:
         with admin.transaction():
             admin.execute("delete from auth.users where id=%s",(FIRST,))
@@ -318,4 +385,4 @@ def check_hosted_candidate(admin,connect,pwd):
         pass
     else:
         raise AssertionError("enrolled owner deletion bypassed retention fence")
-    print("PASS hosted-shaped install: unqualified/drift refusal, unchanged legacy rows/history, scoped RPC grants, original-table writes, inventory mirror, unsupported hold, owner/service/truncate fences")
+    print("PASS hosted-shaped install: unqualified/drift refusal, unchanged legacy rows/history, scoped RPC grants, original-table writes, inventory mirror, mixed completion boundary, lifecycle hold, owner/service/truncate fences")
