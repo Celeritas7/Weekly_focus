@@ -65,16 +65,12 @@ WITH RECURSIVE boards AS (
    CASE WHEN jsonb_typeof(a.items)='array' THEN a.items ELSE '[]'::jsonb END) n(card)
 ), valid_cards AS (
  SELECT * FROM cards c WHERE jsonb_typeof(c.card)='object'
-   AND jsonb_typeof(c.card->'id')='string' AND c.id ~ ('^'||c.kind||':.+
-ROLLBACK;
-)
+   AND jsonb_typeof(c.card->'id')='string' AND c.id ~ ('^'||c.kind||':.+$')
    AND jsonb_typeof(c.card->'name')='string' AND c.card->>'name' ~ '[^[:space:]]'
    AND jsonb_typeof(c.card->'group')='string' AND c.card->>'group' ~ '[^[:space:]]'
 ), project_entries AS (
  SELECT user_id,board_id,item_key,payload FROM public.weekly_focus_entries
- WHERE item_key ~ '^(app|study|office):.+
-ROLLBACK;
-
+ WHERE item_key ~ '^(app|study|office):.+$'
 ), task_rows AS (
  SELECT e.user_id,e.board_id,e.item_key,n.task,n.task->>'id' AS id,n.task->>'parentId' AS parent
  FROM project_entries e CROSS JOIN LATERAL jsonb_array_elements(
@@ -92,9 +88,7 @@ ROLLBACK;
  SELECT b.*,
   EXISTS(SELECT FROM public.weekly_focus_inventory i WHERE (i.user_id,i.board_id)=(b.user_id,b.board_id)) AS has_inventory,
   EXISTS(SELECT FROM public.weekly_focus_entries e WHERE (e.user_id,e.board_id)=(b.user_id,b.board_id)
-     AND e.item_key !~ '^(app|study|office):.+
-ROLLBACK;
-) AS non_project,
+     AND e.item_key !~ '^(app|study|office):.+$') AS non_project,
   EXISTS(SELECT FROM public.weekly_focus_groups g WHERE (g.user_id,g.board_id)=(b.user_id,b.board_id))
    OR EXISTS(SELECT FROM public.weekly_focus_group_apps g WHERE (g.user_id,g.board_id)=(b.user_id,b.board_id)) AS groups,
   EXISTS(SELECT FROM public.weekly_focus_entries e CROSS JOIN LATERAL jsonb_array_elements(
@@ -117,9 +111,7 @@ ROLLBACK;
        OR (e.payload->>'nextWeeklyRun' IS NOT NULL AND
            (e.payload->'repeatChecklist' IS DISTINCT FROM 'true'::jsonb
             OR jsonb_typeof(e.payload->'nextWeeklyRun') IS DISTINCT FROM 'number'
-            OR e.payload->>'nextWeeklyRun' !~ '^[1-9][0-9]{0,15}
-ROLLBACK;
-
+            OR e.payload->>'nextWeeklyRun' !~ '^[1-9][0-9]{0,15}$'
             OR e.payload->'nextWeeklyRun' > '9007199254740991'::jsonb))
        OR (e.payload ? 'checklistRuns' AND jsonb_typeof(e.payload->'checklistRuns') IS DISTINCT FROM 'array')
        OR coalesce(jsonb_typeof(e.payload->'subtasks'),'null') NOT IN ('array','null'))) AS malformed_payload,
@@ -131,9 +123,7 @@ ROLLBACK;
        OR coalesce(n.task->'archived','false'::jsonb) NOT IN ('true'::jsonb,'false'::jsonb,'null'::jsonb)
        OR coalesce(n.task->'del','false'::jsonb) NOT IN ('true'::jsonb,'false'::jsonb,'null'::jsonb)
        OR (n.task->>'u' IS NOT NULL AND (jsonb_typeof(n.task->'u') IS DISTINCT FROM 'number'
-           OR n.task->>'u' !~ '^[0-9]{1,16}
-ROLLBACK;
- OR n.task->'u'>='9007199254740991'::jsonb)))) AS malformed_task,
+           OR n.task->>'u' !~ '^[0-9]{1,16}$' OR n.task->'u'>='9007199254740991'::jsonb)))) AS malformed_task,
   EXISTS(SELECT FROM task_rows n WHERE (n.user_id,n.board_id)=(b.user_id,b.board_id)
      GROUP BY n.item_key,n.id HAVING count(*)>1) AS duplicate_task,
   EXISTS(SELECT FROM graph_nodes n WHERE (n.user_id,n.board_id)=(b.user_id,b.board_id)

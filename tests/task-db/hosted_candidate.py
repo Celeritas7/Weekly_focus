@@ -153,6 +153,10 @@ def check_hosted_candidate(admin,connect,pwd):
     assert re.fullmatch(r"[0-9a-f]{32}",digest)
     # Also execute the exact read-only coverage report. Its upper bound
     # deliberately does not assert that a real board is enrollment-ready.
+    # Exercise the actual complete report as well as its aggregate result.
+    # A generated SQL file must not introduce internal transaction endings.
+    assert pre.splitlines().count("ROLLBACK;")==1
+    admin.execute(pre)
     coverage=pre[pre.index("WITH RECURSIVE boards AS ("):pre.rindex("ROLLBACK;")].strip()
     def coverage_report():
         cursor=admin.execute(coverage)
