@@ -145,15 +145,43 @@ def check_hosted_candidate(admin,connect,pwd):
     refused_install(candidate.replace("expected text:='UNQUALIFIED'","expected text:='incorrect'"),"fingerprint differs")
     pre=(ROOT/"docs/wf-revision-hosted-preflight.sql").read_text()
     fingerprint=pre[pre.index("SELECT md5("):pre.index(" AS catalog_fingerprint;")]
-    with admin.transaction():
-        admin.execute("set local search_path=pg_catalog")
-        digest=admin.execute(fingerprint).fetchone()[0]
+    def catalog_digest():
+        with admin.transaction():
+            admin.execute("set local search_path=pg_catalog")
+            return admin.execute(fingerprint).fetchone()[0]
+    digest=catalog_digest()
     assert re.fullmatch(r"[0-9a-f]{32}",digest)
     # Also execute the exact read-only coverage report. Its upper bound
     # deliberately does not assert that a real board is enrollment-ready.
     coverage=pre[pre.index("WITH boards AS ("):pre.rindex("ROLLBACK;")].strip()
     assert admin.execute(coverage).fetchone()==(4,0,1,1,0,3)
     qualified=candidate.replace("expected text:='UNQUALIFIED'","expected text:='"+digest+"'")
+    # A2C: bind the exact candidate guard to the same preflight evidence.
+    # Exercise each formerly omitted catalog dependency in its own disposable
+    # transaction, roll the change back, and prove the original digest returns.
+    guard=qualified[qualified.index("DO $catalog$"):qualified.index("END $catalog$;")+len("END $catalog$;")]
+    assert "actual:=("+fingerprint+");" in guard
+    for label,mutation in (
+        ("default grants", "alter default privileges in schema public grant execute on functions to authenticator"),
+        ("schema ACL", "grant create on schema auth to authenticated"),
+        ("incoming foreign key", """create table public.fixture_wf_reference(
+            user_id uuid,board_id text,item_key text,
+            foreign key(user_id,board_id,item_key) references public.weekly_focus_entries(user_id,board_id,item_key))"""),
+    ):
+        with admin.transaction(force_rollback=True):
+            admin.execute(mutation)
+            assert catalog_digest()!=digest, label+" was not fingerprinted"
+            try:
+                with admin.transaction():
+                    admin.execute("set local search_path=pg_catalog")
+                    admin.execute(guard)
+            except RaiseException as exc:
+                assert "fingerprint differs" in str(exc), (label,str(exc))
+            else:
+                raise AssertionError(label+" drift was accepted")
+        assert catalog_digest()==digest, label+" rollback changed the fingerprint"
+        assert legacy_snapshot()==before
+    print("PASS A2C catalog drift: default grants, schema ACL and incoming foreign keys; unchanged legacy evidence")
     admin.execute(qualified)
     assert legacy_snapshot()==before
     assert admin.execute("select count(*) from wf_revision_private.enrollment").fetchone()==(0,)
