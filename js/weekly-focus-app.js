@@ -6498,7 +6498,7 @@
   function switchBoard(name) {
     if(lifecyclePreview()&&!(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)){closeBoardMenu();toast("This isolated preview is pinned to its reserved board.");return;}
     name = (name || "").trim(); if (!name || name === cloud.board) { closeBoardMenu(); return; }
-    if(REVISION_MOUNT_ENABLED&&legacyBoardRoute()&&!retainLegacyScope()){toast("Could not retain this board's pending edits. Board switch held.");return;}
+    if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&legacyBoardRoute()&&!retainLegacyScope()){toast("Could not retain this board's pending edits. Board switch held.");return;}
     cloud.board = name;
     try { localStorage.setItem("wf2_active_board", name); } catch (e) {}
     resetBoardState();
@@ -6579,7 +6579,7 @@
     boards.forEach(function (b) {
       var row = document.createElement("div"); row.className = "bm-item" + (b === cloud.board ? " on" : "");
       row.innerHTML = '<button class="bm-pick" data-board="' + esc(b) + '">' + (b === cloud.board ? "\u2713 " : "") + esc(b) + '</button>' +
-        '<button class="bm-del" data-delboard="' + esc(b) + '" title="Delete board"' + (REVISION_MOUNT_ENABLED&&(!lifecyclePreview()||b!==cloud.board)?" disabled":"") + '>' + IC.trash + '</button>';
+        '<button class="bm-del" data-delboard="' + esc(b) + '" title="Delete board"' + (typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&(!lifecyclePreview()||b!==cloud.board)?" disabled":"") + '>' + IC.trash + '</button>';
       m.appendChild(row);
     });
     var add = document.createElement("button"); add.className = "bm-new"; add.id = "bmNew"; add.textContent = "+ New board";
