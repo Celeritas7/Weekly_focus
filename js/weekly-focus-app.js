@@ -79,7 +79,31 @@
   var REVISION_MOUNT_ENABLED = false;
   if(REVISION_MOUNT_ENABLED)Object.defineProperty(window,"__wfRevisionMode",{value:true});
   var previewSync = null; // Isolated seed or explicitly reviewed revision mount.
-  var revisionMount=null, revisionOpening=null;
+  var revisionMount=null, revisionOpening=null, legacyRoute=null, legacyView=false;
+  // The release switch enables discovery, not a blanket write permit.
+  function legacyBoardRoute() {
+    return !REVISION_MOUNT_ENABLED || !!(legacyRoute&&legacyRoute.ctx.current());
+  }
+  function legacyNetworkReady() {
+    return !REVISION_MOUNT_ENABLED || !!(legacyBoardRoute()&&legacyRoute.online&&navigator.onLine);
+  }
+  function paintScopeHold(held) {
+    var main=document.querySelector("main.app");
+    if(main)main.inert=held;
+    if(held){closeBuildSheet();closeAdd();closePicker();closeReminderEditor();
+      if(typeof closeTaskDiagram==="function")closeTaskDiagram(false);
+      document.querySelectorAll(".modal-bg.open:not(#cloudModal)").forEach(function(el){el.classList.remove("open");});
+    }
+  }
+  function suspendLegacyRoute() {
+    legacyRoute=null;stopReminderAccount();akReset();
+    flushing=false;boardWriteFlight=null;taskFencePulls();
+  }
+  function retainLegacyScope() {
+    if(!REVISION_MOUNT_ENABLED||!legacyBoardRoute())return true;
+    if(!saveOutbox())return false;
+    saveHeld();saveCacheNow();return true;
+  }
   function revisionContext() {
     if(!sb||!session||!session.user||session.user.is_anonymous===true||!session.access_token||!cloud||!cloud.board)return null;
     var client=sb,owner=session.user.id,token=session.access_token,board=cloud.board,generation=boardScope;
@@ -109,7 +133,7 @@
     refreshGroupLists();renderAll();
   }
   function retireRevisionMount() {
-    var hadScope=!!(revisionMount||revisionOpening);
+    var hadScope=!!revisionMount;
     revisionOpening=null;
     var old=revisionMount;revisionMount=null;
     if(old&&old.view){previewSync=null;old.view.dispose();}
@@ -126,16 +150,39 @@
     if(!ctx||!ctx.current())return;
     if(revisionMount&&revisionMount.ctx.current()){return revisionMount.view.refresh();}
     if(revisionOpening&&revisionOpening.current())return;
-    retireRevisionMount();
-    renderRevisionBoard(ctx.board,null);
+    if(!navigator.onLine&&legacyBoardRoute())return;
+    if(revisionMount)retireRevisionMount();
+    if(!legacyBoardRoute())paintScopeHold(true);
     revisionOpening=ctx;
-    var host=revisionHost();host.textContent="Verifying revision enrollment…";
+    var host=revisionHost();host.textContent="Verifying board access…";
     try {
       var module=await import("./wf-revision-mount.mjs");
       if(revisionOpening!==ctx||!ctx.current())return;
       var revisionCtx=Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)});
+      var access=navigator.onLine?await module.resolveBoardAccess(revisionCtx):null;
+      if(revisionOpening!==ctx||!ctx.current())return;
+      if(access&&access.mode==="legacy"){
+        // Only this fresh, exact scope response can open the ordinary board.
+        // A new permit invalidates any outstanding request from an old token
+        // or from before a reconnect. The original local view remains intact.
+        if(!legacyBoardRoute()||!legacyRoute.online){suspendLegacyRoute();legacyRoute={ctx:ctx,online:true};}
+        legacyView=true;revisionOpening=null;host.remove();paintScopeHold(false);updateCloudStatus();
+        var permit=legacyRoute;
+        return Promise.resolve(synced0?legacySyncNow():initialSync()).then(function(){
+          if(legacyRoute===permit&&ctx.current()){scheduleBroadcast();akStart();}
+        });
+      }
+      if(legacyView){
+        // A previously ordinary board may have changed disposition. Keep its
+        // pending work; do not automatically replace its view with an epoch.
+        if(legacyBoardRoute())retainLegacyScope();
+        suspendLegacyRoute();paintScopeHold(true);
+        throw Error("Previous legacy board access changed; saved work held for recovery");
+      }
+      if(access&&access.mode!=="revision")throw Error("Board access could not be verified");
       var binding=await module.discoverRevisionScope(revisionCtx);
       if(revisionOpening!==ctx||!ctx.current())return;
+      paintScopeHold(false);renderRevisionBoard(ctx.board,null);
       var view=module.createMountedRevisionView(Object.assign({},revisionCtx,{epoch:binding.epoch,host:host,engine:TaskEngine}));
       revisionMount={ctx:ctx,view:view};revisionOpening=null;previewSync=view;
       view.mountLifecycle(renderRevisionBoard,{open:openBuildSheet,add:openAdd,createBoard:createBoard,closeBoard:deleteBoard});
@@ -158,15 +205,15 @@
       updateCloudStatus();
     }catch(e){
       if(revisionOpening===ctx&&ctx.current()){
-        revisionOpening=null;host.textContent="Revision mount held: "+String(e&&e.message||e);
+        revisionOpening=null;suspendLegacyRoute();paintScopeHold(true);host.textContent="Revision mount held: "+String(e&&e.message||e);updateCloudStatus();
         var retry=document.createElement("button");retry.type="button";retry.textContent="Retry enrollment";retry.onclick=mountRevisionBoard;host.append(retry);
       }
     }
   }
   function scheduleRevisionMount() {
-    if(revisionMount&&!revisionMount.ctx.current()||revisionOpening&&!revisionOpening.current()){
-      retireRevisionMount();if(cloud&&cloud.board)renderRevisionBoard(cloud.board,null);
-    }
+    if(revisionMount&&!revisionMount.ctx.current())retireRevisionMount();
+    if(revisionOpening&&!revisionOpening.current())revisionOpening=null;
+    if(legacyRoute&&!legacyRoute.ctx.current()){suspendLegacyRoute();paintScopeHold(true);}
     // Defer SDK requests until the native Auth callback has returned.
     setTimeout(mountRevisionBoard,0);
   }
@@ -187,7 +234,7 @@
     return lifecyclePreview() && lifecycleBase(null)===null ? ' disabled aria-disabled="true"' : '';
   }
   function patch(k, p) {
-    if (previewSync || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) { toast("This change is not enabled in the revision-aware view."); return false; }
+    if (previewSync || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) { toast("This change is not enabled in the revision-aware view."); return false; }
     var previous = entries[k] || null, next = Object.assign({}, previous, p), issue = taskWriteIssue(k, next);
     if (STALE || issue) { toast(issue || "Update Weekly Focus before editing this newer board."); return false; }
     if (Object.prototype.hasOwnProperty.call(p, "subtasks")) {
@@ -248,7 +295,7 @@
     if (applySeed) Object.keys(n.seedActive).forEach(function (id) { if (entries[id] == null || entries[id].active == null) entries[id] = Object.assign({ active: true }, entries[id]); });
   }
   function saveInv(pushUp) {
-    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) return;
+    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) return;
     invTs = nowISO();
     if (pushUp !== false) cloudPushInv();   // inventory lives in Supabase, not localStorage
   }
@@ -258,7 +305,7 @@
 
   /* ---------------- CRUD ---------------- */
   function addItem(kind, name, group, goalId) {
-    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) return null;
+    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) return null;
     name = (name || "").trim(); if (!name) return null;
     group = (group || "").trim() || (kind === "app" ? "Other" : "General");
     var id = kind + ":" + uid();
@@ -266,10 +313,10 @@
     patch(id, goalId ? { active: true, goals: [goalId] } : { active: true });
     saveInv(); renderAll(); return id;
   }
-  function renameItem(id, name) { if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) return; var it = itemById(id); if (!it) return; it.name = (name || "").trim() || it.name; CORE_MEMO = null; saveInv(); }
-  function regroupItem(id, group) { if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) return; var it = itemById(id); if (!it) return; it.group = (group || "").trim() || it.group; saveInv(); renderAll(); }
+  function renameItem(id, name) { if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) return; var it = itemById(id); if (!it) return; it.name = (name || "").trim() || it.name; CORE_MEMO = null; saveInv(); }
+  function regroupItem(id, group) { if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) return; var it = itemById(id); if (!it) return; it.group = (group || "").trim() || it.group; saveInv(); renderAll(); }
   function deleteItem(id) {
-    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) return;
+    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) return;
     var issue = taskWriteIssue(id); if (STALE || issue) { toast(issue || "Update Weekly Focus before deleting from this newer board."); return; }
     var arr = arrFor(kindOf(id)), i = arr.findIndex(function (x) { return x.id === id; });
     if (i >= 0) arr.splice(i, 1);
@@ -3245,7 +3292,7 @@
      ============================================================ */
   var addKind = "app", lifecycleAddBase = null;
   function openAdd(kind) {
-    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&!lifecyclePreview()){toast("Verify the enrolled board first.");return;}
+    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())&&!lifecyclePreview()){toast("Verify the enrolled board first.");return;}
     if (lifecyclePreview()) {
       lifecycleAddBase=lifecycleBase(null);
       if (lifecycleAddBase===null) { toast("Refresh or review the pending board edit first."); return; }
@@ -3271,7 +3318,7 @@
       });
       return;
     }
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return;
     addItem(addKind, name, $("addGroup").value);
     toast((addKind === "app" ? "App" : addKind === "office" ? "Office task" : "Topic") + " added \u2014 it\u2019s active this week.");
     $("addName").value = ""; $("addGroup").value = ""; $("addName").focus();
@@ -3754,7 +3801,7 @@
      ============================================================ */
   function cloudConfigured() { return ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || !(typeof previewSync !== "undefined" && previewSync && previewSync.lifecycleEnabled)) && !!(cloud && cloud.url && cloud.key && cloud.board); }
   function signedIn() { return !!(session && session.user); }
-  function syncReady() { return !(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) && !!(sb && cloudConfigured() && signedIn()); }
+  function syncReady() { return (!(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || legacyNetworkReady()) && !!(sb && cloudConfigured() && signedIn()); }
   function looksSecret(k) { return /^sb_secret_/i.test(k) || /service_role/i.test(k); }
   function saveCloud() {}    // connection is baked into config.js — nothing to persist
   /* v104 (R2): the outbox survives reloads. Stored per user + board BEFORE sending; an entry is removed only after the server
@@ -3765,7 +3812,7 @@
   function obKey() { var u = obUid(); return u && cloud && cloud.board ? "wf_outbox:" + u + ":" + cloud.board : null; }
   function obKeep(q) { return !OB_SKIP[q] && q !== "entry:" + TL_ITEM && q !== "entry:" + IB_ITEM; }
   function saveOutbox() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return false;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return false;
     var k = obKey(); if (!k) return false;
     var keep = {}; Object.keys(outbox).forEach(function (q) { if (obKeep(q)) keep[q] = outbox[q]; });
     try {
@@ -3779,7 +3826,7 @@
     catch (e) { OB_ERR = "this device couldn’t store unsent changes (" + ((e && e.name) || "storage") + ")"; return false; }
   }
   function loadOutbox() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return;
     var k = obKey(); if (!k) return;
     try {
       var raw = localStorage.getItem(k), s = JSON.parse(raw===null ? "{}" : raw), n = 0;
@@ -3811,7 +3858,7 @@
     return n + Object.keys(HELD.dk || {}).length;
   }
   function saveHeld() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return;
     var k = heldKey(); if (!k) return;
     try { if (heldCount()) localStorage.setItem(k, JSON.stringify(HELD)); else localStorage.removeItem(k); }
     catch (e) { OB_ERR = "this device couldn’t store unsent changes (" + ((e && e.name) || "storage") + ")"; }
@@ -3845,7 +3892,7 @@
   function saveCache() { clearTimeout(cacheT); cacheT = setTimeout(saveCacheNow, 800); }   // debounced: flushOutbox runs per keystroke
   function saveCacheNow() {
     clearTimeout(cacheT); cacheT = null;
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return;
     var k = cacheKey(); if (!k || !boardPulled || !invPulled) return;
     try { localStorage.setItem(k, JSON.stringify(cacheOut())); } catch (e) { console.warn("[wf] v105: couldn’t store this device’s copy of the board (" + ((e && e.name) || "storage") + ")"); }
   }
@@ -3997,7 +4044,14 @@
       } } catch (e) {}
     }
   }
-  function syncNow() { if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return mountRevisionBoard(); return freshAuth().then(function () { if (!syncReady()) return; flushOutbox(); cloudPullInventory(false); cloudPullEntries(); cloudPullGroups(); }); }
+  function legacySyncNow() {
+    var origin=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED?legacyRoute:null;
+    return freshAuth().then(function () {
+      if (!syncReady() || origin&&origin!==legacyRoute) return;
+      return Promise.all([flushOutbox(),cloudPullInventory(false),cloudPullEntries(),cloudPullGroups()]);
+    });
+  }
+  function syncNow() { if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return mountRevisionBoard(); return legacySyncNow(); }
 
   function startBroadcast() {
     var scope=currentReminderAccount();
@@ -4044,6 +4098,8 @@
         else if(uidNow&&uidNow!==closing.owner || closing.confirmed&&event==="SIGNED_IN"&&uidNow)reminderLogoutFence=null;
         else if(closing.confirmed&&uidNow)return;
       }
+      if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED&&legacyRoute&&legacyBoardRoute()&&
+         (!sess||!sess.user||sess.user.id!==legacyRoute.ctx.owner))retainLegacyScope();
       session = sess || null;
       if(reminderAccount&&!reminderAccountCurrent(reminderAccount))stopReminderAccount();
       if (event === "SIGNED_OUT" || (uidNow && lastUid && uidNow !== lastUid)) { resetBoardState(); ENTER = true; renderAll(); }   // v100
@@ -4060,7 +4116,7 @@
     return sb;
   }
   function dropClient() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)retireRevisionMount();
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();legacyView=false;paintScopeHold(false);}
     stopReminderAccount();reminderLogoutFence=null;++reminderAuthRevision;
     akReset();
     var sub=authSub;authSub=null;sb=null;window.__wfSb=null;session=null;
@@ -4068,7 +4124,7 @@
     window.dispatchEvent(new Event("wf-client-change"));
   }
 
-  function queue(qkey, op) { if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return; outbox[qkey] = op; saveOutbox(); flushOutbox(); updateCloudStatus(); }
+  function queue(qkey, op) { if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return; outbox[qkey] = op; saveOutbox(); flushOutbox(); updateCloudStatus(); }
   /* ---- v102 guards: never let one save empty a list the cloud still has. SNAP = last copy seen in the cloud. ---- */
   var SNAP = { meta: null, inv: null, tl: null, ib: null, t: null };
   var GUARD_KEYS = { wish: "Wishlist", places: "Places", routines: "Routines", links: "Dev links" };   // v103: Vault / Chats are per-record rows — guarded in recSync (no batch deletes), so deleting the last record is allowed
@@ -4145,7 +4201,7 @@
     return out;
   }
   function cloudPushEntry(key, payload, previous, automatic) {
-    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || !cloudConfigured()) return;
+    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) || !cloudConfigured()) return;
     var taskIssue = taskWriteIssue(key, payload);
     if (taskIssue) { OB_ERR = taskIssue; return; }
     if (key === TL_ITEM || key === IB_ITEM) {   // v102: Timeline / Inbox — held until pulled, and never emptied by one save
@@ -4165,7 +4221,7 @@
     queue("entry:" + key, op);
   }
   function cloudDeleteEntry(key, previous) {
-    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || !cloudConfigured()) return;
+    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) || !cloudConfigured()) return;
     if (taskWriteIssue(key)) { OB_ERR = taskWriteIssue(key); return; }
     var op = { method: "delete", table: "weekly_focus_entries", match: { board_id: cloud.board, item_key: key } };
     if (rmItemKey(key)) taskQueueIntent(op,key,previous,false);
@@ -4177,7 +4233,7 @@
   var boardPulled = false, boardDirty = false;   // v105: board keys edited before the first pull live in HELD.dk (persisted), re-applied on top of the pull
   function cloudPushBoard(force) {
     // This legacy writer is also exercised independently by the cross-app tests.
-    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || typeof previewSync !== "undefined" && previewSync && previewSync.lifecycleEnabled)return;
+    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) || typeof previewSync !== "undefined" && previewSync && previewSync.lifecycleEnabled)return;
     if (!boardPulled) {
       boardDirty = true; var cm = CONF.meta || {};
       Object.keys(meta).forEach(function (k) { if (k !== "cvault" && k !== "cchats" && k !== "vord" && k !== "cord" && JSON.stringify(meta[k]) !== JSON.stringify(cm[k])) heldSet("dk", meta[k], cm[k], k); });
@@ -4273,7 +4329,7 @@
     if (migrate) { recMigrating = true; console.info("[wf] v103: moving Vault / Chats records off the board row into their own rows"); }
   }
   function cloudPushInv() {
-    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || !cloudConfigured()) return;
+    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) || !cloudConfigured()) return;
     if (!invPulled) { heldSet("inv", { apps: state.apps, study: state.study, office: state.office || [] }, CONF.inv); updateCloudStatus(); return; }   // v105: kept on this device, merged three-way on top of the first pull (was: lost + "please redo")
     if (STALE) { heldSet("inv", { apps: state.apps, study: state.study, office: state.office || [] }, CONF.inv); staleToast("Older build \u2014 the app list stays on this device until you update."); return; }
     if (SNAP.inv && !gAllow() && ((SNAP.inv.apps > 0 && !state.apps.length) || (SNAP.inv.study > 0 && !state.study.length))) { gBlocked("your app / study list"); cloudPullInventory(true); return; }
@@ -4664,7 +4720,9 @@
     } catch (e) { return false; }
   }
   function initialSync() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return mountRevisionBoard();
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true&&!legacyBoardRoute())return mountRevisionBoard();
+    var origin=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED?legacyRoute:null;
+    function stillHere(){return !origin||origin===legacyRoute&&legacyBoardRoute();}
     synced0 = true;
     loadOutbox();   // v104: unsent changes from before a reload go up after the first pull
     if (!localLoaded) {   // v105: show this device's copy right away (offline too); the pull below replaces it
@@ -4674,7 +4732,7 @@
     // CLOUD-FIRST: a fresh device adopts the cloud copy; a device with local
     // data keeps it and seeds the cloud only if the board is empty.
     var fresh = !state.apps.length && !state.study.length && !state.office.length;
-    return freshAuth().then(function () { return cloudPullInventory(fresh); }).then(cloudPullEntries).then(cloudPullGroups).then(flushOutbox);   // v106: fresh token before the first read
+    return freshAuth().then(function () { if(stillHere())return cloudPullInventory(fresh); }).then(function(){if(stillHere())return cloudPullEntries();}).then(function(){if(stillHere())return cloudPullGroups();}).then(function(){if(stillHere())return flushOutbox();});   // v106: fresh token before the first read
   }
   /* ---- Akatsuki R010 · v86: requests live on the Wishlist (Routines tab) ----------------------
      IN  (Cost -> WF): request.created/changed land as wish items, id 'cost_' + request id, shop = preferred_shop
@@ -5091,7 +5149,7 @@
     WISH_SEL=null; P_SELECT=null; P_DRAG=null; P_MOVE=null; WS_MOVE=null; WS_DET=null;
   }
   function akStart() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return;
     var origin=rmScope();
     if (akStop || typeof window.Akatsuki !== "function" || !origin) return;
     var capture=function () { return rmCurrent(origin) ? rmScope() : null; };
@@ -5410,12 +5468,15 @@
   }
 
   function rmScope() {
-    return signedIn() && sb && session.access_token && cloud && cloud.board ?
-      {generation:boardScope,owner:session.user.id,board:cloud.board,client:sb,token:session.access_token} : null;
+    var scoped=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true;
+    return (!scoped||legacyNetworkReady()) && signedIn() && sb && session.access_token && cloud && cloud.board ?
+      {generation:boardScope,owner:session.user.id,board:cloud.board,client:sb,token:session.access_token,...(scoped?{permit:legacyRoute}: {})} : null;
   }
   function rmCurrent(ctx) {
     return !!(ctx && signedIn() && ctx.generation === boardScope && ctx.owner === session.user.id &&
-      ctx.board === cloud.board && ctx.client === sb);
+      ctx.board === cloud.board && ctx.client === sb&&
+      (!(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true)||
+       legacyNetworkReady()&&ctx.permit===legacyRoute&&ctx.token===session.access_token));
   }
   function rmAssertScope(ctx) {
     if (!rmCurrent(ctx)) throw new Error("Account or board changed");
@@ -6014,12 +6075,12 @@
       return rmDefer("Roadmap confirmation pending");
     }
   }
-  function pendingCount() { return (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) ? (typeof revisionMount!=="undefined"&&revisionMount ? revisionMount.view.pendingCount() : 0) : Object.keys(outbox).length + heldPending(); }   // v105: held whole-document edits count too
+  function pendingCount() { return (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) ? (typeof revisionMount!=="undefined"&&revisionMount ? revisionMount.view.pendingCount() : 0) : Object.keys(outbox).length + heldPending(); }   // v105: held whole-document edits count too
   function updateCloudStatus() {
     var el = $("cloudPill"); if (!el) return;
     var banner = $("signinBanner");
     if (banner) banner.style.display = (cloudConfigured() && !signedIn() && !offlineKnown()) ? "" : "none";
-    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&signedIn()){el.className="cloud-pill warn";el.textContent="Revision board";el.title="See the revision board status and review controls.";return;}
+    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())&&signedIn()){el.className="cloud-pill warn";el.textContent="Revision board";el.title="See the revision board status and review controls.";return;}
     if (!cloudConfigured()) { el.className = "cloud-pill off"; el.textContent = "\u2601 Cloud off"; return; }
     if (!signedIn()) {
       if (offlineKnown()) { var n0 = pendingCount(); el.className = "cloud-pill warn"; el.textContent = "\u2601 Offline" + (n0 ? " \u00b7 " + n0 : ""); el.title = "Offline \u2014 showing this device\u2019s copy. Sync resumes when you\u2019re back online."; return; }   // v105
@@ -6046,7 +6107,10 @@
     window.addEventListener("online", function () { checkBuild(false); });
     setInterval(function () { if (document.visibilityState === "visible" && navigator.onLine && syncReady()) syncNow(); }, 15000);
     window.addEventListener("online", function () { if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&signedIn())mountRevisionBoard();else if (syncReady()) syncNow(); else if (sb && storedUid()) { try { sb.auth.getSession(); } catch (e) {} } updateCloudStatus(); });   // v105: getSession() refreshes an expired token → TOKEN_REFRESHED → first sync
-    window.addEventListener("offline", updateCloudStatus);
+    window.addEventListener("offline", function(){
+      if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED&&legacyRoute){legacyRoute.online=false;flushing=false;boardWriteFlight=null;taskFencePulls();stopReminderAccount();akReset();}
+      updateCloudStatus();
+    });
     window.addEventListener("beforeunload", function (e) {   // v104: changes are kept on this device, but say so if they haven't reached the cloud
       if (!cloudConfigured() || !pendingCount()) return;
       flushOutbox(); e.preventDefault(); e.returnValue = "Changes not synced yet"; return e.returnValue;
@@ -6056,7 +6120,7 @@
   function cloudSetStatus(html, warn) { var el = $("cloudStatus"); if (!el) return; el.innerHTML = html; el.className = "dstatus" + (warn ? " warn" : ""); }
   function cloudSummary() {
     if (!cloudConfigured()) return "Cloud is off. Enter your project details above, then <b>Save connection</b>.";
-    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&signedIn())return "Revision-aware board. Use the board review controls; legacy writes are held.";
+    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())&&signedIn())return "Revision-aware board. Use the board review controls; legacy writes are held.";
     if (!signedIn()) return "Connected to board <b>" + esc(cloud.board) + "</b> \u2014 not signed in on this device yet. Enter your email below, then type the <b>6-digit code</b> from the email.";
     var n = pendingCount();
     var empty = !state.apps.length && !state.study.length && !(state.office || []).length && !Object.keys(entries).length;
@@ -6098,7 +6162,8 @@
     if(client!==sb||generation!==boardScope||owner!==(session&&session.user?session.user.id:null)||
       reminderLogoutFence&&reminderLogoutFence.pending)return;
     var n=pendingCount();
-    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&n&&!confirm("Sign out? Pending revision edits and original legacy evidence stay on this device."))return;
+    if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED&&legacyBoardRoute()&&!retainLegacyScope()){cloudSetStatus("Could not retain pending work; sign-out held.",true);return;}
+    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&n&&!confirm("Sign out? Pending edits and original evidence stay on this device."))return;
     if(!(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&n&&!confirm(n+(n>1?" changes haven\u2019t":" change hasn\u2019t")+" reached the cloud yet"+(navigator.onLine?"":" (you\u2019re offline)")+".\n\nSigning out now discards "+(n>1?"them":"it")+" on this device. Sign out anyway?")){
       cloudSetStatus("Still signed in. "+n+" change"+(n>1?"s":"")+" waiting to upload \u2014 "+(navigator.onLine?"retrying now.":"they go up when you\u2019re back online."),true);
       flushOutbox();return;
@@ -6106,7 +6171,7 @@
     var gone=(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)?[]:[obKey(),heldKey(),cacheKey(),fgScopeKey(),weekRowsKey(),weekDraftSelectionKey(),taskConfirmedKey(),boardConfirmedKey()];
     var closing={client:client,owner:owner,pending:true,confirmed:false,revision:++reminderAuthRevision,signedOutRevision:null};
     reminderLogoutFence=closing;stopReminderAccount();
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)retireRevisionMount();
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();paintScopeHold(true);}
     try {
       if(client){var result=await client.auth.signOut();if(result&&result.error)throw result.error;}
     }catch(e){
@@ -6407,7 +6472,7 @@
      boards AND on sign-out / account change — otherwise the old account's data (incl. meta.cvault)
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)retireRevisionMount();
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();legacyView=false;paintScopeHold(false);}
     boardScope++;closeReminderEditor();resetReminderStatuses();flushing = false; boardWriteFlight=null;
     fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false; if (typeof weekResetSync === "function") weekResetSync();
@@ -6419,6 +6484,7 @@
   function switchBoard(name) {
     if(lifecyclePreview()&&!(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)){closeBoardMenu();toast("This isolated preview is pinned to its reserved board.");return;}
     name = (name || "").trim(); if (!name || name === cloud.board) { closeBoardMenu(); return; }
+    if(REVISION_MOUNT_ENABLED&&legacyBoardRoute()&&!retainLegacyScope()){toast("Could not retain this board's pending edits. Board switch held.");return;}
     cloud.board = name;
     try { localStorage.setItem("wf2_active_board", name); } catch (e) {}
     resetBoardState();
@@ -6466,7 +6532,19 @@
   async function listBoards() {
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){
       var ctx=revisionContext();if(!ctx||!navigator.onLine)return [cloud.board];
-      try{var module=await import("./wf-revision-mount.mjs");return await module.listRevisionBoards(Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)}));}catch(e){return [cloud.board];}
+      try{
+        var module=await import("./wf-revision-mount.mjs");
+        var names=await module.listRevisionBoards(Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)}));
+        if(!ctx.current())return [];
+        // Discovery of names is read-only. Every selected board still needs
+        // its own authoritative disposition before loading or editing rows.
+        try {
+          var rows=await ctx.client.from("weekly_focus_inventory").select("board_id").eq("user_id",ctx.owner).setHeader("Authorization","Bearer "+ctx.token);
+          if(!ctx.current())return [];
+          if(rows&&!rows.error&&Array.isArray(rows.data))rows.data.forEach(function(row){if(row&&typeof row.board_id==="string"&&row.board_id)names.push(row.board_id);});
+        } catch(e){if(!ctx.current())return [];}
+        return Array.from(new Set([ctx.board].concat(names))).sort();
+      }catch(e){return ctx.current()?[ctx.board]:[];}
     }
     if(lifecyclePreview())return [previewSync.board];
     var set = {}; set[cloud.board] = 1;
@@ -6487,7 +6565,7 @@
     boards.forEach(function (b) {
       var row = document.createElement("div"); row.className = "bm-item" + (b === cloud.board ? " on" : "");
       row.innerHTML = '<button class="bm-pick" data-board="' + esc(b) + '">' + (b === cloud.board ? "\u2713 " : "") + esc(b) + '</button>' +
-        '<button class="bm-del" data-delboard="' + esc(b) + '" title="Delete board">' + IC.trash + '</button>';
+        '<button class="bm-del" data-delboard="' + esc(b) + '" title="Delete board"' + (REVISION_MOUNT_ENABLED&&(!lifecyclePreview()||b!==cloud.board)?" disabled":"") + '>' + IC.trash + '</button>';
       m.appendChild(row);
     });
     var add = document.createElement("button"); add.className = "bm-new"; add.id = "bmNew"; add.textContent = "+ New board";
