@@ -111,9 +111,14 @@ def check_mounted_revision(connect,browser):
                 if name=="list_mount_boards":
                     return {"data":[{"board_id":x[0]} for x in db.execute("select * from wf_activation.list_mount_boards()")],"error":None}
                 board=args["p_board"]
-                if name=="read_mount":
+                if name=="read_scope":
+                    # Existing mount fixture serves only explicit registered
+                    # bindings. The actual hosted candidate's legacy/held
+                    # branches are exercised in hosted_candidate.py.
                     rows=db.execute("select * from wf_activation.read_mount(%s)",(board,)).fetchall()
-                    return {"data":[dict(owner_id=str(o),board_id=b,epoch=str(e),protocol=p) for o,b,e,p in rows],"error":None}
+                    return {"data":[dict(owner_id=str(o),board_id=b,epoch=str(e),protocol=p,mode="revision") for o,b,e,p in rows],"error":None}
+                if name=="read_mount":
+                    raise AssertionError("Mount must use explicit scope disposition")
                 if name in ("read_entry","read_lifecycle"):
                     stmt="select * from wf_activation.read_entry(%s,%s)" if name=="read_entry" else "select * from wf_activation.read_lifecycle(%s)"
                     values=(board,args["p_item"]) if name=="read_entry" else (board,)
