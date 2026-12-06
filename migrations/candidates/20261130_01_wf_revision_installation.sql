@@ -910,6 +910,44 @@ ALTER FUNCTION wf_revision_private.apply_roadmap(text,uuid,text,text,text,bigint
 GRANT EXECUTE ON FUNCTION wf_revision_private.apply_roadmap(text,uuid,text,text,text,bigint,text) TO wf_revision_writer;
 
 
+-- A2C: absence of a read_mount row is not proof of a legacy board.
+-- This explicit disposition is scoped to the authenticated subject, not
+-- a caller-supplied owner. It never creates enrollment or qualifies a target.
+CREATE FUNCTION wf_revision_private.read_scope(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,protocol integer,mode text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT a.actor,p_board,n.epoch,1,
+   CASE
+     WHEN n.user_id IS NULL THEN CASE
+       WHEN EXISTS(SELECT FROM wf_revision_private.receipts x WHERE x.user_id=a.actor AND x.board_id=p_board)
+         OR EXISTS(SELECT FROM wf_revision_private.roadmap_requests x WHERE x.user_id=a.actor AND x.board_id=p_board)
+       THEN 'held' ELSE 'legacy' END
+     WHEN i.user_id IS NULL OR wf_revision_private.unsupported(a.actor,p_board)
+       OR (i.created AND NOT EXISTS(SELECT FROM public.weekly_focus_inventory v
+           WHERE v.user_id=a.actor AND v.board_id=p_board AND jsonb_typeof(v.apps)='array'
+             AND jsonb_typeof(v.study)='array' AND jsonb_typeof(v.office)='array'))
+       OR (NOT i.created AND (i.projects<>'{}'::jsonb
+           OR EXISTS(SELECT FROM public.weekly_focus_inventory v WHERE v.user_id=a.actor AND v.board_id=p_board)
+           OR EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=a.actor AND e.board_id=p_board)))
+       THEN 'held'
+     ELSE 'revision'
+   END
+ FROM (SELECT wf_revision_private.subject() AS actor) a
+ LEFT JOIN wf_revision_private.enrollment n ON n.user_id=a.actor AND n.board_id=p_board
+ LEFT JOIN wf_revision_private.inventory i ON i.user_id=n.user_id AND i.board_id=n.board_id
+ WHERE a.actor IS NOT NULL AND nullif(btrim(p_board),'') IS NOT NULL
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.read_scope(text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.read_scope(text) TO wf_revision_writer;
+
+CREATE FUNCTION public.wf_rev_read_scope(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,protocol integer,mode text) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.read_scope(p_board)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_scope(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_scope(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_scope(text) TO authenticated;
+
 CREATE FUNCTION public.wf_rev_read_mount(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,protocol integer) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
  SELECT * FROM wf_revision_private.read_mount(p_board)
