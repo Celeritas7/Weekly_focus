@@ -149,3 +149,52 @@ local queues and safe mount/retirement still require separate qualification.
 The screen is intentionally conservative; no data is automatically
 normalized, repaired, moved or deleted. No candidate installation or
 runtime switch change is part of this PR.
+
+
+### A2C — Narrow mixed-board completion boundary and permission correction
+
+PR #119 and the subsequent owner-approved preflight remain historical evidence:
+two scopes, no project-only eligible scope, non-project rows in both,
+focus groups in one, missing inventory in one, no reported malformed task
+graph or project mapping. Those aggregate counts are not an admission decision.
+
+Source review identifies the actual broad runtime predicate: any non-project
+row or group makes `unsupported` true. The browser also relies on this flag to
+hold all editing in its incomplete mixed-board view. Do not remove the flag
+or relax the existing direct-write fences to get a passing result.
+The legacy source uses `__board`, `__timeline`, `__inbox`, `__v:`,
+`__c:`, `__week_review:` and the reserved project-looking `app:cost-requests`.
+Focus group membership is stored separately from the project inventory.
+
+This bounded, unqualified candidate supports **ordinary flat completion only**
+on a synthetically enrolled mixed scope: the target must have a single exact
+retained card in its correct inventory array matching its private project
+definition; the board must not contain unknown non-project keys or shared /
+occurrence task markers. Existing actor, epoch, base revision, task shape,
+receipt and write fences remain mandatory. Cost requests are not ordinary
+revision project targets. No legacy data is converted. Task-only revision
+advancement no longer invokes the inventory mirror; lifecycle writes still
+do. This preserves existing inventory order, unknown fields and timestamps.
+The full lifecycle and mount remain held on mixed scopes. Missing inventory
+is a hold, not an instruction to create or infer an inventory. Scope-specific
+mounting, safe coexistence of legacy ancillary *writers*, shared/occurrence
+records, remaining task operations, recovery and real integration qualification
+are not established by this change. No production board eligibility is claimed.
+
+The review-only candidate also revokes only authenticated TRUNCATE on the
+five existing Weekly Focus tables (four observed grants, inventory already
+absent). TRUNCATE is not mediated by RLS. Effective privilege after the direct
+revocation causes a transactional installation refusal, including a PUBLIC
+grant. No other app ACL, role membership, default ACL, service role privilege
+or ordinary DML is changed. Actual grantor/inherited privilege and live
+trigger authority still need separate authorized review.
+
+Disposable PostgreSQL tests exercise actual completion, replay, conflict,
+retained-row/inventory/group equality, unknown/missing/mismatched/shared
+scope holds, reserved Cost refusal, lifecycle refusal, and narrow permission
+change including inherited/PUBLIC grant refusal and unrelated privilege
+preservation. Neither the existing aggregate screen nor its catalog
+fingerprint expression is modified. Both UNQUALIFIED guards stay in place,
+the production switch stays false, and no hosted SQL or new enrollment is
+authorized. No application release change is needed for this review-only
+candidate.
