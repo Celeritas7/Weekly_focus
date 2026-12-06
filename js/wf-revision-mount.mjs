@@ -125,12 +125,16 @@ export function createMountedRevisionView({client,owner,board,epoch,token,curren
   const guard=()=>{if(!inScope())throw Error("Account, board or enrollment changed");};
   const handoff=openLegacyHandoff({owner,board,epoch,current:inScope});
   const rawScope={client,owner,board,epoch,token,current:inScope};
+  const protectionHeld=()=>{try{return localStorage.getItem(protectionKey(owner,board))==="held";}catch{return true;}};
   const mutation=new Set(["complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap"]);
   const guardedClient={rpc(name,args){return {async setHeader(header,value){
     guard();
     if(header!=="Authorization"||value!=="Bearer "+token)throw Error("Unpinned revision credential");
     if(mutation.has(name)){
-      if(!online()||!snapshot||snapshot.payload.unsupported)throw Error("Board is not ready for revision writes");
+      if(!online()||!snapshot||snapshot.payload.unsupported||protectionHeld())throw Error("Board is not ready for revision writes");
+      const admission=await resolveBoardAccess(rawScope,online);
+      guard();
+      if(admission.mode!=="revision"||admission.epoch!==epoch)throw Error("Revision scope changed; retained edit is held");
       handoff.assertClear();
     }
     const result=await client.rpc(name,args).setHeader(header,value);
@@ -144,7 +148,7 @@ export function createMountedRevisionView({client,owner,board,epoch,token,curren
     ["pending","review"].includes(o.status)&&
     (o.item==="__lifecycle"?o.intent?.field==="lifecycle":
       item(o.item)&&["done","edit","advanced"].includes(o.intent?.field));
-  const ready=()=>inScope()&&!busy&&!error&&handoffState.clear&&operations.length===0&&!!snapshot&&!snapshot.payload.unsupported;
+  const ready=()=>inScope()&&!busy&&!error&&!protectionHeld()&&handoffState.clear&&operations.length===0&&!!snapshot&&!snapshot.payload.unsupported;
   const boardBase=()=>ready()?snapshot.revision:null;
   function entry(key){
     const e=snapshot?.payload?.entries[key];
@@ -199,9 +203,10 @@ export function createMountedRevisionView({client,owner,board,epoch,token,curren
     busy=true;error="";let accepted=false;paint();
     try{
       handoffState=await handoff.capture();guard();
-      if(action){await action();accepted=true;}
+      if(action){if(protectionHeld())throw Error("Board access is held");await action();accepted=true;}
       do{
         again=false;await load();
+        if(!online()&&protectionHeld())throw Error("Board access is held; connect to verify enrollment");
         if(online()){
           await pullBoard();await drain();await load();
           const next=handoffState.clear&&!operations.length&&due();
