@@ -40,3 +40,37 @@ or discovered enrollment changes it. No production enrollment or hosted SQL.
 
 No build bump, new hosted scheduler, PC work, automatic merge or production
 permission changes. Production revision-aware activation remains NO-GO.
+
+
+## A2C — Authoritative scope disposition prerequisite
+
+The prior read_mount join returned zero rows for both unenrolled and
+incomplete registrations. That is not sufficient to select a legacy
+writer. The unapproved hosted candidate adds a tenth, read-only,
+authenticated `wf_rev_read_scope(board)` endpoint, returning the verified
+owner, exact board, protocol, epoch and explicit legacy/revision/held
+disposition. It does not accept an owner or create enrollment. Missing
+sidecar/inventory, mixed-board incompatibility and residual private
+receipt/inbox evidence are held; no active enrollment plus no retained
+private evidence is an explicit legacy result, not target qualification.
+
+The actual dormant revision mount now requests this disposition and refuses
+anything except a verified revision response. The shared resolver exposes
+the explicit legacy result for subsequent legacy route wiring. An absent,
+wrong-scope, malformed, stale, offline or failed response is never a
+legacy route. Retained binding, outbox, handoff or protection evidence may
+only block legacy fallback; no local key authorizes a live route. A server
+hold is remembered without discarding any binding or queue. A previously
+verified offline saved view can still retain a draft under its original
+epoch, unless a known hold prevents reopening; its live route is always
+rechecked. Account/board/token changes cannot authorize a late response.
+
+Existing active legacy startup remains unchanged because the release switch
+is false. This PR supplies the server and client route-selection prerequisite,
+not full scope-specific application dispatch: the existing fixture still
+uses its isolated global mount switch and only serves explicitly registered
+bindings. Integrating the real legacy startup, board menu, other transports,
+offline continuation and retirement is still required before any rollout.
+Do not flip the switch. Mixed boards remain held for the full view; the
+narrow completion correction does not change that. No live SQL, production
+activation, new service or permission change is authorized.
