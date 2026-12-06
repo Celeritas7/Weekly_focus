@@ -4,6 +4,17 @@
 BEGIN TRANSACTION READ ONLY;
 SET LOCAL search_path=pg_catalog;
 SELECT md5(jsonb_build_object(
+ 'schemas',(SELECT jsonb_agg(jsonb_build_array(n.nspname,pg_get_userbyid(n.nspowner),n.nspacl::text) ORDER BY n.nspname)
+   FROM pg_namespace n WHERE n.nspname IN ('public','auth')),
+ 'default_acl',(SELECT jsonb_agg(jsonb_build_array(pg_get_userbyid(d.defaclrole),coalesce(n.nspname,''),d.defaclobjtype,d.defaclacl::text)
+   ORDER BY pg_get_userbyid(d.defaclrole),coalesce(n.nspname,''),d.defaclobjtype)
+   FROM pg_default_acl d LEFT JOIN pg_namespace n ON n.oid=d.defaclnamespace
+   WHERE d.defaclnamespace=0 OR n.nspname IN ('public','auth')),
+ 'incoming_foreign_keys',(SELECT jsonb_agg(jsonb_build_array(sn.nspname,s.relname,t.relname,x.conname,pg_get_constraintdef(x.oid),x.convalidated)
+   ORDER BY sn.nspname,s.relname,t.relname,x.conname)
+   FROM pg_constraint x JOIN pg_class s ON s.oid=x.conrelid JOIN pg_namespace sn ON sn.oid=s.relnamespace
+   JOIN pg_class t ON t.oid=x.confrelid JOIN pg_namespace tn ON tn.oid=t.relnamespace
+   WHERE x.contype='f' AND tn.nspname='public' AND t.relname IN ('weekly_focus_entries','weekly_focus_inventory','weekly_focus_groups','weekly_focus_group_apps','weekly_focus_history','akatsuki_requests','command_centre_active_team')),
  'relations',(SELECT jsonb_agg(jsonb_build_array(c.relname,c.relkind,c.relrowsecurity,c.relforcerowsecurity,pg_get_userbyid(c.relowner),c.relacl::text) ORDER BY c.relname)
    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
    WHERE n.nspname='public' AND c.relname IN ('weekly_focus_entries','weekly_focus_inventory','weekly_focus_groups','weekly_focus_group_apps','weekly_focus_history','akatsuki_requests','command_centre_active_team')),
