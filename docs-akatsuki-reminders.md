@@ -7,3 +7,9 @@ Weekly Focus identity is `source_app=wf`, `source_task_id=JSON.stringify([board_
 The integration reuses deployed R074; no SQL changes or automatic migration are needed. The editor reads the original owner's state through the app's authenticated session. Signed-out users cannot schedule; source dialogs are removed on sign-out. The existing server transaction protects against duplicate active occurrences and stale occurrence replacement.
 
 Validation: source identity/sign-in/deleted-item tests in Weekly Focus; native/mirror/missing-link/orphan tests and production TypeScript/Vite build in Roadmap. Chromium launch was attempted but failed in this execution environment; real-device layout and cross-app notification checks remain pending. Albert reminder storage has not been identified, and legacy reminder migration is not part of this batch.
+
+## A1 — Reminder usability (v197)
+
+Weekly Focus explicitly opts into Akatsuki's compact source-task editor (Akatsuki PR #72, merged commit `a13dcb7df4120691b45a98bf51d540adb717db5c`). A successful save shows the shared confirmation and refreshes the checklist's read-only status. Historical hosts and Roadmap mirrors do not opt in automatically.
+
+The checklist reads the existing owner-scoped `akatsuki_task_status` view for exact rendered board/item/subtask addresses, with bounded query batches, a 45-second render reuse window, refresh on save/focus/reconnect and a one-minute visible-page refresh. A retired account or board, an offline session, a failed read, or unexpected rows cannot publish a stale confirmed state. A reminder never changes the checklist checkbox. No SQL, new RPC, background push subscription or local persisted status is added. Cross-device changes appear on the next successful refresh; notification delivery and manual A1 acceptance remain separate.

@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v196", BUILD_N = 196;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v197", BUILD_N = 197;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -1806,7 +1806,7 @@
       var liCls = x.done ? "" : od ? " od" : x.urg ? " urg" : (v && v.asap ? " asap" : "");
       var metaBits = subModeTag(x) + (x.when ? whenChipHtml(x,id) : "");
       return '<li data-sid="' + esc(x.id) + '" class="spli' + liCls + '"><button class="sub-check' + (x.done ? " on" : "") + '" data-act="subtoggle" aria-label="done"' + subCompletionAttrs(id, x) + '></button>' +
-        '<span class="sub-text-editable' + (x.t ? "" : " empty") + '" data-act="subedit-start" title="Click to edit">' + (x.t ? esc(x.t) : "subtask") + '</span>' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton() +
+        '<span class="sub-text-editable' + (x.t ? "" : " empty") + '" data-act="subedit-start" title="Click to edit">' + (x.t ? esc(x.t) : "subtask") + '</span>' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton(id,x.id) +
         (x.when ? "" : whenChipHtml(x,id)) + subFlagBtn(x,id) + latBtn(x,id) +
         '<button class="sub-del sub-delete-btn" data-act="subdel" title="Delete">\u00d7</button>' +
         (metaBits ? '<span class="sub-meta">' + metaBits + "</span>" : "") + "</li>";
@@ -2244,7 +2244,7 @@
   }
   function stopReminderAccount() {
     var scope=reminderAccount;
-    reminderAccount=null;closeReminderEditor();
+    reminderAccount=null;closeReminderEditor();resetReminderStatuses();
     if(!scope)return;
     clearTimeout(scope.timer);
     var feed=scope.feed;scope.feed=null;scope.client=null;
@@ -2289,7 +2289,10 @@
         reminderEditor=editor;
         var current=function(){return reminderEditorCurrent(editor);};
         var client=reminderTransport(account,current);
-        taskReminderPanel=window.AkatsukiBroadcastPanel(client,{app:"wf",hideLauncher:true,isCurrent:current}).mount();
+        taskReminderPanel=window.AkatsukiBroadcastPanel(client,{
+          app:"wf",hideLauncher:true,isCurrent:current,compactReminderEditor:true,
+          onSaved:function(){if(current()){toast("Reminder saved");scheduleReminderStatuses(true);}}
+        }).mount();
       }else editor=reminderEditor;
       if(!reminderEditorCurrent(editor))return;
       await taskReminderPanel.openTask({sourceTaskId:JSON.stringify([board,key,sid]),title:String(task.t||"Checklist task").slice(0,120),type:"do",category:"general",url:"https://celeritas7.github.io/Weekly_focus/",body:"Reminder for a Weekly Focus checklist item. Reminder completion is separate from the checklist checkbox."});
@@ -2299,7 +2302,134 @@
     }
   }
 
-  function reminderButton() { return '<button type="button" data-act="subreminder" title="Akatsuki reminder schedule and status" aria-label="Akatsuki reminder schedule and status" style="min-height:36px;padding:4px 8px;border:1px solid currentColor;border-radius:8px;background:transparent;color:inherit;cursor:pointer">Reminder</button>'; }
+  // A1: read only the reminder addresses present in rendered checklist rows.
+  // No localStorage, task mutation, native-client fallback, or unscoped reads.
+  var reminderStatusView=null,reminderStatusTimer=null,reminderStatusForce=false;
+  function reminderStatusNodes() {
+    return typeof document!=="undefined" && document.querySelectorAll ?
+      Array.from(document.querySelectorAll("[data-wf-reminder-address]")) : [];
+  }
+  function reminderStatusCurrent(view) {
+    return !!(view && reminderStatusView===view && reminderAccountCurrent(view.account) &&
+      view.board===cloud.board && view.generation===boardScope && navigator.onLine!==false);
+  }
+  function reminderStatusPresentation(row,unavailable) {
+    if(unavailable)return {label:"Reminder · check",state:"unknown",hint:"Reminder status unavailable. Open to check."};
+    if(!row || row.status==="registered")return {label:"Reminder",state:"none",hint:"Open reminder settings"};
+    var labels={scheduled:"Scheduled",pending:"Reminder due",snoozed:"Snoozed",paused:"Paused",
+      waiting_for_conditions:"Waiting for conditions",waiting_for_arrival:"Waiting for arrival",
+      done:"Reminder done",skipped:"Reminder skipped",cancelled:"Reminder cancelled",triggered:"Reminder triggered"};
+    if(!Object.prototype.hasOwnProperty.call(labels,row.status))
+      return {label:"Reminder · check",state:"unknown",hint:"Open to check reminder status"};
+    var label=labels[row.status];
+    if((row.status==="scheduled" || row.status==="snoozed") && typeof row.next_show_at==="string") {
+      var date=new Date(row.next_show_at);
+      if(Number.isFinite(date.getTime())) {
+        var day=date.toDateString()===new Date().toDateString()?"":date.toLocaleDateString(undefined,{month:"short",day:"numeric"})+" ";
+        label+=" · "+day+date.toLocaleTimeString(undefined,{hour:"2-digit",minute:"2-digit",hour12:false});
+      }
+    }
+    return {label:label,state:row.status,hint:"Reminder: "+label+". Open reminder settings."};
+  }
+  function reminderStatusFor(address) {
+    var view=reminderStatusView;
+    if(navigator.onLine===false)return {label:"Reminder",state:"unknown",hint:"Reminders need a live connection."};
+    return reminderStatusCurrent(view)?reminderStatusPresentation(view.rows.get(address),view.unavailable):
+      reminderStatusPresentation(null,false);
+  }
+  function paintReminderStatuses() {
+    reminderStatusNodes().forEach(function(button){
+      var p=reminderStatusFor(button.getAttribute("data-wf-reminder-address"));
+      if(button.textContent!==p.label)button.textContent=p.label;
+      button.setAttribute("data-reminder-state",p.state);
+      button.setAttribute("title",p.hint);button.setAttribute("aria-label",p.hint);
+    });
+  }
+  function resetReminderStatuses() {
+    if(reminderStatusTimer!==null)clearTimeout(reminderStatusTimer);
+    reminderStatusTimer=null;reminderStatusForce=false;reminderStatusView=null;
+    paintReminderStatuses();
+  }
+  // PostgREST quoted IN values must escape the quotes/backslashes inside each
+  // JSON address. The SDK's .in() wrapper does not escape those inner quotes.
+  function reminderStatusFilter(ids) { return "("+ids.map(function(id){return JSON.stringify(id);}).join(",")+")"; }
+  async function refreshReminderStatuses(force) {
+    var nodes=reminderStatusNodes();
+    if(!nodes.length){resetReminderStatuses();return;}
+    var account=currentReminderAccount(),board=cloud&&cloud.board;
+    if(!account||!board||navigator.onLine===false){resetReminderStatuses();return;}
+    var ids=Array.from(new Set(nodes.map(function(button){return button.getAttribute("data-wf-reminder-address");}).filter(function(id){
+      try{var parts=JSON.parse(id);return Array.isArray(parts)&&parts.length===3&&parts.every(function(p){return typeof p==="string"&&p.length>0;})&&parts[0]===board&&JSON.stringify(parts)===id;}catch(e){return false;}
+    }))).sort();
+    if(!ids.length){resetReminderStatuses();return;}
+    var view=reminderStatusView;
+    if(!reminderStatusCurrent(view)) {
+      resetReminderStatuses();
+      view={account:account,board:board,generation:boardScope,rows:new Map(),unavailable:false,signature:null,checkedAt:0,pending:null,version:0,client:null};
+      reminderStatusView=view;
+    }
+    var signature=JSON.stringify(ids);
+    if(!force && view.signature===signature && Date.now()-view.checkedAt<45000){paintReminderStatuses();return;}
+    if(!force && view.pending===signature)return;
+    var version=++view.version;view.pending=signature;
+    var current=function(){return reminderStatusCurrent(view);};
+    try {
+      if(!view.client)view.client=reminderTransport(account,current);
+      var rows=new Map(),batch=[];
+      // Bound URL length and result size; these are exact source identities,
+      // not titles or an account-wide reminder scan.
+      async function readBatch() {
+        if(!batch.length)return;
+        var requested=new Set(batch);
+        var result=await view.client.from("akatsuki_task_status")
+          .select("user_id,source_app,source_task_id,status,next_show_at")
+          .eq("user_id",account.owner).eq("source_app","wf")
+          .filter("source_task_id","in",reminderStatusFilter(batch));
+        if(!current()||view.version!==version)return;
+        if(result.error||!Array.isArray(result.data))throw Error("Reminder status unavailable");
+        for(var row of result.data) {
+          if(!row||row.user_id!==account.owner||row.source_app!=="wf"||!requested.has(row.source_task_id)||rows.has(row.source_task_id))
+            throw Error("Unexpected reminder status");
+          rows.set(row.source_task_id,row);
+        }
+      }
+      for(var id of ids) {
+        if(batch.length && (batch.length>=20 || encodeURIComponent(reminderStatusFilter(batch.concat(id))).length>4000)) {
+          await readBatch();if(!current()||view.version!==version)return;batch=[];
+        }
+        batch.push(id);
+      }
+      await readBatch();if(!current()||view.version!==version)return;
+      view.rows=rows;view.unavailable=false;
+    } catch(e) {
+      if(!current()||view.version!==version)return;
+      view.rows=new Map();view.unavailable=true;
+    }
+    if(current()&&view.version===version) {
+      view.signature=signature;view.checkedAt=Date.now();view.pending=null;paintReminderStatuses();
+    }
+  }
+  function scheduleReminderStatuses(force) {
+    if(typeof document==="undefined" || !document.querySelectorAll || typeof setTimeout!=="function")return;
+    reminderStatusForce=reminderStatusForce||!!force;
+    if(reminderStatusTimer!==null)return;
+    reminderStatusTimer=setTimeout(function(){
+      var requestedForce=reminderStatusForce;reminderStatusTimer=null;reminderStatusForce=false;
+      if(document.visibilityState!=="hidden")refreshReminderStatuses(requestedForce);
+    },150);
+  }
+  function wireReminderStatuses() {
+    window.addEventListener("online",function(){scheduleReminderStatuses(true);});
+    window.addEventListener("offline",resetReminderStatuses);
+    window.addEventListener("focus",function(){scheduleReminderStatuses(true);});
+    document.addEventListener("visibilitychange",function(){if(document.visibilityState==="visible")scheduleReminderStatuses(true);});
+    setInterval(function(){if(document.visibilityState==="visible")scheduleReminderStatuses(false);},60000);
+  }
+  function reminderButton(key,sid) {
+    var address=JSON.stringify([cloud&&cloud.board,key,sid]),p=reminderStatusFor(address);
+    scheduleReminderStatuses(false);
+    return '<button type="button" class="wf-reminder-button" data-act="subreminder" data-wf-reminder-address="'+esc(address)+'" data-reminder-state="'+esc(p.state)+'" title="'+esc(p.hint)+'" aria-label="'+esc(p.hint)+'">'+esc(p.label)+'</button>';
+  }
   function revisionRunToolsHtml(key) {
     if(!previewSync||typeof previewSync.runControls!=="function")return "";
     var c=previewSync.runControls(key);if(!c)return "";
@@ -2329,7 +2459,7 @@
     var rows = activeSubs(subs(id)).map(function (x) {   // backfill ids so data-sid matches the handlers
       var t = x.t || "";
       return '<li class="sub-row" data-sid="' + esc(x.id) + '"><span class="sub-grip" title="Drag to reorder">\u22ee\u22ee</span><button class="sub-check' + (x.done ? " on" : "") + '" data-act="subtoggle" aria-label="done"' + subCompletionAttrs(id, x) + '></button>' +
-        '<button type="button" class="sub-text-editable' + (t ? "" : " empty") + '" data-act="subedit-start" title="Edit checklist item" aria-haspopup="dialog"' + editAttrs + '>' + (t ? esc(t) : "subtask") + '</button><div class="sub-tools">' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton() +
+        '<button type="button" class="sub-text-editable' + (t ? "" : " empty") + '" data-act="subedit-start" title="Edit checklist item" aria-haspopup="dialog"' + editAttrs + '>' + (t ? esc(t) : "subtask") + '</button><div class="sub-tools">' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton(id,x.id) +
         (isSpecialItem(it) ? whenChipHtml(x,id) : '') + latBtn(x,id) + advancedTaskTools(id,x) +
         (previewSync && previewSync.editEnabled ? '<button type="button" data-act="subup" aria-label="Move task up"' + editAttrs + '>↑</button><button type="button" data-act="subdown" aria-label="Move task down"' + editAttrs + '>↓</button>' : '') +
         '<button class="sub-del sub-delete-btn" data-act="subdel" title="Delete" aria-label="Delete checklist item"' + editAttrs + '>\u00d7</button></div></li>';
@@ -6278,7 +6408,7 @@
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)retireRevisionMount();
-    boardScope++;closeReminderEditor();flushing = false; boardWriteFlight=null;
+    boardScope++;closeReminderEditor();resetReminderStatuses();flushing = false; boardWriteFlight=null;
     fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false; if (typeof weekResetSync === "function") weekResetSync();
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
@@ -8610,6 +8740,7 @@
      ============================================================ */
   function init() {
     wireTaskDiagram();
+    wireReminderStatuses();
     document.addEventListener("click", function (event) {
       var button = event.target.closest("[data-archive-id]");
       if (button && !button.disabled && previewSync && previewSync.archive) {
