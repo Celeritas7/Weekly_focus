@@ -153,8 +153,54 @@ def check_hosted_candidate(admin,connect,pwd):
     assert re.fullmatch(r"[0-9a-f]{32}",digest)
     # Also execute the exact read-only coverage report. Its upper bound
     # deliberately does not assert that a real board is enrollment-ready.
-    coverage=pre[pre.index("WITH boards AS ("):pre.rindex("ROLLBACK;")].strip()
-    assert admin.execute(coverage).fetchone()==(4,0,1,1,0,3)
+    coverage=pre[pre.index("WITH RECURSIVE boards AS ("):pre.rindex("ROLLBACK;")].strip()
+    def coverage_report():
+        cursor=admin.execute(coverage)
+        return dict(zip((c.name for c in cursor.description),cursor.fetchone()))
+    baseline=coverage_report()
+    assert list(baseline.values())==[4,0,1,1,0,3,0,0,0,0,0,0,0,0,0,3],baseline
+    # Exercise the exact read-only report. Only synthetic records are changed,
+    # inside rolled-back transactions; FIRST and SECOND share board/item IDs.
+    def change_inventory(value):
+        admin.execute("update public.weekly_focus_inventory set apps=%s::jsonb where user_id=%s and board_id=%s",
+                      (json.dumps(value),FIRST,BOARD))
+    def change_payload(value):
+        admin.execute("update public.weekly_focus_entries set payload=%s::jsonb where user_id=%s and board_id=%s and item_key=%s",
+                      (json.dumps(value),FIRST,BOARD,ITEM))
+    leaf=original["subtasks"][0]
+    cases=[
+      ("missing_inventory",lambda:admin.execute("delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))),
+      ("malformed_inventory_boards",lambda:change_inventory({})),
+      ("malformed_card_boards",lambda:change_inventory([{**card,"group":""}])),
+      ("malformed_card_boards",lambda:change_inventory([{**card,"id":OTHER}])),
+      ("duplicate_card_boards",lambda:change_inventory([card,card])),
+      ("missing_entry_boards",lambda:change_inventory([card,{**card,"id":"app:missing"}])),
+      ("unmatched_entry_boards",lambda:change_inventory([])),
+      ("malformed_payload_boards",lambda:change_payload([])),
+      ("malformed_payload_boards",lambda:change_payload({**original,"subtasks":{}})),
+      ("malformed_task_boards",lambda:change_payload({**original,"subtasks":[{**leaf,"done":"false"}]})),
+      ("malformed_task_boards",lambda:change_payload({**original,"subtasks":[{**leaf,"u":9007199254740991}]})),
+      ("duplicate_task_boards",lambda:change_payload({**original,"subtasks":[leaf,leaf]})),
+      ("unreachable_task_boards",lambda:change_payload({**original,"subtasks":[{**leaf,"parentId":"missing"}]})),
+      ("unreachable_task_boards",lambda:change_payload({**original,"subtasks":[{**leaf,"parentId":"child"},{**leaf,"id":"child","parentId":"leaf"}]})),
+      ("shared_or_occurrence_boards",lambda:change_payload({**original,"subtasks":[{**leaf,"src":"shared"}]})),
+    ]
+    for flag,mutate in cases:
+        with admin.transaction(force_rollback=True):
+            mutate()
+            result=coverage_report()
+            assert result[flag]==baseline[flag]+1,(flag,result)
+            assert result["structural_screen_upper_bound"]==2,(flag,result)
+        assert coverage_report()==baseline and legacy_snapshot()==before
+    # A supported nested graph, identical IDs in a different entry and
+    # an untouched empty checklist are not reasons to exclude a board.
+    with admin.transaction(force_rollback=True):
+        change_payload({**original,"subtasks":[leaf,{**leaf,"id":"child","parentId":"leaf"}]})
+        assert coverage_report()==baseline
+        change_payload({**original,"subtasks":None})
+        assert coverage_report()==baseline
+    assert legacy_snapshot()==before
+    print("PASS A2C aggregate structural screen: scoped inventory mapping, raw task shape, duplicate IDs and graph reachability")
     qualified=candidate.replace("expected text:='UNQUALIFIED'","expected text:='"+digest+"'")
     # A2C: bind the exact candidate guard to the same preflight evidence.
     # Exercise each formerly omitted catalog dependency in its own disposable

@@ -121,3 +121,31 @@ Remaining independent readiness work is deliberately bounded:
 
 No live SQL execution, release version bump, active app changes, or approval
 is implied by this correction. Existing exact-head CI gates remain mandatory.
+
+### A2C — Existing board structural screen
+
+The former project-only count treated a board with missing/orphan project
+entries, duplicate inventory cards or invalid checklist references as a
+potential candidate. The existing read-only preflight now returns additional
+aggregate counts for malformed inventory arrays/cards (including wrong
+category prefixes and missing display fields), duplicate card IDs, missing
+entries, unmatched entries, malformed project payload/task shape, duplicate
+task IDs and tasks unreachable from a root. Scope is always owner + board,
+and task identity additionally includes item key. A recursive UNION over
+distinct reachable identities terminates even for cycles. Malformed arrays
+are not expanded. Tests mutate disposable synthetic records and roll every
+case back, including duplicate/cycle and valid nested/empty controls.
+
+The original six counts remain, with consistent project key matching; the
+new structural_screen_upper_bound excludes every flagged board. These
+counts overlap and are not additive. The query returns no board IDs, item
+keys, task text, or raw payloads. A bounded repeatable-read, read-only
+transaction keeps catalog and coverage evidence consistent; timeout or
+unexpected shape is HOLD, not an empty/pass report. Obtain separate
+explicit approval before hosted execution. No enrollment is inferred from
+any count. Legacy inventory normalization, complete engine/command
+compatibility, private per-scope mapping, referenced integrations, existing
+local queues and safe mount/retirement still require separate qualification.
+The screen is intentionally conservative; no data is automatically
+normalized, repaired, moved or deleted. No candidate installation or
+runtime switch change is part of this PR.
