@@ -295,12 +295,15 @@ def check_hosted_candidate(admin,connect,pwd):
         # second copy of task payloads.
         with admin.transaction():
             admin.execute("lock table public.weekly_focus_entries,public.weekly_focus_inventory,public.weekly_focus_groups,public.weekly_focus_group_apps in share row exclusive mode")
-            for board in ("unknown","mismatch","no-inventory","shared"):
-                if board!="no-inventory":
+            for board in ("unknown","mismatch","no-inventory","project-no-inventory","shared"):
+                if board not in ("no-inventory","project-no-inventory"):
                     admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps) values(%s,%s,%s::jsonb)",
                                   (FIRST,board,json.dumps([card])))
                 payload=original if board!="shared" else {**original,"subtasks":[{**original["subtasks"][0],"src":"shared"}]}
-                for key,value in ((ITEM,payload),("__unknown" if board=="unknown" else "__board",{"retain":True})):
+                records=[(ITEM,payload)]
+                if board!="project-no-inventory":
+                    records.append(("__unknown" if board=="unknown" else "__board",{"retain":True}))
+                for key,value in records:
                     admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,%s,%s::jsonb)",
                                   (FIRST,board,key,json.dumps(value)))
                 admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(FIRST,board,EPOCH))
@@ -315,7 +318,7 @@ def check_hosted_candidate(admin,connect,pwd):
                    from public.weekly_focus_inventory i where i.user_id=%s and i.board_id=%s""",(FIRST,board))
         with auth_request(db):
             assert db.execute("select * from public.wf_rev_read_mount(%s)",(BOARD,)).fetchone()==(UUID(FIRST),BOARD,EPOCH,1)
-            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported","unknown","mismatch","no-inventory","shared"}
+            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported","unknown","mismatch","no-inventory","project-no-inventory","shared"}
             # Mixed boards still cannot mount as writable in the existing
             # UI. Only the narrow completion RPC is rehearsed here.
             assert db.execute("select payload->'unsupported' from public.wf_rev_read_lifecycle('unsupported')").fetchone()==(True,)
@@ -337,10 +340,12 @@ def check_hosted_candidate(admin,connect,pwd):
                               (EPOCH,UUID(int=21),json.dumps({"kind":"close_board"}))).fetchone()==("blocked",2)
             assert db.execute("select * from public.wf_rev_complete('unsupported','app:cost-requests',%s,%s,1,'leaf',true)",
                               (EPOCH,UUID(int=22))).fetchone()==("refused",None)
-            for n,board in enumerate(("unknown","mismatch","no-inventory","shared"),30):
+            for n,board in enumerate(("unknown","mismatch","no-inventory","project-no-inventory","shared"),30):
                 assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,1,'leaf',true)",
                                   (board,ITEM,EPOCH,UUID(int=n))).fetchone()==("blocked",1),board
                 assert db.execute("select revision from public.wf_rev_read_lifecycle(%s)",(board,)).fetchone()==(1,)
+            assert db.execute("select * from public.wf_rev_change_lifecycle('project-no-inventory',%s,%s,1,%s::jsonb)",
+                              (EPOCH,UUID(int=40),json.dumps({"kind":"close_board"}))).fetchone()==("blocked",1)
             assert retained()==mixed_before
             print("PASS A2C mixed-board completion and replay: retained metadata, Vault/Code, Cost, groups, membership and inventory unchanged; unsupported scope and lifecycle holds")
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
