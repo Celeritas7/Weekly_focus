@@ -455,7 +455,8 @@ BEGIN
   IF NOT EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=actor AND i.board_id=p_board)
      OR NOT EXISTS(SELECT FROM public.weekly_focus_inventory i WHERE i.user_id=actor AND i.board_id=p_board)
      OR (wf_revision_private.unsupported(actor,p_board) AND NOT
-        (kind='done' AND NOT p_advanced AND p_request IS NULL
+        (kind IN ('done','add','edit','remove','park','unpark','reorder')
+         AND NOT p_advanced AND p_request IS NULL
          AND wf_revision_private.mixed_completion_ready(actor,p_board,p_item)))
       OR entry.removed OR EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=actor
       AND i.board_id=p_board AND (NOT i.created OR i.closed OR i.revision>=9007199254740991)) THEN
