@@ -342,7 +342,12 @@ def check_hosted_candidate(admin,connect,pwd):
             assert not db.execute("select * from public.wf_rev_read_mixed('legacy')").fetchall()
             denied(db,"select * from wf_revision_private.read_mixed('unsupported')")
             projection=db.execute("select * from public.wf_rev_read_mixed('unsupported')").fetchall()
-            assert projection==[(UUID(FIRST),"unsupported",EPOCH,ITEM,card["name"],1,original)],projection
+            # Both seeded ordinary project cards have exact inventory mappings.
+            # Assert the complete ordered projection; special Cost and ancillary
+            # rows must still be excluded, and no unexpected row may appear.
+            unchanged_second=(UUID(FIRST),"unsupported",EPOCH,OTHER,second["name"],1,original)
+            assert projection==[(UUID(FIRST),"unsupported",EPOCH,ITEM,card["name"],1,original),
+                                unchanged_second],projection
             assert db.execute("select * from public.wf_rev_read_mount('incomplete')").fetchall()==[]
             for board in ("retired-evidence","pending-inbox"):
                 assert db.execute("select * from public.wf_rev_read_scope(%s)",(board,)).fetchone()==(UUID(FIRST),board,None,1,"held")
@@ -364,7 +369,8 @@ def check_hosted_candidate(admin,connect,pwd):
             assert db.execute("select * from public.wf_rev_complete('unsupported',%s,%s,%s,1,'leaf',false)",(ITEM,EPOCH,UUID(int=20))).fetchone()==("conflict",2)
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry('unsupported',%s)",(ITEM,)).fetchone()
             assert rev==2 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
-            assert db.execute("select * from public.wf_rev_read_mixed('unsupported')").fetchall()==[(UUID(FIRST),"unsupported",EPOCH,ITEM,card["name"],2,payload)]
+            assert db.execute("select * from public.wf_rev_read_mixed('unsupported')").fetchall()==[
+                (UUID(FIRST),"unsupported",EPOCH,ITEM,card["name"],2,payload),unchanged_second]
             assert db.execute("select * from public.wf_rev_edit_task('unsupported',%s,%s,%s,2,'leaf',%s::jsonb)",
                               (ITEM,EPOCH,UUID(int=47),json.dumps({"kind":"edit","fields":{"t":"not allowed"}}))).fetchone()==("blocked",2)
             assert db.execute("select revision from public.wf_rev_read_lifecycle('unsupported')").fetchone()==(2,)
