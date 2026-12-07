@@ -143,3 +143,39 @@ hosted recovery remain separate work.
 The release switch remains false and the installation fingerprint remains
 UNQUALIFIED. No production database, permissions, hosted service, or
 existing board data is changed by this repository preparation.
+
+
+## A2C — Ancillary Code and Command Centre scope boundary
+
+The Code library belongs to the fixed reserved `wf-code` board and the
+authenticated account, not the selected Weekly Focus board. The candidate
+opens its existing owner-specific device store and obtains a narrow transport
+only with the current Auth owner/token. Each network operation independently
+checks the reserved board's disposition. An unavailable, held, retired or
+enrolled Code scope never falls back to an ordinary writer. The adapter
+permits only Code file/folder metadata listing, exact record reads,
+insert-if-absent and compare-and-swap replacement (including tombstones).
+Original Code revision tokens, exact legacy predicates, local conflict copies,
+and offline queues remain in use. Account/token transitions and abort signals
+invalidate the old transport; no general table client is exposed. Existing
+Code share links and sharing permissions are not changed. Share creation,
+rotation and other sharing mutations are held in the candidate; the separate
+share-data access contract still needs qualification.
+
+The configured Command Centre board is checked independently of the selected
+board through an explicit read-only `WF_CC_SYNC.reviewScope()` diagnostic.
+Even an ordinary disposition does not authorize writes to shared Command
+Centre settings, alerts or singleton team state. The enabled candidate's
+browser sync stays held, and the existing trusted revision reflector remains
+isolated. No browser service credential or shared-table fallback is introduced.
+
+Repository tests exercise exact scoped Code predicates, admission refusal,
+offline/account transitions, and the ancillary broker in the actual mounted
+Auth shell with a synthetic Code table response. These are not hosted Code
+acceptance or full candidate Code UI/physical-device qualification. The
+held-board view can still make the Code screen inert; independent navigation
+from held boards and Code sharing remain pending. Hosted CC authority and
+actual cross-app writer qualification remain prerequisites. No SQL changes,
+production enrollment, activation, new hosting or permission changes are
+made. The release switch remains false and the existing disabled production
+paths continue using their existing transports.
