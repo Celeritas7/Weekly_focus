@@ -250,7 +250,7 @@
         // A partial checklist projection is not the full application board.
         // Do not paint it into legacy state or enable any other writers.
         paintScopeHold(true);
-        var mixed=module.createMixedCompletionView(Object.assign({},revisionCtx,{epoch:access.epoch,host:host}));
+        var mixed=module.createMixedCompletionView(Object.assign({},revisionCtx,{epoch:access.epoch,host:host,engine:TaskEngine}));
         revisionMount={ctx:ctx,view:mixed};revisionOpening=null;previewSync=null;
         updateCloudStatus();return;
       }
