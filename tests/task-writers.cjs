@@ -269,5 +269,5 @@ test("ordinary lifecycle rechecks local recovery data after target admission and
   assert.equal(await changeOrdinaryBoard(context,action,()=>true,storage),"unconfirmed");
   assert.equal(calls,3);
   const late={...context,client:{rpc(){return {async setHeader(){active=false;return disposition("legacy",null,OWNER,board);}};}}};
-  assert.equal(await changeOrdinaryBoard(late,action,()=>true,storage),"unconfirmed");
+  assert.equal(await changeOrdinaryBoard(late,action,()=>true,storage),"held");
 });
