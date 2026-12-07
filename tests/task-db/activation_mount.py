@@ -37,6 +37,7 @@ def check_mounted_revision(connect,browser):
         insert(admin,FIRST,RESERVED,EPOCH)
         insert(admin,SECOND,BOARD,OTHER,"Owner B private project")
     calls=[]; pending=[]; acks=[]; defers=[]; held_scopes=set()
+    ordinary_created=set(); ordinary_retired=set()
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
         "row":{"board_id":BOARD,"item_key":ITEM,"payload":{"notes":"Original offline draft"}}}})
     prior=json.dumps({"snapshots":[],"operations":[{"id":"older","item":ITEM,"status":"pending","intent":{"field":"done","value":True}}]})
@@ -82,19 +83,17 @@ def check_mounted_revision(connect,browser):
               setHeader(k,v){if(k==="Authorization")auth=v;return q;},
               upsert(){method="write";return q;},update(){method="write";return q;},delete(){method="write";return q;},
               then(resolve,reject){return Promise.resolve().then(()=>{
-                if(table==="weekly_focus_inventory"&&fields==="board_id"){
-                  if(auth!=="Bearer "+session()?.access_token||filters.user_id!==owner)throw Error("Unpinned board list");
-                  return {data:owner===a?[{board_id:"ordinary-board"},{board_id:board}]:[],error:null};
-                }
+                if(table==="weekly_focus_inventory"&&fields==="board_id")
+                  throw Error("Raw board listing bypassed lifecycle discovery");
                 window.fixtureLegacyCalls++;
                 if(method!=="select"){window.fixtureLegacyWrites++;return {data:null,error:{message:"Synthetic legacy write held"}};}
                 if(table==="akatsuki_vocab")return {data:[],count:0,error:null};
-                if(auth!=="Bearer "+session()?.access_token||filters.user_id!==owner||filters.board_id!=="ordinary-board"||owner!==a)
+                if(auth!=="Bearer "+session()?.access_token||filters.user_id!==owner||!["ordinary-board","ordinary-new"].includes(filters.board_id)||owner!==a)
                   throw Error("Legacy query outside verified fixture scope");
                 const stamp="2026-11-30T00:00:00Z",key="app:ordinary";
                 let rows=[];
-                if(table==="weekly_focus_inventory")rows=[{apps:[{id:key,name:"Ordinary project",group:"General"}],study:[],office:[],updated_at:stamp}];
-                if(table==="weekly_focus_entries")rows=[{user_id:owner,board_id:"ordinary-board",item_key:key,
+                if(table==="weekly_focus_inventory")rows=[{apps:filters.board_id==="ordinary-board"?[{id:key,name:"Ordinary project",group:"General"}]:[],study:[],office:[],updated_at:stamp}];
+                if(table==="weekly_focus_entries"&&filters.board_id==="ordinary-board")rows=[{user_id:owner,board_id:"ordinary-board",item_key:key,
                   payload:{active:true,notes:"Ordinary retained notes",subtasks:[{id:"ordinary-root",t:"Ordinary task",done:false,u:1}]},updated_at:stamp}];
                 if(filters.item_key)rows=rows.filter(x=>x.item_key===filters.item_key);
                 return {data:single?(rows[0]||null):rows,count:rows.length,error:null};
@@ -138,14 +137,30 @@ def check_mounted_revision(connect,browser):
                 return {"data":None,"error":None}
             assert name.startswith("wf_rev_"),name
             name=name.removeprefix("wf_rev_")
+            # The ordinary table transport is synthetic in this browser
+            # fixture; hosted_candidate.py executes the exact new SQL.
+            if name=="list_inventory_boards":
+                names={"ordinary-board",BOARD} if owner==FIRST else set()
+                names.update(b for o,b in ordinary_created if o==owner and (o,b) not in ordinary_retired)
+                return {"data":[dict(board_id=b) for b in sorted(names)],"error":None}
+            if name=="ordinary_lifecycle":
+                b=args["p_board"]; scope=(owner,b); kind=args["p_kind"]; op=args["p_operation"]
+                assert owner==FIRST and b=="ordinary-new"
+                if kind=="create" and scope not in ordinary_created:
+                    ordinary_created.add(scope); result="created"
+                elif kind=="retire" and scope in ordinary_created and scope not in ordinary_retired:
+                    ordinary_retired.add(scope); result="retired"
+                else:
+                    result="held"
+                return {"data":[dict(owner_id=owner,board_id=b,operation=op,status=result)],"error":None}
             with connect("wf_demo_gateway") as db,request(db,json.dumps({"sub":owner})):
                 if name=="list_mount_boards":
                     return {"data":[{"board_id":x[0]} for x in db.execute("select * from wf_activation.list_mount_boards()")],"error":None}
                 board=args["p_board"]
                 if name=="read_scope":
-                    if owner==FIRST and board=="ordinary-board":
+                    if owner==FIRST and board in ("ordinary-board","ordinary-new"):
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=None,protocol=1,
-                                             mode="held" if (owner,board) in held_scopes else "legacy")],"error":None}
+                                             mode="held" if (owner,board) in held_scopes or (owner,board) in ordinary_retired else "legacy")],"error":None}
                     rows=db.execute("select * from wf_activation.read_mount(%s)",(board,)).fetchall()
                     return {"data":[dict(owner_id=str(o),board_id=b,epoch=str(e),protocol=p,
                                          mode="held" if (str(o),b) in held_scopes else "revision") for o,b,e,p in rows],"error":None}
@@ -314,6 +329,51 @@ def check_mounted_revision(connect,browser):
         ordinary_hint="wf_ordinary_draft_v1:"+json.dumps([FIRST,"ordinary-board"],separators=(",",":"))
         pc.wait_for_function("k=>!!localStorage.getItem(k)",arg=ordinary_cache)
         assert json.loads(read_key(pc,ordinary_hint))["owner"]==FIRST
+        # The actual board menu creates a new empty ordinary board only
+        # after the target's fresh disposition and confirmed RPC.
+        pc.locator("#boardBtn").click()
+        expect(pc.locator("#bmNew")).to_be_enabled()
+        pc.once("dialog",lambda d:d.accept("ordinary-new"))
+        pc.locator("#bmNew").click()
+        expect(pc.locator("#boardName")).to_have_text("ordinary-new")
+        expect(pc.locator("#cloudPill")).to_contain_text("Synced")
+        new_cache="wf_cache:"+FIRST+":ordinary-new"
+        pc.wait_for_function("k=>!!localStorage.getItem(k)",arg=new_cache)
+        assert (FIRST,"ordinary-new") in ordinary_created
+        new_before=read_key(pc,new_cache)
+        # Pending local evidence prevents a retirement dispatch.
+        new_queue="wf_outbox:"+FIRST+":ordinary-new"
+        pc.evaluate("k=>localStorage.setItem(k,JSON.stringify({pending:{keep:true}}))",new_queue)
+        # Use retained confirmation evidence rather than changing active
+        # outbox memory; the adapter must preserve it on refusal.
+        pc.evaluate("k=>localStorage.removeItem(k)",new_queue)
+        confirm_key="wf_task_confirmed:"+json.dumps([FIRST,"ordinary-new"],separators=(",",":"))
+        pc.evaluate("k=>localStorage.setItem(k,JSON.stringify({pending:{keep:true}}))",confirm_key)
+        pc.locator("#boardBtn").click()
+        expect(pc.locator('[data-delboard="ordinary-new"]')).to_be_enabled()
+        pc.once("dialog",lambda d:d.accept())
+        pc.locator('[data-delboard="ordinary-new"]').click()
+        expect(pc.locator("#revisionMountHost")).to_have_count(0)
+        expect(pc.locator("#cloudPill")).to_contain_text("Synced")
+        assert (FIRST,"ordinary-new") not in ordinary_retired
+        assert read_key(pc,confirm_key)=='{"pending":{"keep":true}}'
+        pc.evaluate("k=>localStorage.removeItem(k)",confirm_key)
+        # Empty candidate-created board: logical retirement, no raw delete,
+        # retained cache, and filtered board selection after confirmation.
+        pc.locator("#boardBtn").click()
+        expect(pc.locator('[data-delboard="ordinary-new"]')).to_be_enabled()
+        pc.once("dialog",lambda d:d.accept())
+        pc.locator('[data-delboard="ordinary-new"]').click()
+        expect(pc.locator("#boardName")).to_have_text(BOARD)
+        status(pc,"Synced · board revision 10")
+        assert (FIRST,"ordinary-new") in ordinary_retired
+        assert read_key(pc,new_cache)==new_before
+        pc.locator("#boardBtn").click()
+        expect(pc.locator('[data-board="ordinary-board"]')).to_be_visible()
+        expect(pc.locator('[data-board="ordinary-new"]')).to_have_count(0)
+        pc.locator('[data-board="ordinary-board"]').click()
+        expect(pc.locator("#appsActive")).to_contain_text("Ordinary project")
+        expect(pc.locator("#cloudPill")).to_contain_text("Synced")
         def ordinary_reads():
             return [c for c in calls if c[1]=="read_scope" and c[2].get("p_board")=="ordinary-board"]
         before_reads=len(ordinary_reads())
