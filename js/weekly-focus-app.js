@@ -6548,6 +6548,66 @@
     else if (offlineKnown()) offlineLocalOpen(); // reopen only this owner/board's saved copy
   }
 
+  // Candidate ordinary lifecycle is intentionally separate from the
+  // deployed legacy create/delete behavior and revision-aware lifecycle.
+  var ordinaryLifecycleFlight=null;
+  async function ordinaryBoardAction(kind,name) {
+    var ctx=revisionContext();
+    if(!ctx||!ctx.current()||!legacyNetworkReady()||
+       ordinaryLifecycleFlight&&ordinaryLifecycleFlight.ctx.current()){
+      toast("Verify an ordinary board online first.");return;
+    }
+    if(name===(window.WF_CONFIG&&WF_CONFIG.board)||kind==="retire"&&name!==ctx.board){
+      toast("This board cannot be changed here.");return;
+    }
+    if(kind==="retire"){
+      if(!boardPulled||!invPulled||flushing||boardWriteFlight||pendingCount()||!retainLegacyScope()){
+        toast("Board retirement held. Sync and retain pending work first.");return;
+      }
+      if(!confirm("Remove empty board "+name+" from the board list? Only a new, unused board can be retired. Its identity and records stay protected."))return;
+      if(!ctx.current()||!legacyNetworkReady()||pendingCount()||flushing||boardWriteFlight)return;
+      // Stop the local writer before sending the retirement request.
+      suspendLegacyRoute();paintScopeHold(true);
+    }
+    closeBoardMenu();
+    var flight={ctx:ctx};ordinaryLifecycleFlight=flight;
+    var status="unconfirmed";
+    try {
+      var module=await import("./wf-revision-mount.mjs");
+      if(!ctx.current()||!navigator.onLine)return;
+      status=await module.changeOrdinaryBoard(Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)}),
+        {board:name,kind:kind,operation:crypto.randomUUID()});
+      if(!ctx.current())return;
+      if(kind==="create"&&(status==="created"||status==="replayed")){
+        toast("New board confirmed.");switchBoard(name);return;
+      }
+      if(kind==="retire"&&(status==="retired"||status==="replayed")){
+        var names=(await listBoards()).filter(function(b){return b!==name;});
+        if(!ctx.current())return;
+        toast("Empty board retired. Saved evidence retained.");
+        if(names.length){
+          var preferred=window.WF_CONFIG&&WF_CONFIG.board;
+          switchBoard(names.includes(preferred)?preferred:names[0]);return;
+        }
+        // No automatic creation of a replacement board.
+        var host=revisionHost();host.textContent="Board retired. Select another board when available.";
+        updateCloudStatus();return;
+      }
+      toast(status==="local-held"?"Board change held: local recovery evidence retained.":
+        status==="held"?"Board change held: existing, protected or nonempty scope.":
+        status==="exists"?"That board name already exists.":
+        "Board change not confirmed. Refresh the board list before trying again.");
+    }catch(e){if(ctx.current())toast("Board change not confirmed; retained work unchanged.");}
+    finally{
+      if(ordinaryLifecycleFlight===flight)ordinaryLifecycleFlight=null;
+      if(kind==="retire"&&ctx.current()&&status!=="retired"&&status!=="replayed"){
+        // A refusal or lost response must not resume the old permit.
+        // Fresh read_scope will either re-admit the ordinary board or hold it.
+        mountRevisionBoard();
+      }
+    }
+  }
+
   function createBoard() {
     if(lifecyclePreview()){
       closeBoardMenu();
@@ -6555,7 +6615,12 @@
       else toast("The reserved board cannot be created again.");
       return;
     }
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){toast("Only a verified reserved board can be created.");return;}
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){
+      if(!legacyNetworkReady()){toast("Verify an ordinary board online first.");return;}
+      var candidate=(prompt("New ordinary board name:")||"").trim();
+      if(candidate)ordinaryBoardAction("create",candidate);
+      return;
+    }
     var name = (prompt("New board name (e.g. Job hunt, App dev, Study):") || "").trim();
     if (!name) return;
     switchBoard(name);
@@ -6572,7 +6637,9 @@
       }
       return;
     }
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){
+      return ordinaryBoardAction("retire",name);
+    }
     if (!confirm("Delete board \u201c" + name + "\u201d and everything in it? This can\u2019t be undone.")) return;
     if (syncReady()) {
       try { await sb.from("weekly_focus_inventory").delete().match({ user_id: session.user.id, board_id: name }); } catch (e) {}
@@ -6590,14 +6657,14 @@
         var module=await import("./wf-revision-mount.mjs");
         var names=await module.listRevisionBoards(Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)}));
         if(!ctx.current())return [];
-        // Discovery of names is read-only. Every selected board still needs
-        // its own authoritative disposition before loading or editing rows.
+        // The server filters logically retired ordinary boards. Never fall
+        // back to the raw inventory listing if the new endpoint is missing.
         try {
-          var rows=await ctx.client.from("weekly_focus_inventory").select("board_id").eq("user_id",ctx.owner).setHeader("Authorization","Bearer "+ctx.token);
+          var ordinary=await module.listInventoryBoards(Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)}));
           if(!ctx.current())return [];
-          if(rows&&!rows.error&&Array.isArray(rows.data))rows.data.forEach(function(row){if(row&&typeof row.board_id==="string"&&row.board_id)names.push(row.board_id);});
+          names=names.concat(ordinary);
         } catch(e){if(!ctx.current())return [];}
-        return Array.from(new Set([ctx.board].concat(names))).sort();
+        return Array.from(new Set(names)).sort();
       }catch(e){return ctx.current()?[ctx.board]:[];}
     }
     if(lifecyclePreview())return [previewSync.board];
@@ -6619,12 +6686,12 @@
     boards.forEach(function (b) {
       var row = document.createElement("div"); row.className = "bm-item" + (b === cloud.board ? " on" : "");
       row.innerHTML = '<button class="bm-pick" data-board="' + esc(b) + '">' + (b === cloud.board ? "\u2713 " : "") + esc(b) + '</button>' +
-        '<button class="bm-del" data-delboard="' + esc(b) + '" title="Delete board"' + (typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&(!lifecyclePreview()||b!==cloud.board)?" disabled":"") + '>' + IC.trash + '</button>';
+        '<button class="bm-del" data-delboard="' + esc(b) + '" title="Delete board"' + (typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&(b!==cloud.board||(!lifecyclePreview()&&!legacyNetworkReady()))?" disabled":"") + '>' + IC.trash + '</button>';
       m.appendChild(row);
     });
     var add = document.createElement("button"); add.className = "bm-new"; add.id = "bmNew"; add.textContent = "+ New board";
     if(lifecyclePreview())add.disabled=!previewSync.canCreateBoard();
-    else if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)add.disabled=true;
+    else if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)add.disabled=!legacyNetworkReady();
     m.appendChild(add);
   }
 
