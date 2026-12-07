@@ -62,7 +62,7 @@ def check_mounted_revision(connect,browser):
             if(localStorage.getItem(otherKey)===null)localStorage.setItem(otherKey,'{"private":"Owner B evidence"}');
           }
           window.WF_CONFIG={url:"https://fixture.supabase.co",key:"fixture",board};
-          let listeners=[],owner=a,tokenVersion=1;
+          let listeners=[],owner=localStorage.getItem("fixture-expired-offline")==="1"&&!navigator.onLine?null:a,tokenVersion=1;
           let session=()=>owner?{user:{id:owner,email:"mount-fixture@example.invalid"},access_token:"token:"+owner+":"+tokenVersion,
             refresh_token:"fixture",expires_at:Math.floor(Date.now()/1000)+3600}:null;
           window.fixtureAuth=(next,event="SIGNED_IN")=>{
@@ -306,16 +306,64 @@ def check_mounted_revision(connect,browser):
         expect(pc.locator("#appsActive")).to_contain_text("Ordinary project")
         assert pc.evaluate("window.fixtureLegacyCalls")>0
         assert pc.evaluate("typeof window.__wfSb.from")=="undefined"
+        # A freshly admitted ordinary board can be reopened from the
+        # original cache without any network permit. Exercise the real
+        # checklist handler and inspect its original scoped outbox.
+        ordinary_cache="wf_cache:"+FIRST+":ordinary-board"
+        ordinary_queue="wf_outbox:"+FIRST+":ordinary-board"
+        ordinary_hint="wf_ordinary_draft_v1:"+json.dumps([FIRST,"ordinary-board"],separators=(",",":"))
+        pc.wait_for_function("k=>!!localStorage.getItem(k)",arg=ordinary_cache)
+        assert json.loads(read_key(pc,ordinary_hint))["owner"]==FIRST
+        def ordinary_reads():
+            return [c for c in calls if c[1]=="read_scope" and c[2].get("p_board")=="ordinary-board"]
+        before_reads=len(ordinary_reads())
+        desktop.set_offline(True)
+        pc.reload()
+        expect(pc.locator("#appsActive")).to_contain_text("Ordinary project")
+        expect(pc.locator("#revisionMountHost")).to_have_count(0)
+        assert not pc.evaluate("document.querySelector('main.app').inert")
+        assert pc.evaluate("window.fixtureLegacyCalls")==0 and len(ordinary_reads())==before_reads
+        ordinary_task=pc.locator('#appsActive [data-key="app:ordinary"] [data-sid="ordinary-root"] [data-act="subtoggle"]')
+        # The Week columns may be behind a different tab; dispatch the real
+        # delegated control rather than adding a fixture-only mutation hook.
+        ordinary_task.evaluate("(el)=>el.click()")
+        pc.wait_for_function("k=>!!JSON.parse(localStorage.getItem(k)||'{}')['entry:app:ordinary']",arg=ordinary_queue)
+        ordinary_pending=read_key(pc,ordinary_queue)
+        ordinary_operation=json.loads(ordinary_pending)["entry:app:ordinary"]
+        assert ordinary_operation["row"]["board_id"]=="ordinary-board"
+        assert ordinary_operation["taskOwner"]==FIRST
+        assert ordinary_operation["row"]["payload"]["subtasks"][0]["done"] is True
+        assert pc.evaluate("window.fixtureLegacyWrites")==0
+        # Simulate the SDK returning no access session while the existing
+        # owner has a stored refresh session (the actual login gate's policy).
+        pc.evaluate("owner=>{localStorage.setItem('fixture-expired-offline','1');localStorage.setItem('wf2_sb_auth',JSON.stringify({user:{id:owner},refresh_token:'synthetic'}));}",FIRST)
+        pc.reload()
+        expect(pc.locator("#appsActive")).to_contain_text("Ordinary project")
+        expect(pc.locator("#revisionMountHost")).to_have_count(0)
+        assert not pc.evaluate("document.querySelector('main.app').inert")
+        assert read_key(pc,ordinary_queue)==ordinary_pending
+        assert pc.evaluate("window.fixtureLegacyCalls")==0 and len(ordinary_reads())==before_reads
         # Fresh ordinary admission failed after reconnect: keep the local
         # view inert and never start the protected writer or flush drafts.
-        desktop.set_offline(True)
         held_scopes.add((FIRST,"ordinary-board"))
         before_writes=pc.evaluate("window.fixtureLegacyWrites")
         before_revision=len(writes())
         desktop.set_offline(False)
+        pc.evaluate("owner=>fixtureAuth(owner,'TOKEN_REFRESHED')",FIRST)
         expect(pc.locator("#revisionMountHost")).to_contain_text("held")
         assert pc.evaluate("document.querySelector('main.app').inert")
         assert pc.evaluate("window.fixtureLegacyWrites")==before_writes and len(writes())==before_revision
+        assert len(ordinary_reads())>before_reads and read_key(pc,ordinary_queue)==ordinary_pending
+        # Even another cold offline open cannot bypass newly retained protection.
+        desktop.set_offline(True)
+        pc.reload()
+        expect(pc.locator("#revisionMountHost")).to_contain_text("held")
+        assert pc.evaluate("document.querySelector('main.app').inert")
+        expect(pc.locator("#appsActive")).not_to_contain_text("Ordinary project")
+        assert pc.evaluate("window.fixtureLegacyCalls")==0 and read_key(pc,ordinary_queue)==ordinary_pending
+        desktop.set_offline(False)
+        pc.evaluate("owner=>{localStorage.removeItem('fixture-expired-offline');fixtureAuth(owner,'TOKEN_REFRESHED');}",FIRST)
+        expect(pc.locator("#revisionMountHost")).to_contain_text("held")
         held_scopes.clear()
         # A held response leaves protection evidence: no automatic legacy
         # recovery even if a subsequent response says ordinary again.
@@ -327,6 +375,6 @@ def check_mounted_revision(connect,browser):
         expect(pc.locator("#revisionMountHost")).to_have_count(0)
         assert read_key(pc,legacy_key)==changed and read_key(pc,prior_key)==prior
         assert read_key(pc,other_key)=='{"private":"Owner B evidence"}'
-        print("PASS actual mounted Auth: protected/ordinary scope routing, retained evidence, flat/nested/lifecycle/run and hub dispatch, offline conflict/reload, board switch, token/account retirement, held reconnect, disabled browser CC")
+        print("PASS actual mounted Auth: protected/ordinary scope routing, ordinary cold offline reload/expired-session draft retention, flat/nested/lifecycle/run and hub dispatch, offline conflict/reload, board switch, token/account retirement, held reconnect, disabled browser CC")
     finally:
         desktop.close();mobile.close()
