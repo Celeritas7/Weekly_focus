@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the seventeen namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the eighteen namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,17);assert.equal(client.from,undefined);
+  assert.equal(calls.length,18);assert.equal(client.from,undefined);
 });
 
 
@@ -641,4 +641,39 @@ test("Timeline/Inbox operations are exact typed edits, with scoped details outsi
     {...details,payload:{...details.payload,timeline:[{...details.payload.timeline[0],extra:true}]}}])
     assert.throws(()=>validateSpecialDetails([bad],scope,observed),/Timeline\/Inbox details could not be verified/);
   assert(!JSON.stringify(observed).includes("Private"));
+});
+
+
+test("selected record editor is scoped, field-limited and keeps original values out of durable state",async()=>{
+  const {validateRecordEditor,validateAncillaryRows,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const observed=validateAncillaryRows([{owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:9,payload:{
+    goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],
+    recordState:{held:1,records:[{id:"__v:p",revision:4,trashed:false,starred:null},
+      {id:"__c:c",revision:1,trashed:false,starred:false},{id:"__v:deleted",revision:1,trashed:true,starred:null}]},
+    specialState:{timeline:null,inbox:null}}}],scope);
+  const detail={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:9,payload:{
+    id:"__v:p",revision:4,fields:{title:"Private original",body:"Original prompt",folder:""}}};
+  assert.deepEqual(validateRecordEditor([detail],scope,observed,"__v:p"),detail.payload);
+  for(const bad of [{...detail,owner_id:OTHER},{...detail,epoch:OTHER},{...detail,board_id:"other"},{...detail,revision:10},
+    {...detail,payload:{...detail.payload,revision:3}},{...detail,payload:{...detail.payload,id:"__v:deleted"}},
+    {...detail,payload:{...detail.payload,fields:{...detail.payload.fields,pw:"Secret"}}},
+    {...detail,payload:{...detail.payload,fields:{body:{nested:"Secret"}}}}])
+    assert.throws(()=>validateRecordEditor([bad],scope,observed,"__v:p"),/Record editor could not be verified/);
+  assert.throws(()=>validateRecordEditor([{...detail,payload:{id:"__v:deleted",revision:1,fields:{title:"Hidden"}}}],scope,observed,"__v:deleted"),/Record editor/);
+  const edit={kind:"edit_record",id:"__v:p",field:"body",value:"New\nprompt"};
+  for(const x of [edit,{...edit,field:"title",value:"New title"},{...edit,field:"note",value:""},
+    {...edit,field:"folder",value:""},{...edit,id:"__c:c",field:"url",value:"https://example.invalid/chat"},
+    {...edit,id:"__c:c",field:"url",value:""}]){
+    assert.equal(validAncillaryChange(x),true);
+    assert.equal(eligibleAncillaryChange(observed,x),true);
+  }
+  for(const x of [{...edit,field:"pw"},{...edit,field:"src"},{...edit,field:"x"},{...edit,value:{body:"new"}},
+    {...edit,old:"Original prompt"},{...edit,id:"__c:c"},{...edit,field:"url",value:"javascript:alert(1)"},
+    {...edit,field:"title",value:""},{...edit,field:"folder",value:"a\nb"},
+    {...edit,field:"body",value:"x".repeat(50001)},{...edit,value:"bad\u0000value"}])
+    assert.equal(validAncillaryChange(x),false);
+  assert.equal(eligibleAncillaryChange(observed,{...edit,id:"__v:deleted"}),false);
+  assert.equal(eligibleAncillaryChange(observed,{...edit,id:"__v:missing"}),false);
+  assert(!JSON.stringify(observed).includes("Original prompt"));
 });
