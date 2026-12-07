@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the twelve namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the thirteen namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,12);assert.equal(client.from,undefined);
+  assert.equal(calls.length,13);assert.equal(client.from,undefined);
 });
 
 
@@ -357,4 +357,28 @@ test("Command Centre review independently checks scope but never grants shared w
   online=false;assert.equal((await run()).reason,"offline");
   online=true;active=false;assert.equal((await run()).reason,"scope-unverified");
   assert.equal(calls.length,3);
+});
+
+
+test("mixed admission cannot authorize legacy fallback and requires the exact enrollment",async()=>{
+  const {resolveBoardAccess,validateMixedRows}=await import("../js/wf-revision-mount.mjs");
+  const storage=scopeStorage();
+  let response=disposition("mixed");
+  const {context}=accessFixture({reply:async()=>response});
+  const marker="wf_revision_protection_v1:"+JSON.stringify([OWNER,"weekly"]);
+  assert.deepEqual(await resolveBoardAccess(context,()=>true,storage),
+    {mode:"mixed",owner_id:OWNER,board_id:"weekly",epoch:EPOCH,protocol:1});
+  assert.equal(storage.getItem(marker),"mixed");
+  response=disposition("mixed",null);
+  assert.equal((await resolveBoardAccess(context,()=>true,storage)).reason,"invalid-disposition");
+  response=disposition("legacy");
+  assert.equal((await resolveBoardAccess(context,()=>true,storage)).reason,"retirement-unverified");
+  const row={owner_id:OWNER,board_id:"weekly",epoch:EPOCH,item_key:"app:one",name:"One",revision:2,
+    payload:{subtasks:[{id:"leaf",t:"Read",done:false}]}};
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  assert.deepEqual(validateMixedRows([row],scope),[{item:"app:one",name:"One",revision:2,payload:row.payload}]);
+  for(const rows of [[],[row,row],[{...row,owner_id:OTHER}],[{...row,board_id:"other"}],
+    [{...row,epoch:OTHER}],[{...row,item_key:"app:cost-requests"}],[{...row,item_key:"__board"}],
+    [{...row,revision:0}],[{...row,payload:[]}],[{...row,name:""}]])
+    assert.throws(()=>validateMixedRows(rows,scope),/mixed-board|Mixed-board/);
 });
