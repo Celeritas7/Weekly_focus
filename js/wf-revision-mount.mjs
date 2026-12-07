@@ -1181,7 +1181,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     const h=document.createElement("strong");h.textContent="Import from Tapal — review";parent.append(h);
     const intro=document.createElement("p");intro.textContent="Read-only Tapal source. Review one new address at a time; existing copies (including Trash) are never replaced. Use the record editor for manual corrections. Switching the source or country clears unsaved review fields. Nothing is written until confirmed.";parent.append(intro);
     const message=document.createElement("p");message.setAttribute("role","status");message.textContent="Loading your Tapal addresses…";parent.append(message);
-    const still=()=>ready()&&parent.isConnected&&ancillary?.revision===observed.revision;
+    const still=()=>ready()&&parent.isConnected&&message.parentNode===parent&&ancillary?.revision===observed.revision;
     try{
       await admitMixed();if(!still())return;
       const entries=validateTapalRows(await client.readTapalAddresses(owner,token),owner);
