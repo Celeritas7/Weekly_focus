@@ -9,7 +9,7 @@ import json
 import re
 from uuid import UUID
 from psycopg import sql
-from psycopg.errors import InsufficientPrivilege, RaiseException, ForeignKeyViolation
+from psycopg.errors import InsufficientPrivilege, RaiseException, ForeignKeyViolation, LockNotAvailable
 
 ROOT=Path(__file__).resolve().parents[2]
 CANDIDATE=ROOT/"migrations/candidates/20261130_01_wf_revision_installation.sql"
@@ -264,12 +264,13 @@ def check_hosted_candidate(admin,connect,pwd):
     print("PASS A2C targeted authenticated TRUNCATE correction; inherited grant hold; unrelated grants retained")
     assert admin.execute("select count(*) from wf_revision_private.enrollment").fetchone()==(0,)
     assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(0,)
+    assert admin.execute("select count(*) from wf_revision_private.ordinary_boards").fetchone()==(0,)
     endpoints=admin.execute("""select p.proname,pg_get_userbyid(p.proowner),p.prosecdef,p.proconfig,
       has_function_privilege('authenticated',p.oid,'EXECUTE'),
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==10
+    assert len(endpoints)==12
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -406,6 +407,7 @@ def check_hosted_candidate(admin,connect,pwd):
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
     assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(6,)
     print("PASS A2C authoritative scope disposition: owner-isolated legacy/revision/held, incomplete enrollment and retained private evidence holds")
+    check_ordinary_lifecycle(admin,connect)
     try:
         with admin.transaction():
             admin.execute("delete from auth.users where id=%s",(FIRST,))
@@ -414,3 +416,102 @@ def check_hosted_candidate(admin,connect,pwd):
     else:
         raise AssertionError("enrolled owner deletion bypassed retention fence")
     print("PASS hosted-shaped install: unqualified/drift refusal, unchanged legacy rows/history, scoped RPC grants, original-table writes, inventory mirror, mixed completion boundary, lifecycle hold, owner/service/truncate fences")
+
+
+def check_ordinary_lifecycle(admin,connect):
+    """Exact candidate RPCs, real PostgreSQL transactions, no hosted writes."""
+    new="ordinary-new"
+    created=UUID(int=301)
+    retired=UUID(int=302)
+    def change(db,board,kind,op,owner=FIRST):
+        return db.execute("select * from public.wf_rev_ordinary_lifecycle(%s,%s,%s)",
+                          (board,kind,op)).fetchone()
+    def result(db,board,kind,op,status,owner=FIRST):
+        assert change(db,board,kind,op,owner)==(UUID(owner),board,op,status)
+    def names(db):
+        return {x[0] for x in db.execute("select * from public.wf_rev_list_inventory_boards()")}
+    history=admin.execute("select to_jsonb(h) from public.weekly_focus_history h order by id").fetchall()
+    existing=admin.execute("select to_jsonb(i) from public.weekly_focus_inventory i order by user_id,board_id").fetchall()
+    with connect("authenticator") as db:
+        with auth_request(db,role="anon"):
+            denied(db,"select * from public.wf_rev_ordinary_lifecycle(%s,'create',%s)",(new,created))
+            denied(db,"select * from public.wf_rev_list_inventory_boards()")
+        with auth_request(db,role="service_role"):
+            denied(db,"select * from public.wf_rev_ordinary_lifecycle(%s,'create',%s)",(new,created))
+            denied(db,"select * from public.wf_rev_list_inventory_boards()")
+        with auth_request(db,anonymous=True):
+            assert change(db,new,"create",created)==(None,new,created,"refused")
+            assert not names(db)
+        with auth_request(db):
+            denied(db,"select * from wf_revision_private.ordinary_boards")
+            denied(db,"select * from wf_revision_private.ordinary_lifecycle(%s,'create',%s)",(new,created))
+            for board in ("wf-code","my-week","my_week","__reserved"," invalid",""):
+                result(db,board,"create",created,"refused")
+            for board in (BOARD,"unsupported","incomplete","retired-evidence","pending-inbox","legacy"):
+                result(db,board,"create",created,"held")
+                result(db,board,"retire",retired,"held")
+        # Lock contention must refuse the whole operation, not partially
+        # create an inventory or registry record.
+        with admin.transaction():
+            admin.execute("lock table public.weekly_focus_inventory in row exclusive mode")
+            with auth_request(db):
+                try:
+                    with db.transaction():
+                        change(db,"ordinary-busy","create",UUID(int=303))
+                except LockNotAvailable:
+                    pass
+                else:
+                    raise AssertionError("ordinary lifecycle ignored concurrent table writer")
+        assert not admin.execute("select 1 from public.weekly_focus_inventory where board_id='ordinary-busy'").fetchall()
+        assert not admin.execute("select 1 from wf_revision_private.ordinary_boards where board_id='ordinary-busy'").fetchall()
+        with auth_request(db):
+            result(db,new,"create",created,"created")
+            result(db,new,"create",created,"replayed")
+            result(db,new,"create",UUID(int=304),"exists")
+            assert new in names(db)
+            assert db.execute("select * from public.wf_rev_read_scope(%s)",(new,)).fetchone()==(UUID(FIRST),new,None,1,"legacy")
+            assert db.execute("select apps,study,office from public.weekly_focus_inventory where board_id=%s",(new,)).fetchone()==([],[],[])
+        # A same-name board belonging to another account remains independent.
+        with auth_request(db,SECOND):
+            assert new not in names(db)
+            result(db,new,"create",UUID(int=305),"created",SECOND)
+        retained=admin.execute("select to_jsonb(i) from public.weekly_focus_inventory i where board_id=%s order by user_id",(new,)).fetchall()
+        with auth_request(db):
+            result(db,new,"retire",retired,"retired")
+            result(db,new,"retire",retired,"replayed")
+            result(db,new,"create",created,"held")
+            result(db,new,"retire",UUID(int=306),"held")
+            assert new not in names(db)
+            assert db.execute("select * from public.wf_rev_read_scope(%s)",(new,)).fetchone()==(UUID(FIRST),new,None,1,"held")
+            # Stale ordinary clients cannot resurrect or modify the retired
+            # board through the existing public relations.
+            denied(db,"insert into public.weekly_focus_entries(user_id,board_id,item_key) values(%s,%s,'app:stale')",(FIRST,new))
+            denied(db,"update public.weekly_focus_inventory set apps='[]' where board_id=%s",(new,))
+            denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(new,))
+            denied(db,"insert into public.weekly_focus_groups(user_id,board_id,id) values(%s,%s,'g')",(FIRST,new))
+        with auth_request(db,SECOND):
+            assert new in names(db)
+            assert db.execute("select * from public.wf_rev_read_scope(%s)",(new,)).fetchone()==(UUID(SECOND),new,None,1,"legacy")
+        with auth_request(db,role="service_role"):
+            denied(db,"insert into public.weekly_focus_entries(user_id,board_id,item_key) values(%s,%s,'app:service')",(FIRST,new))
+        assert admin.execute("select to_jsonb(i) from public.weekly_focus_inventory i where board_id=%s order by user_id",(new,)).fetchall()==retained
+        assert admin.execute("select to_jsonb(h) from public.weekly_focus_history h order by id").fetchall()==history
+        assert admin.execute("select to_jsonb(i) from public.weekly_focus_inventory i where board_id<>%s order by user_id,board_id",(new,)).fetchall()==existing
+        # No adoption of an old empty board or retirement after the new
+        # board acquired real rows, groups, or retained history.
+        admin.execute("insert into public.weekly_focus_inventory(user_id,board_id) values(%s,'ordinary-old-empty')",(FIRST,))
+        with auth_request(db):
+            result(db,"ordinary-old-empty","create",UUID(int=307),"exists")
+            result(db,"ordinary-old-empty","retire",UUID(int=308),"held")
+            for n,label in enumerate(("entry","group","history","inventory"),start=310):
+                result(db,"ordinary-"+label,"create",UUID(int=n),"created")
+        admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key) values(%s,'ordinary-entry','app:keep')",(FIRST,))
+        admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id) values(%s,'ordinary-group','keep')",(FIRST,))
+        admin.execute("insert into public.weekly_focus_history(tbl,user_id,board_id,item_key,old_payload) values('weekly_focus_entries',%s,'ordinary-history','app:keep','{}')",(FIRST,))
+        admin.execute("update public.weekly_focus_inventory set apps='[{\"id\":\"app:keep\"}]' where user_id=%s and board_id='ordinary-inventory'",(FIRST,))
+        with auth_request(db):
+            for n,label in enumerate(("entry","group","history","inventory"),start=320):
+                result(db,"ordinary-"+label,"retire",UUID(int=n),"held")
+                assert "ordinary-"+label in names(db)
+    assert admin.execute("select count(*) from wf_revision_private.ordinary_boards where retire_operation is not null").fetchone()==(1,)
+    print("PASS A2C ordinary lifecycle: explicit owner-scoped creation, atomic busy refusal, empty new-board retirement, no physical deletion, retained evidence, stale-writer fence and cross-owner isolation")

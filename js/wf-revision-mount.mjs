@@ -22,7 +22,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({rpc(name,args){
@@ -146,11 +146,66 @@ export async function discoverRevisionScope(context,online=()=>navigator.onLine)
   if(!current())throw Error("Account or board changed");
   return Object.freeze(b);
 }
-export async function listRevisionBoards(context) {
-  const rows=await scopedRead(context,"list_mount_boards",{});
-  const names=rows.map(r=>r.board_id);
+async function listNames(context,endpoint){
+  const rows=await scopedRead(context,endpoint,{});
+  const names=rows.map(r=>r?.board_id);
   if(names.some(n=>!text(n))||new Set(names).size!==names.length)throw Error("Board list could not be confirmed");
   return names;
+}
+export const listRevisionBoards=context=>listNames(context,"list_mount_boards");
+export const listInventoryBoards=context=>listNames(context,"list_inventory_boards");
+
+export function ordinaryBoardName(board){
+  return typeof board==="string"&&board===board.trim()&&board.length>0&&board.length<=100&&
+    !/[\u0000-\u001f\u007f]/.test(board)&&!/^(__|wf-)/i.test(board)&&!/^my[-_]week$/i.test(board);
+}
+
+function ordinaryLocalClear(owner,board,kind,storage){
+  if(retainedProtection(storage,owner,board))return false;
+  const tuple=JSON.stringify([owner,board]);
+  const keys=["wf_outbox:"+owner+":"+board,"wf_held:"+owner+":"+board,
+    ...["wf_task_confirmed","wf_board_confirmed","wf_week_confirmed","wf_week_draft_selection"].map(p=>p+":"+tuple),
+    ...["akatsuki_outbox_wf","wf_ak_reply_outbox","wf_ak_pr_replies_v1"].map(p=>p+":scope:"+tuple)];
+  for(const k of keys){
+    const raw=storage.getItem(k);
+    if(raw===null)continue;
+    const v=JSON.parse(raw);
+    if(!((object(v)||Array.isArray(v))&&Object.keys(v).length===0))return false;
+  }
+  const raw=storage.getItem("wf_cache:"+owner+":"+board);
+  if(kind==="create")return raw===null&&storage.getItem(ordinaryDraftKey(owner,board))===null;
+  if(raw===null)return true;
+  const cache=JSON.parse(raw);
+  return object(cache)&&cache.v===1&&object(cache.inv)&&
+    ["apps","study","office"].every(k=>Array.isArray(cache.inv[k])&&!cache.inv[k].length)&&
+    object(cache.entries)&&!Object.keys(cache.entries).length&&Array.isArray(cache.t)&&!cache.t.length&&
+    object(cache.meta)&&Object.entries(cache.meta).every(([k,v])=>k==="cchats"&&Array.isArray(v)&&!v.length)&&
+    ["sig","trash"].every(k=>cache[k]===undefined||(object(cache[k])&&!Object.keys(cache[k]).length));
+}
+
+// No legacy DELETE or inventory upsert fallback. A failed/uncertain
+// request is not automatically retried; the caller refreshes admission.
+export async function changeOrdinaryBoard(context,{board,kind,operation},online=()=>navigator.onLine,storage=localStorage){
+  const {owner,current}=context;
+  if(!uuid(owner)||!ordinaryBoardName(board)||!uuid(operation)||
+     !["create","retire"].includes(kind)||!online()||!current())return "refused";
+  const target={...context,board};
+  try{
+    if(!ordinaryLocalClear(owner,board,kind,storage))return "local-held";
+    const access=await resolveBoardAccess(target,online,storage);
+    if(access.mode!=="legacy"||!current()||!online())return "held";
+    if(!ordinaryLocalClear(owner,board,kind,storage))return "local-held";
+    const rows=await scopedRead(target,"ordinary_lifecycle",{p_board:board,p_kind:kind,p_operation:operation});
+    const row=rows[0];
+    if(rows.length!==1||!object(row)||row.owner_id!==owner||row.board_id!==board||row.operation!==operation||
+       !["created","retired","replayed","held","exists","refused"].includes(row.status)||
+       (row.status==="created"&&kind!=="create")||(row.status==="retired"&&kind!=="retire"))return "unconfirmed";
+    if(kind==="retire"&&["retired","replayed"].includes(row.status)){
+      storage.setItem(protectionKey(owner,board),"held");
+      if(!current())return "unconfirmed";
+    }
+    return row.status;
+  }catch{return "unconfirmed";}
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,

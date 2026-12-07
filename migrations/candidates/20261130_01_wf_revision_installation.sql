@@ -122,6 +122,23 @@ CREATE TABLE wf_revision_private.enrollment (
  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,board_id text NOT NULL,epoch uuid NOT NULL,
  PRIMARY KEY(user_id,board_id)
 );
+-- New ordinary-board lifecycle only. Retirement is logical, not deletion of
+-- inventory/history or release of a previously used identity. No existing
+-- board is enrolled or adopted into this registry during installation.
+CREATE TABLE wf_revision_private.ordinary_boards (
+ user_id uuid NOT NULL,board_id text NOT NULL,create_operation uuid NOT NULL,
+ retire_operation uuid,PRIMARY KEY(user_id,board_id),
+ CHECK(retire_operation IS NULL OR retire_operation<>create_operation)
+);
+ALTER TABLE wf_revision_private.ordinary_boards ENABLE ROW LEVEL SECURITY;
+CREATE FUNCTION wf_revision_private.ordinary_retired(p_owner uuid,p_board text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT EXISTS(SELECT FROM wf_revision_private.ordinary_boards b
+   WHERE b.user_id=p_owner AND b.board_id=p_board AND b.retire_operation IS NOT NULL)
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.ordinary_retired(uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.ordinary_retired(uuid,text) TO authenticated,service_role,wf_revision_writer;
+
 CREATE TABLE wf_revision_private.receipts (
  user_id uuid NOT NULL,board_id text NOT NULL,epoch uuid NOT NULL,
  item_key text NOT NULL,operation uuid NOT NULL,intent jsonb NOT NULL,
@@ -218,8 +235,18 @@ CREATE FUNCTION wf_revision_private.fence() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE old_enrolled boolean:=false;new_enrolled boolean:=false;
 BEGIN
- IF TG_OP<>'INSERT' THEN old_enrolled:=wf_revision_private.enrolled(OLD.user_id,OLD.board_id); END IF;
- IF TG_OP<>'DELETE' THEN new_enrolled:=wf_revision_private.enrolled(NEW.user_id,NEW.board_id); END IF;
+ IF TG_OP<>'INSERT' THEN
+   IF wf_revision_private.ordinary_retired(OLD.user_id,OLD.board_id) THEN
+     RAISE EXCEPTION 'Retired ordinary board; retain pending edits' USING ERRCODE='42501';
+   END IF;
+   old_enrolled:=wf_revision_private.enrolled(OLD.user_id,OLD.board_id);
+ END IF;
+ IF TG_OP<>'DELETE' THEN
+   IF wf_revision_private.ordinary_retired(NEW.user_id,NEW.board_id) THEN
+     RAISE EXCEPTION 'Retired ordinary board; retain pending edits' USING ERRCODE='42501';
+   END IF;
+   new_enrolled:=wf_revision_private.enrolled(NEW.user_id,NEW.board_id);
+ END IF;
  IF old_enrolled OR new_enrolled THEN
    IF current_user<>'wf_revision_writer' OR TG_OP='DELETE'
       OR TG_TABLE_NAME NOT IN ('weekly_focus_entries','weekly_focus_inventory') THEN
@@ -255,8 +282,9 @@ CREATE TRIGGER zz_wf_revision_fence BEFORE INSERT OR UPDATE OR DELETE ON public.
 CREATE FUNCTION wf_revision_private.truncate_fence() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 BEGIN
- IF EXISTS(SELECT FROM wf_revision_private.enrollment) THEN
-   RAISE EXCEPTION 'Enrolled rows cannot be truncated' USING ERRCODE='42501';
+ IF EXISTS(SELECT FROM wf_revision_private.enrollment)
+    OR EXISTS(SELECT FROM wf_revision_private.ordinary_boards WHERE retire_operation IS NOT NULL) THEN
+   RAISE EXCEPTION 'Protected rows cannot be truncated' USING ERRCODE='42501';
  END IF;
  RETURN NULL;
 END $$;
@@ -918,6 +946,7 @@ RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,protocol integer,mode text)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
  SELECT a.actor,p_board,n.epoch,1,
    CASE
+     WHEN wf_revision_private.ordinary_retired(a.actor,p_board) THEN 'held'
      WHEN n.user_id IS NULL THEN CASE
        WHEN EXISTS(SELECT FROM wf_revision_private.receipts x WHERE x.user_id=a.actor AND x.board_id=p_board)
          OR EXISTS(SELECT FROM wf_revision_private.roadmap_requests x WHERE x.user_id=a.actor AND x.board_id=p_board)
@@ -939,6 +968,110 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
 $$;
 REVOKE ALL ON FUNCTION wf_revision_private.read_scope(text) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION wf_revision_private.read_scope(text) TO wf_revision_writer;
+
+-- Candidate ordinary-board lifecycle. No broad grants or direct DELETE
+-- endpoint: only new names and retirement of candidate-created, still-empty
+-- boards. Preserve the original inventory row as well as all history.
+-- The definer is limited to fixed statements, with no caller-supplied owner.
+CREATE FUNCTION wf_revision_private.ordinary_lifecycle(p_board text,p_kind text,p_operation uuid)
+RETURNS TABLE(owner_id uuid,board_id text,operation uuid,status text)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET lock_timeout='2s' AS $$
+DECLARE actor uuid:=wf_revision_private.subject(); saved wf_revision_private.ordinary_boards%ROWTYPE;
+BEGIN
+ IF actor IS NULL OR p_board IS NULL OR p_board<>btrim(p_board)
+    OR length(p_board) NOT BETWEEN 1 AND 100 OR p_board ~ '[[:cntrl:]]'
+    OR lower(p_board) IN ('my-week','my_week') OR lower(p_board) LIKE 'wf-%'
+    OR left(p_board,2)='__' OR p_operation IS NULL
+    OR p_kind IS NULL OR p_kind NOT IN ('create','retire')
+    OR current_setting('transaction_isolation')<>'read committed' THEN
+   RETURN QUERY SELECT actor,p_board,p_operation,'refused'::text; RETURN;
+ END IF;
+ -- Same public-table order as installation/maintenance. Never wait behind
+ -- concurrent edits, and never allow a partial create/retire to commit.
+ LOCK TABLE public.weekly_focus_entries,public.weekly_focus_inventory,
+   public.weekly_focus_groups,public.weekly_focus_group_apps,public.weekly_focus_history,
+   wf_revision_private.enrollment,wf_revision_private.receipts,
+   wf_revision_private.roadmap_requests,wf_revision_private.ordinary_boards
+   IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+ IF EXISTS(SELECT FROM wf_revision_private.enrollment n WHERE n.user_id=actor AND n.board_id=p_board)
+    OR EXISTS(SELECT FROM wf_revision_private.receipts r WHERE r.user_id=actor AND r.board_id=p_board)
+    OR EXISTS(SELECT FROM wf_revision_private.roadmap_requests r WHERE r.user_id=actor AND r.board_id=p_board) THEN
+   RETURN QUERY SELECT actor,p_board,p_operation,'held'::text; RETURN;
+ END IF;
+ SELECT * INTO saved FROM wf_revision_private.ordinary_boards b WHERE b.user_id=actor AND b.board_id=p_board;
+ IF saved.retire_operation IS NOT NULL THEN
+   RETURN QUERY SELECT actor,p_board,p_operation,
+     CASE WHEN p_kind='retire' AND saved.retire_operation=p_operation THEN 'replayed' ELSE 'held' END;
+   RETURN;
+ END IF;
+ IF p_kind='create' AND saved.create_operation=p_operation
+    AND EXISTS(SELECT FROM public.weekly_focus_inventory i WHERE i.user_id=actor AND i.board_id=p_board) THEN
+   RETURN QUERY SELECT actor,p_board,p_operation,'replayed'::text; RETURN;
+ END IF;
+ -- Any remaining entry, group, membership or history is a hold, even
+ -- if the inventory is empty. Existing boards cannot be adopted/deleted.
+ IF EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=actor AND e.board_id=p_board)
+    OR EXISTS(SELECT FROM public.weekly_focus_groups g WHERE g.user_id=actor AND g.board_id=p_board)
+    OR EXISTS(SELECT FROM public.weekly_focus_group_apps g WHERE g.user_id=actor AND g.board_id=p_board)
+    OR EXISTS(SELECT FROM public.weekly_focus_history h WHERE h.user_id=actor AND h.board_id=p_board) THEN
+   RETURN QUERY SELECT actor,p_board,p_operation,'held'::text; RETURN;
+ END IF;
+ IF p_kind='create' THEN
+   IF saved.user_id IS NOT NULL OR EXISTS(SELECT FROM public.weekly_focus_inventory i
+       WHERE i.user_id=actor AND i.board_id=p_board) THEN
+     RETURN QUERY SELECT actor,p_board,p_operation,'exists'::text; RETURN;
+   END IF;
+   INSERT INTO public.weekly_focus_inventory(user_id,board_id,apps,study,office,updated_at)
+     VALUES(actor,p_board,'[]'::jsonb,'[]'::jsonb,'[]'::jsonb,statement_timestamp());
+   -- Check the actual insert, including existing owner triggers.
+   IF NOT EXISTS(SELECT FROM public.weekly_focus_inventory i WHERE i.user_id=actor AND i.board_id=p_board
+       AND i.apps='[]'::jsonb AND i.study='[]'::jsonb AND i.office='[]'::jsonb) THEN
+     RAISE EXCEPTION 'Ordinary board creation was not confirmed';
+   END IF;
+   INSERT INTO wf_revision_private.ordinary_boards(user_id,board_id,create_operation)
+     VALUES(actor,p_board,p_operation);
+   RETURN QUERY SELECT actor,p_board,p_operation,'created'::text;
+ ELSE
+   IF saved.user_id IS NULL OR saved.create_operation=p_operation
+     OR NOT EXISTS(SELECT FROM public.weekly_focus_inventory i WHERE i.user_id=actor AND i.board_id=p_board
+       AND i.apps='[]'::jsonb AND i.study='[]'::jsonb AND i.office='[]'::jsonb) THEN
+     RETURN QUERY SELECT actor,p_board,p_operation,'held'::text; RETURN;
+   END IF;
+   UPDATE wf_revision_private.ordinary_boards b SET retire_operation=p_operation
+     WHERE b.user_id=actor AND b.board_id=p_board AND b.retire_operation IS NULL;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Ordinary board retirement was not confirmed'; END IF;
+   RETURN QUERY SELECT actor,p_board,p_operation,'retired'::text;
+ END IF;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.ordinary_lifecycle(text,text,uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.ordinary_lifecycle(text,text,uuid) TO wf_revision_writer;
+
+CREATE FUNCTION public.wf_rev_ordinary_lifecycle(p_board text,p_kind text,p_operation uuid)
+RETURNS TABLE(owner_id uuid,board_id text,operation uuid,status text)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.ordinary_lifecycle(p_board,p_kind,p_operation)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_ordinary_lifecycle(text,text,uuid) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_ordinary_lifecycle(text,text,uuid) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_ordinary_lifecycle(text,text,uuid) TO authenticated;
+
+-- Discovery of names only. Retired names stay in the physical inventory
+-- for recovery but are not selectable via the new candidate board list.
+CREATE FUNCTION wf_revision_private.list_inventory_boards()
+RETURNS TABLE(board_id text) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT i.board_id FROM public.weekly_focus_inventory i
+ WHERE i.user_id=wf_revision_private.subject() AND NOT wf_revision_private.ordinary_retired(i.user_id,i.board_id)
+ ORDER BY i.board_id
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.list_inventory_boards() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.list_inventory_boards() TO wf_revision_writer;
+CREATE FUNCTION public.wf_rev_list_inventory_boards()
+RETURNS TABLE(board_id text) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.list_inventory_boards()
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_list_inventory_boards() FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_list_inventory_boards() OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_list_inventory_boards() TO authenticated;
 
 CREATE FUNCTION public.wf_rev_read_scope(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,protocol integer,mode text) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
@@ -1016,12 +1149,13 @@ GRANT EXECUTE ON FUNCTION public.wf_rev_apply_roadmap(text,uuid,text,text,text,b
 -- Remove platform-added default API privileges before commit.
 REVOKE ALL ON ALL TABLES IN SCHEMA wf_revision_private FROM PUBLIC,anon,authenticated,service_role;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA wf_revision_private FROM PUBLIC,anon,authenticated,service_role;
-GRANT EXECUTE ON FUNCTION wf_revision_private.enrolled(uuid,text) TO authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.enrolled(uuid,text),wf_revision_private.ordinary_retired(uuid,text) TO authenticated,service_role;
 REVOKE CREATE ON SCHEMA public,wf_revision_private FROM wf_revision_writer;
 DO $verify$
 BEGIN
  IF EXISTS(SELECT FROM wf_revision_private.enrollment) OR EXISTS(SELECT FROM wf_revision_private.inventory)
-    OR EXISTS(SELECT FROM wf_revision_private.receipts) OR EXISTS(SELECT FROM wf_revision_private.roadmap_requests) THEN
+    OR EXISTS(SELECT FROM wf_revision_private.receipts) OR EXISTS(SELECT FROM wf_revision_private.roadmap_requests)
+    OR EXISTS(SELECT FROM wf_revision_private.ordinary_boards) THEN
    RAISE EXCEPTION 'Initial installation must be empty';
  END IF;
  IF pg_has_role('authenticated','wf_revision_writer','MEMBER') OR pg_has_role('anon','wf_revision_writer','MEMBER')

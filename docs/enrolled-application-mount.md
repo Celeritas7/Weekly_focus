@@ -107,3 +107,39 @@ qualification remain unresolved. The disabled production path is unchanged
 in authorization policy. This is not a reason to enable the release switch,
 enroll any scope or change hosted permissions. No new hosting service or
 live SQL execution is authorized.
+
+
+## A2C — Candidate ordinary-board lifecycle
+
+The disabled-by-default candidate adds two authenticated RPCs,
+`wf_rev_ordinary_lifecycle` and `wf_rev_list_inventory_boards`, to the
+unqualified installation draft. Creation requires a fresh exact-owner
+ordinary disposition, an unused permitted name, and no retained local
+evidence. No raw inventory upsert is used as a fallback.
+
+The candidate's ordinary removal is **logical retirement, not physical
+deletion**. Only a board created by this lifecycle, still empty of inventory,
+entries, groups, history and known enrolled receipt/inbox evidence, is
+eligible. Existing ordinary boards are not automatically adopted.
+The inventory row and lifecycle identity remain; a retired scope is held
+and excluded from the candidate board list. Legacy writer fences reject
+subsequent changes to the retired scope. The original local cache and
+pending/recovery evidence are not cleared. Nonempty or uncertain scopes
+are held; the browser never retries an uncertain mutation automatically.
+
+The candidate's selected-board menu uses the exact RPC outcome before
+switching boards. No mutation is dispatched offline or over known local
+recovery evidence; the local writer is suspended during retirement and
+fresh admission is required after refusal. Disposable SQL and mounted
+browser tests cover creation, duplicate names, scope isolation, retained
+records and refused retirement. The ordinary lifecycle RPC requires
+READ COMMITTED and takes short-lived NOWAIT relation locks; broader hosted
+concurrency and administrator/other-transaction qualification is still
+required. This does not qualify existing populated-board deletion or
+complete cross-app retirement. Code and Command Centre transport
+admission, mixed-board ancillary editing, cross-app qualification and
+hosted recovery remain separate work.
+
+The release switch remains false and the installation fingerprint remains
+UNQUALIFIED. No production database, permissions, hosted service, or
+existing board data is changed by this repository preparation.
