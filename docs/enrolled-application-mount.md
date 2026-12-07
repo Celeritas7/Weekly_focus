@@ -435,3 +435,49 @@ deletion, migration of inline records and Tapal import compatibility
 remain pending, alongside Timeline and Inbox writers. No hosted
 installation, permissions, enrollment or production data are changed.
 Both UNQUALIFIED guards and the false production release switch remain.
+
+
+## A2C — Mixed-board Timeline and Inbox compatibility
+
+The candidate adds typed operations for appending a Timeline note or
+Inbox item, completing/reopening a Timeline note, assigning or clearing
+an Inbox day/place, and moving an Inbox item to Timeline. Existing
+reserved rows must be present and contain valid, distinct record
+identities. Missing or malformed documents are held, not replaced with
+empty lists. No automatic repair, bulk paste, deletion, or new reserved
+row initialization is introduced.
+
+Each operation uses the original board revision, actor, epoch and
+durable operation identity. Existing document extension fields and
+unaffected records are preserved. The Inbox-to-Timeline transfer
+removes exactly one source item and appends its destination note
+within the same database transaction. The destination ID is the
+original operation ID; replay cannot create a second note. The
+private receipt retains the original Inbox record, including its
+unknown fields and destination identity. Existing timestamps, days
+and places are preserved on unaffected records; a new undated note
+uses the server's Japan-time local timestamp.
+
+The durable ancillary projection contains only record IDs, document
+revisions and completion flags. A separate explicitly requested
+online projection returns note text and dates/places for display in
+memory, not in the durable snapshot. Explicitly entered new text or
+day/place changes are stored as typed pending intents until confirmed;
+existing note content is not copied into the new client queue when
+completing or moving a note. Details are cleared on refresh, offline
+transition, and scope disposal. Existing legacy recovery evidence
+remains unchanged.
+
+The exact candidate PostgreSQL tests cover appends, date validation,
+completion, atomic transfer and replay, retained source/sibling data,
+and account/scope isolation. Node and mounted Chromium tests cover
+strict projection validation, UI operations and synthetic interrupted
+transfer recovery. Hosted and physical-device acceptance remain
+unverified. Both UNQUALIFIED installation guards and the false
+production release switch remain unchanged.
+
+Full mixed-board Timeline/Inbox editing, including multi-line paste,
+deletion, missing-row initialization, and integrated original views,
+remains pending alongside broader Vault/Chats and offline editing.
+No hosted database operations, permissions, enrollment or activation
+are authorized by this change.
