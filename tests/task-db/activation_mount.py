@@ -342,21 +342,22 @@ def check_mounted_revision(connect,browser):
         assert (FIRST,"ordinary-new") in ordinary_created
         new_before=read_key(pc,new_cache)
         # Pending local evidence prevents a retirement dispatch.
-        new_queue="wf_outbox:"+FIRST+":ordinary-new"
-        pc.evaluate("k=>localStorage.setItem(k,JSON.stringify({pending:{keep:true}}))",new_queue)
-        # Use retained confirmation evidence rather than changing active
-        # outbox memory; the adapter must preserve it on refusal.
-        pc.evaluate("k=>localStorage.removeItem(k)",new_queue)
-        confirm_key="wf_task_confirmed:"+json.dumps([FIRST,"ordinary-new"],separators=(",",":"))
-        pc.evaluate("k=>localStorage.setItem(k,JSON.stringify({pending:{keep:true}}))",confirm_key)
+        # A retained week draft selection is not an active outbox item,
+        # but still constitutes evidence that must not be discarded.
+        confirm_key="wf_week_draft_selection:"+json.dumps([FIRST,"ordinary-new"],separators=(",",":"))
+        retained_selection='[[null,"@blank"]]'
+        pc.evaluate("([k,v])=>localStorage.setItem(k,v)",[confirm_key,retained_selection])
+        before_lifecycle=len([c for c in calls if c[1]=="ordinary_lifecycle"])
         pc.locator("#boardBtn").click()
         expect(pc.locator('[data-delboard="ordinary-new"]')).to_be_enabled()
         pc.once("dialog",lambda d:d.accept())
         pc.locator('[data-delboard="ordinary-new"]').click()
+        expect(pc.locator("#toast")).to_have_text("Board change held: local recovery evidence retained.")
         expect(pc.locator("#revisionMountHost")).to_have_count(0)
         expect(pc.locator("#cloudPill")).to_contain_text("Synced")
         assert (FIRST,"ordinary-new") not in ordinary_retired
-        assert read_key(pc,confirm_key)=='{"pending":{"keep":true}}'
+        assert len([c for c in calls if c[1]=="ordinary_lifecycle"])==before_lifecycle
+        assert read_key(pc,confirm_key)==retained_selection
         pc.evaluate("k=>localStorage.removeItem(k)",confirm_key)
         # Empty candidate-created board: logical retirement, no raw delete,
         # retained cache, and filtered board selection after confirmation.
@@ -367,7 +368,10 @@ def check_mounted_revision(connect,browser):
         expect(pc.locator("#boardName")).to_have_text(BOARD)
         status(pc,"Synced · board revision 10")
         assert (FIRST,"ordinary-new") in ordinary_retired
-        assert read_key(pc,new_cache)==new_before
+        # Retaining the local snapshot can refresh its timestamp.
+        retained_cache=json.loads(read_key(pc,new_cache))
+        original_cache=json.loads(new_before)
+        assert {k:v for k,v in retained_cache.items() if k!="at"}=={k:v for k,v in original_cache.items() if k!="at"}
         pc.locator("#boardBtn").click()
         expect(pc.locator('[data-board="ordinary-board"]')).to_be_visible()
         expect(pc.locator('[data-board="ordinary-new"]')).to_have_count(0)
