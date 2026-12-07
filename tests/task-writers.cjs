@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the thirteen namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the fifteen namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,13);assert.equal(client.from,undefined);
+  assert.equal(calls.length,15);assert.equal(client.from,undefined);
 });
 
 
@@ -471,4 +471,33 @@ test("mixed nested and recurring commands reuse the exact task engine and origin
     assert.equal(validMixedIntent(intent),false);
     assert.equal(mixedDispatchEligible(done,5,intent,engine),false);
   }
+});
+
+
+test("mixed ancillary rename contract retains exact scope, name-only grammar and unique identities",async()=>{
+  const {validateAncillaryRows,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const record={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:5,payload:{
+    goals:[{id:"g1",name:"Goal one"},{id:"g2",name:"Goal two"}],groups:[{id:"f1",name:"Focus one"}]}};
+  const row=validateAncillaryRows([record],scope);
+  assert.deepEqual(row,{item:"__ancillary",revision:5,payload:record.payload});
+  const rename={kind:"rename_goal",id:"g1",name:"New goal"};
+  assert.equal(eligibleAncillaryChange(row,rename),true);
+  assert.equal(eligibleAncillaryChange(row,{kind:"rename_group",id:"f1",name:"New focus"}),true);
+  for(const bad of [{...rename,kind:"delete_goal"},{...rename,name:""},{...rename,name:" name"},
+    {...rename,name:"a".repeat(81)},{...rename,name:"bad\nname"},{...rename,links:[]},{...rename,ord:0},
+    {...rename,kind:"rename_group",focus:true}]){
+    assert.equal(validAncillaryChange(bad),false);
+    assert.equal(eligibleAncillaryChange(row,bad),false);
+  }
+  for(const blocked of [{...rename,name:"goal TWO"},{...rename,id:"missing"},{...rename,name:"Goal one"}])
+    assert.equal(eligibleAncillaryChange(row,blocked),false);
+  const invalidGoals=validateAncillaryRows([{...record,payload:{...record.payload,goals:null}}],scope);
+  assert.equal(eligibleAncillaryChange(invalidGoals,rename),false);
+  assert.equal(eligibleAncillaryChange(invalidGoals,{kind:"rename_group",id:"f1",name:"New group"}),true);
+  for(const rows of [[],[record,record],[{...record,owner_id:OTHER}],[{...record,epoch:OTHER}],
+    [{...record,board_id:"another"}],[{...record,revision:0}],
+    [{...record,payload:{...record.payload,goals:[record.payload.goals[0],record.payload.goals[0]]}}],
+    [{...record,payload:{...record.payload,groups:[{id:"f1",name:"Group",note:"unqualified"}]}}]])
+    assert.throws(()=>validateAncillaryRows(rows,scope),/Ancillary projection needs review/);
 });
