@@ -285,3 +285,36 @@ offline mixed edits, automatic mixed weekly rollover, Code sharing and
 trusted CC qualification remain pending. Both UNQUALIFIED guards and
 the disabled production revision switch remain unchanged. No hosted SQL,
 permissions, enrollment or production records are changed.
+
+
+## A2C — Mixed-board existing goal and focus-group names
+
+The candidate adds two namespaced endpoints for a narrow ancillary
+projection and typed rename command. Only existing, independently admitted
+mixed scopes may use them. The projection contains stable goal/group IDs
+and names, not goal links, notes or other ancillary payloads. Malformed
+goal metadata is held rather than converted.
+
+The command uses the existing owner, board, epoch, board revision,
+maintenance/advisory lock and durable receipt model. Goal renames change
+one existing name in the original board document; the fence requires the
+same ordered goal identities and all other fields. Focus-group renames
+change only the name and update timestamp on the original group row. The
+candidate adds a scoped writer policy and column-limited group update
+grant, not a new browser role or general group writer. Group creation,
+membership changes, archive, removal and whole-document edits remain held.
+Goal links, references, target order, group membership, notes, focus,
+archive state, and unrelated records remain intact.
+
+The mounted mixed pane uses the shared single-operation revision queue.
+A stale operation is never rebased automatically; lost acknowledgments
+are recovered with the original operation ID, base and intent. Exact
+PostgreSQL assertions exercise existing rows and retention, while Chromium
+uses a synthetic ancillary transport in the mounted Auth fixture.
+No full metadata UI or hosted acceptance is claimed. Offline mixed editing,
+remaining ancillary writers, sharing, trusted CC and recovery/retirement
+remain separate gates.
+
+Both UNQUALIFIED installation guards and the false release switch stay
+unchanged. No hosted permissions, data, enrollment or activation are
+authorized by this PR.
