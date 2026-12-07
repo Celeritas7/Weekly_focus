@@ -317,5 +317,19 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();
 
-  window.WF_CC_SYNC = { now: sync };               // console/manual hook
+  // Explicit read-only scope diagnosis. Automatic browser sync remains
+  // held in the candidate: even an ordinary scope is not permission to
+  // mutate the shared Command Centre singleton, settings or alerts.
+  async function reviewScope() {
+    if(window.__wfRevisionMode!==true)return {status:"legacy",board:board,reason:"candidate-disabled"};
+    if(!window.__wfAncillary||typeof window.__wfAncillary.reviewCC!=="function")
+      return {status:"review",board:board,scopeMode:"held",reason:"scope-unavailable"};
+    try {
+      var result=await window.__wfAncillary.reviewCC();
+      if(!result||result.board!==board||result.status!=="review")
+        return {status:"review",board:board,scopeMode:"held",reason:"scope-mismatch"};
+      return result;
+    }catch(e){return {status:"review",board:board,scopeMode:"held",reason:"scope-unavailable"};}
+  }
+  window.WF_CC_SYNC = { now: sync, reviewScope: reviewScope };
 })();
