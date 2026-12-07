@@ -22,7 +22,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({rpc(name,args){
@@ -330,9 +330,31 @@ const ANCILLARY="__ancillary";
 const safeGoalUrl=url=>typeof url==="string"&&url.length<=2048&&
   /^https?:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?(?:[/?#][^\s\u0000-\u001f\u007f-\u009f]*)?$/.test(url)&&!url.includes("\\");
 const recordKey=id=>typeof id==="string"&&Array.from(id).length<=256&&/^(__v|__c):[^\u0000-\u001f\u007f-\u009f]+$/.test(id);
+const specialId=id=>typeof id==="string"&&id.trim().length>0&&Array.from(id).length<=256&&!/[\u0000-\u001f\u007f-\u009f]/.test(id);
+const validDay=day=>{
+  if(day==="")return true;
+  if(typeof day!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(day)||day.startsWith("0000"))return false;
+  const date=new Date(day+"T00:00:00Z");
+  return Number.isFinite(date.getTime())&&date.toISOString().slice(0,10)===day;
+};
+const specialKinds=["append_timeline","append_inbox","set_timeline_done","set_inbox_day","set_inbox_loc","move_inbox_to_timeline"];
+const timelineKind=k=>["append_timeline","set_timeline_done"].includes(k);
 export function validAncillaryChange(change){
   if(!object(change)||!text(change.id))return false;
   const keys=Object.keys(change).sort().join(",");
+  if(specialKinds.includes(change.kind)){
+    if(!specialId(change.id))return false;
+    switch(change.kind){
+      case "append_timeline":case "append_inbox":
+        return keys==="id,kind,text"&&uuid(change.id)&&typeof change.text==="string"&&change.text.trim()===change.text&&
+          Array.from(change.text).length>0&&Array.from(change.text).length<=4000;
+      case "set_timeline_done":return keys==="id,kind,on"&&typeof change.on==="boolean";
+      case "set_inbox_day":return keys==="day,id,kind"&&validDay(change.day);
+      case "set_inbox_loc":return keys==="id,kind,loc"&&typeof change.loc==="string"&&change.loc.trim()===change.loc&&
+        Array.from(change.loc).length<=120&&!/[\u0000-\u001f\u007f-\u009f]/.test(change.loc);
+      case "move_inbox_to_timeline":return keys==="id,kind";
+    }
+  }
   if(change.kind==="restore_record")return keys==="id,kind"&&recordKey(change.id);
   if(change.kind==="set_chat_star")return keys==="id,kind,on"&&recordKey(change.id)&&change.id.startsWith("__c:")&&typeof change.on==="boolean";
   if(change.kind==="set_lead")return keys==="id,item,kind"&&
@@ -374,6 +396,36 @@ export function validateRecordLabels(rows,{owner,board,epoch},ancillary){
     throw Error("Record labels could not be verified");
   return new Map(row.payload.map(x=>[x.id,x.label]));
 }
+export function validSpecialState(p){
+  return object(p)&&Object.keys(p).sort().join(",")==="inbox,timeline"&&
+    ["timeline","inbox"].every(k=>{
+      const v=p[k];
+      return v===null||object(v)&&Object.keys(v).sort().join(",")==="items,revision"&&
+        version(v.revision)&&v.revision>0&&Array.isArray(v.items)&&v.items.every(x=>object(x)&&
+          specialId(x.id)&&Object.keys(x).sort().join(",")===(k==="timeline"?"done,id":"id")&&
+          (k==="inbox"||typeof x.done==="boolean"))&&new Set(v.items.map(x=>x.id)).size===v.items.length;
+    });
+}
+// Existing note text, dates and places are kept in memory, not inserted
+// into the durable projection. Explicitly typed new edits use the queue.
+export function validateSpecialDetails(rows,{owner,board,epoch},ancillary){
+  const row=Array.isArray(rows)&&rows.length===1?rows[0]:null;
+  const state=ancillary?.payload?.specialState;
+  if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||
+     row.revision!==ancillary?.revision||!validSpecialState(state)||!object(row.payload)||
+     Object.keys(row.payload).sort().join(",")!=="inbox,timeline")
+    throw Error("Timeline/Inbox details could not be verified");
+  for(const k of ["timeline","inbox"]){
+    const v=row.payload[k],expected=state[k];
+    if(expected===null){if(v!==null)throw Error("Timeline/Inbox details could not be verified");continue;}
+    if(!Array.isArray(v)||v.length!==expected.items.length||v.some((x,i)=>!object(x)||
+      x.id!==expected.items[i].id||typeof x.text!=="string"||typeof x.loc!=="string"||
+      (k==="timeline"?Object.keys(x).sort().join(",")!=="done,id,loc,text,ts"||typeof x.ts!=="string"||x.done!==expected.items[i].done:
+        Object.keys(x).sort().join(",")!=="day,id,loc,text"||typeof x.day!=="string")))
+      throw Error("Timeline/Inbox details could not be verified");
+  }
+  return copy(row.payload);
+}
 export function validateAncillaryRows(rows,{owner,board,epoch}){
   const row=Array.isArray(rows)&&rows.length===1?rows[0]:null;
   const list=items=>Array.isArray(items)&&items.every(x=>object(x)&&Object.keys(x).sort().join(",")==="id,name"&&text(x.id)&&text(x.name))&&
@@ -384,8 +436,8 @@ export function validateAncillaryRows(rows,{owner,board,epoch}){
     new Set(values.map(l=>l.id)).size===values.length;
   if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||
      !version(row.revision)||row.revision<1||!object(row.payload)||
-     Object.keys(row.payload).sort().join(",")!=="archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady"||
-     !validRecordState(row.payload.recordState)||
+     Object.keys(row.payload).sort().join(",")!=="archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady,specialState"||
+     !validRecordState(row.payload.recordState)||!validSpecialState(row.payload.specialState)||
      !(row.payload.goals===null||list(row.payload.goals))||!list(row.payload.groups)||
      !ids(row.payload.liveGroups)||row.payload.liveGroups.some(id=>!row.payload.groups.some(g=>g.id===id))||
      !ids(row.payload.archiveReady)||row.payload.archiveReady.some(id=>!row.payload.liveGroups.includes(id))||
@@ -403,6 +455,17 @@ export function validateAncillaryRows(rows,{owner,board,epoch}){
 export function eligibleAncillaryChange(row,change){
   if(!validAncillaryChange(change)||!row||row.revision>=Number.MAX_SAFE_INTEGER)return false;
   const p=row.payload;
+  if(specialKinds.includes(change.kind)){
+    const list=p?.specialState?.[timelineKind(change.kind)?"timeline":"inbox"];
+    if(!list||list.revision>=Number.MAX_SAFE_INTEGER)return false;
+    const row=list.items.find(x=>x.id===change.id);
+    if(change.kind.startsWith("append_"))return !row;
+    if(!row)return false;
+    if(change.kind==="set_timeline_done")return row.done!==change.on;
+    if(change.kind==="move_inbox_to_timeline")return !!p.specialState.timeline&&p.specialState.timeline.revision<Number.MAX_SAFE_INTEGER;
+    // The server compares the actual existing day/place, not cached details.
+    return true;
+  }
   if(["restore_record","set_chat_star"].includes(change.kind)){
     const record=p?.recordState?.records.find(x=>x.id===change.id);
     return !!record&&record.revision<Number.MAX_SAFE_INTEGER&&
@@ -442,7 +505,7 @@ export function eligibleAncillaryChange(row,change){
 export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
     throw Error("Verified mixed-board scope required");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,specialDetails=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -468,13 +531,14 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // the same revision accept expansion only if both original lists match.
     // Preserve that original snapshot until a newer observed revision.
     const keys=old&&object(old.payload)?Object.keys(old.payload).sort().join(","):"";
-    const oldProjection=old&&["goals,groups","assignments,goals,groups,liveGroups","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,restoreReady"].includes(keys)&&
+    const oldProjection=old&&["goals,groups","assignments,goals,groups,liveGroups","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,restoreReady","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady"].includes(keys)&&
       canonical(old.payload)===canonical(Object.fromEntries(Object.keys(old.payload).map(k=>[k,observed.payload[k]])));
     if(old&&(old.revision>observed.revision||old.revision===observed.revision&&
        !oldProjection&&canonical(old.payload)!==canonical(observed.payload)))
       throw Error("Ancillary observation differs; retained work kept");
     await queue.observe(ANCILLARY,observed.revision,observed.payload);guard();
     if(recordLabels&&recordLabels.revision!==observed.revision)recordLabels=null;
+    if(specialDetails&&specialDetails.revision!==observed.revision)specialDetails=null;
     ancillary=observed;return observed;
   }
   const isAncillaryOp=o=>object(o)&&!o.batch&&o.item===ANCILLARY&&uuid(o.id)&&
@@ -539,7 +603,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";recordLabels=null;paint();
+    busy=true;error="";recordLabels=null;specialDetails=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
@@ -575,6 +639,16 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   const list=add("div","","mixed-completion-projects");
   const metadata=add("div","","mixed-ancillary");
   const recordsPanel=add("div","","mixed-records");
+  const specialPanel=add("div","","mixed-special");
+  function revealSpecial(){
+    if(!ready())return;
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary)throw Error("Timeline/Inbox review is held");
+      await admitMixed();
+      const details=validateSpecialDetails(await scopedRead(scope,"read_special_details",{p_board:board}),scope,ancillary);
+      guard();specialDetails={revision:ancillary.revision,details};
+    });
+  }
   function revealRecords(){
     if(!ready())return;
     run(async()=>{
@@ -631,8 +705,49 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     keep.disabled=busy||!online()||!!error||!handoffState.clear;
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
-    list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();
-    if(!online()||busy||error)recordLabels=null;
+    list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();
+    if(!online()||busy||error){recordLabels=null;specialDetails=null;}
+    if(ancillary){
+      const heading=document.createElement("strong");heading.textContent="Timeline and Inbox";specialPanel.append(heading);
+      const state=ancillary.payload.specialState;
+      taskControl(specialPanel,"Load Timeline and Inbox",ready()&&!!(state.timeline||state.inbox),revealSpecial);
+      for(const k of ["timeline","inbox"]){
+        const label=k==="timeline"?"Timeline":"Inbox",list=state[k];
+        const title=document.createElement("p");title.textContent=label+": "+(list?list.items.length+" records":"missing or malformed row — held");
+        specialPanel.append(title);
+        if(!list)continue;
+        taskControl(specialPanel,"Add "+(k==="timeline"?"Timeline note":"Inbox item"),
+          ready()&&list.revision<Number.MAX_SAFE_INTEGER,()=>{
+            const text=prompt(k==="timeline"?"Timeline note:":"Inbox item:")?.trim();
+            if(!text)return;
+            const change={kind:k==="timeline"?"append_timeline":"append_inbox",id:crypto.randomUUID(),text};
+            if(!validAncillaryChange(change)){alert("Enter text of at most 4000 characters.");return;}
+            submitAncillary(ancillary,change);
+          });
+        if(!specialDetails||specialDetails.revision!==ancillary.revision)continue;
+        for(const x of specialDetails.details[k]){
+          const line=document.createElement("div"),desc=document.createElement("span");
+          desc.textContent=x.text+(x.loc?" · "+x.loc:"")+(k==="timeline"?" · "+x.ts+(x.done?" · done":""):x.day?" · "+x.day:"");line.append(desc);
+          const change=k==="timeline"?{kind:"set_timeline_done",id:x.id,on:!x.done}:{kind:"move_inbox_to_timeline",id:x.id};
+          taskControl(line,k==="timeline"?(x.done?"Reopen note: ":"Complete note: ")+x.text:"Move to Timeline: "+x.text,
+            ready()&&eligibleAncillaryChange(ancillary,change),()=>{
+              if(k==="timeline"||confirm("Move this Inbox item to Timeline? Its original record is retained in recovery history."))submitAncillary(ancillary,change);
+            });
+          if(k==="inbox"){
+            for(const field of ["day","loc"]){
+              taskControl(line,(field==="day"?"Set day: ":"Set place: ")+x.text,ready()&&list.revision<Number.MAX_SAFE_INTEGER,()=>{
+                const value=prompt(field==="day"?"Day (YYYY-MM-DD, blank clears):":"Place (blank clears):",x[field]);
+                if(value===null||value.trim()===x[field])return;
+                const edit={kind:field==="day"?"set_inbox_day":"set_inbox_loc",id:x.id,[field]:value.trim()};
+                if(!validAncillaryChange(edit)){alert("Invalid day or place.");return;}
+                submitAncillary(ancillary,edit);
+              });
+            }
+          }
+          specialPanel.append(line);
+        }
+      }
+    }
     if(ancillary){
       const recordHeading=document.createElement("strong");recordHeading.textContent="Vault and Chats record recovery";recordsPanel.append(recordHeading);
       const state=ancillary.payload.recordState;
@@ -886,11 +1001,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){recordLabels=null;if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;specialDetails=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;recordLabels=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;specialDetails=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,
