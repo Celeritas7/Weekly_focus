@@ -50,7 +50,11 @@ def check_mounted_revision(connect,browser):
                        "recordState":{"held":1,"records":[
                          {"id":"__c:star","revision":1,"trashed":False,"starred":False},
                          {"id":"__v:restore","revision":1,"trashed":True,"starred":None}]},
-                       "assignments":[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}]}
+                       "assignments":[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}],
+                       "specialState":{"timeline":{"revision":1,"items":[{"id":"note-old","done":False}]},
+                                       "inbox":{"revision":1,"items":[{"id":"inbox-old"}]}}}
+    special_details={"timeline":[{"id":"note-old","text":"SYNTHETIC Timeline note","ts":"2026-12-07T10:00","loc":"Home","done":False}],
+                     "inbox":[{"id":"inbox-old","text":"SYNTHETIC Inbox item","day":"","loc":""}]}
     ancillary_receipts={}
     ancillary_drop_reply=set()
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
@@ -199,10 +203,13 @@ def check_mounted_revision(connect,browser):
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
-                if name in ("read_ancillary","change_ancillary","read_record_labels"):
+                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details"):
                     assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
                     current=v+len(ancillary_receipts)
+                    if name=="read_special_details":
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
+                                             payload=json.loads(json.dumps(special_details)))],"error":None}
                     if name=="read_record_labels":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
                           payload=[{"id":"__c:star","label":"SYNTHETIC Chat label"},{"id":"__v:restore","label":"SYNTHETIC Vault label"}])],"error":None}
@@ -224,7 +231,31 @@ def check_mounted_revision(connect,browser):
                     c=args["p_change"]
                     category="goals" if c["kind"].endswith("_goal") else "groups"
                     records=ancillary_records[category]
-                    if c["kind"] in ("restore_record","set_chat_star"):
+                    if c["kind"] in ("append_timeline","append_inbox","set_timeline_done","set_inbox_day","set_inbox_loc","move_inbox_to_timeline"):
+                        k="timeline" if c["kind"] in ("append_timeline","set_timeline_done") else "inbox"
+                        state=ancillary_records["specialState"][k]
+                        details=special_details[k]
+                        if c["kind"].startswith("append_"):
+                            assert set(c)=={"kind","id","text"} and not any(x["id"]==c["id"] for x in details)
+                            item={"id":c["id"],"text":c["text"],"loc":""}
+                            if k=="timeline": item.update(ts="2026-12-07T12:00",done=False)
+                            else: item["day"]=""
+                            details.append(item)
+                        else:
+                            item=next(x for x in details if x["id"]==c["id"])
+                            if c["kind"]=="set_timeline_done": item["done"]=c["on"]
+                            elif c["kind"]=="set_inbox_day": item["day"]=c["day"]
+                            elif c["kind"]=="set_inbox_loc": item["loc"]=c["loc"]
+                            else:
+                                assert c["kind"]=="move_inbox_to_timeline" and set(c)=={"kind","id"}
+                                details.remove(item)
+                                special_details["timeline"].append({"id":op,"text":item["text"],"ts":item["day"] or "2026-12-07T12:00","loc":item["loc"],"done":False})
+                                t=ancillary_records["specialState"]["timeline"]
+                                t["revision"]+=1
+                                t["items"]=[dict(id=x["id"],done=x["done"]) for x in special_details["timeline"]]
+                        state["revision"]+=1
+                        state["items"]=[dict(id=x["id"],done=x["done"]) if k=="timeline" else dict(id=x["id"]) for x in details]
+                    elif c["kind"] in ("restore_record","set_chat_star"):
                         record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==c["id"])
                         if c["kind"]=="restore_record":
                             assert set(c)=={"kind","id"} and record["trashed"]
@@ -839,6 +870,58 @@ def check_mounted_revision(connect,browser):
         assert len(ancillary_receipts)==18 and len([c for c in calls if c[1]=="change_ancillary"])==22
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         assert saved(board=MIXED)==final and saved()==old_revision
+        special_panel=pc.locator("#mixed-special")
+        def load_special():
+            click(pc,"Load Timeline and Inbox")
+            status(pc,"Mixed checklist ready · other records retained")
+        assert not any(c[1]=="read_special_details" for c in calls)
+        load_special()
+        expect(special_panel.get_by_role("button",name="Complete note: SYNTHETIC Timeline note",exact=True)).to_be_enabled()
+        assert "SYNTHETIC Timeline note" not in pc.evaluate("JSON.stringify(localStorage)")
+        assert "SYNTHETIC Inbox item" not in pc.evaluate("JSON.stringify(localStorage)")
+        click(pc,"Complete note: SYNTHETIC Timeline note")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_special()
+        click(pc,"Reopen note: SYNTHETIC Timeline note")
+        status(pc,"Mixed checklist ready · other records retained")
+        pc.once("dialog",lambda d:d.accept("New browser timeline note"))
+        click(pc,"Add Timeline note")
+        status(pc,"Mixed checklist ready · other records retained")
+        pc.once("dialog",lambda d:d.accept("New browser inbox item"))
+        click(pc,"Add Inbox item")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_special()
+        pc.once("dialog",lambda d:d.accept("2026-12-09"))
+        click(pc,"Set day: SYNTHETIC Inbox item")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_special()
+        pc.once("dialog",lambda d:d.accept("Office"))
+        click(pc,"Set place: SYNTHETIC Inbox item")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_special()
+        ancillary_drop_reply.add("move_inbox_to_timeline")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Move to Timeline: SYNTHETIC Inbox item")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending_move=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending_move)==1 and pending_move[0]["intent"]==dict(field="ancillary",change=dict(kind="move_inbox_to_timeline",id="inbox-old"))
+        original_move=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_move
+        assert special_details["timeline"][-1]==dict(id=original_move[2]["p_operation"],text="SYNTHETIC Inbox item",ts="2026-12-09",loc="Office",done=False)
+        assert len(special_details["timeline"])==3 and len(special_details["inbox"])==1
+        assert len(ancillary_receipts)==25 and len([c for c in calls if c[1]=="change_ancillary"])==30
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert saved(board=MIXED)==final and saved()==old_revision
+        load_special()
+        expect(special_panel.get_by_role("button",name="Complete note: SYNTHETIC Inbox item",exact=True)).to_be_enabled()
+        assert "SYNTHETIC Inbox item" not in pc.evaluate("JSON.stringify(localStorage)")
+        desktop.set_offline(True)
+        expect(special_panel.get_by_text("SYNTHETIC Inbox item",exact=False)).to_have_count(0)
+        expect(special_panel.get_by_role("button",name="Load Timeline and Inbox",exact=True)).to_be_disabled()
+        desktop.set_offline(False)
+        status(pc,"Mixed checklist ready · other records retained")
         click(pc,"Load record labels")
         status(pc,"Mixed checklist ready · other records retained")
         expect(records_panel.get_by_role("button",name="Star chat: SYNTHETIC Chat label",exact=True)).to_be_enabled()
