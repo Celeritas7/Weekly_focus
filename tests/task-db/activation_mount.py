@@ -62,6 +62,7 @@ def check_mounted_revision(connect,browser):
                     "__v:address":{"title":"SYNTHETIC Japan address","folder":"","addr_last":"SYNTHETIC Original surname",
                                    "addr_postal_code":"100-0000","addr_last_kana":"","addr_name":"SYNTHETIC Old name"}}
     record_order={"chat":["star"],"vault":["address","restore"]}
+    address_shapes={"__v:address":"JP"}
     custom_folders=["SYNTHETIC Existing folder"]
     folder_hues={"synthetic existing folder":"45"}
     ancillary_receipts={}
@@ -231,7 +232,7 @@ def check_mounted_revision(connect,browser):
                         record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==key)
                         assert not record["trashed"]
                         detail=dict(id=key,revision=record["revision"],fields=dict(record_editors[key]))
-                        if key=="__v:address": detail["addressShape"]="JP"
+                        if key in address_shapes: detail["addressShape"]=address_shapes[key]
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=detail)],"error":None}
                     if name=="read_record_labels":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
@@ -308,6 +309,14 @@ def check_mounted_revision(connect,browser):
                         elif c["category"]=="prompt":
                             assert set(c)=={"kind","id","category","title","folder","note","tool","body"}
                             entry.update(note=c["note"],body=c["body"])
+                        elif c["category"]=="addr":
+                            assert set(c)=={"kind","id","category","title","folder","country","address"}
+                            expected={"JP":{"last","first","last_kana","first_kana","postal_code","prefecture","city","street","building","romaji","ph","note"},
+                                      "IN":{"name","house","street","city","district","state","pin","ph","note"}}
+                            assert c["country"] in expected and set(c["address"])==expected[c["country"]]
+                            assert all(isinstance(v,str) for v in c["address"].values())
+                            entry.update({"addr_"+k:v for k,v in c["address"].items()})
+                            address_shapes[c["id"]]=c["country"]
                         else:
                             assert set(c)=={"kind","id","category","title","folder","note","url"}
                             entry.update(note=c["note"],url=c["url"])
@@ -1227,6 +1236,69 @@ def check_mounted_revision(connect,browser):
         expect(pc.get_by_label("Record postal code (郵便番号)",exact=True)).to_have_count(0)
         desktop.set_offline(False)
         status(pc,"Mixed checklist ready · other records retained")
+        # Create both original structured address templates through the
+        # mounted editor. Reject missing country and malformed postal code.
+        old_order=record_order["vault"][:]
+        old_editors=json.loads(json.dumps(record_editors))
+        click(pc,"New Vault record")
+        pc.get_by_label("New record category",exact=True).select_option("addr")
+        pc.get_by_label("New record title",exact=True).fill("ＳＹＮＴＨＥＴＩＣ New Japan address")
+        count_before=len([c for c in calls if c[1]=="change_ancillary"])
+        click(pc,"Create record")
+        expect(pc.get_by_text("Choose Japan or India, enter a title",exact=False)).to_be_visible()
+        assert len([c for c in calls if c[1]=="change_ancillary"])==count_before
+        pc.get_by_label("New record country",exact=True).select_option("JP")
+        expect(pc.get_by_label("New record PIN code",exact=True)).to_be_hidden()
+        expect(pc.get_by_label("New record name (one box)",exact=True)).to_be_hidden()
+        pc.get_by_label("New record surname (姓)",exact=True).fill("ＳＹＮＴＨＥＴＩＣ SURNAME")
+        pc.get_by_label("New record surname kana (セイ)",exact=True).fill("やまだ")
+        pc.get_by_label("New record postal code (郵便番号)",exact=True).fill("123")
+        click(pc,"Create record")
+        expect(pc.get_by_text("Choose Japan or India, enter a title",exact=False)).to_be_visible()
+        assert len([c for c in calls if c[1]=="change_ancillary"])==count_before
+        pc.get_by_label("New record postal code (郵便番号)",exact=True).fill("〒１２３４５６７")
+        ancillary_drop_reply.add("create_vault")
+        click(pc,"Create record")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending)==1
+        jp_new=pending[0]["intent"]["change"]
+        assert jp_new["country"]=="JP" and jp_new["category"]=="addr" and jp_new["title"]=="SYNTHETIC New Japan address"
+        assert jp_new["address"]["last"]=="SYNTHETIC SURNAME" and jp_new["address"]["last_kana"]=="ヤマダ"
+        assert jp_new["address"]["postal_code"]=="123-4567" and "name" not in jp_new["address"] and "pin" not in jp_new["address"]
+        original_request=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_request
+        assert record_order["vault"]==old_order+[jp_new["id"][4:]]
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert "SYNTHETIC SURNAME" not in pc.evaluate("JSON.stringify(localStorage)")
+        click(pc,"New Vault record")
+        pc.get_by_label("New record category",exact=True).select_option("addr")
+        pc.get_by_label("New record country",exact=True).select_option("JP")
+        pc.get_by_label("New record surname (姓)",exact=True).fill("Hidden Japan field")
+        pc.get_by_label("New record country",exact=True).select_option("IN")
+        expect(pc.get_by_label("New record postal code (郵便番号)",exact=True)).to_be_hidden()
+        pc.get_by_label("New record title",exact=True).fill("SYNTHETIC New India address")
+        pc.get_by_label("New record name (one box)",exact=True).fill("Fixture")
+        pc.get_by_label("New record house / flat / building",exact=True).fill("ＳＹＮＴＨＥＴＩＣ HOUSE")
+        pc.get_by_label("New record PIN code",exact=True).fill("１２３４５６")
+        click(pc,"Create record")
+        status(pc,"Mixed checklist ready · other records retained")
+        in_new=[c for c in calls if c[1]=="change_ancillary"][-1][2]["p_change"]
+        assert in_new["country"]=="IN" and in_new["address"]["pin"]=="123456" and in_new["address"]["house"]=="SYNTHETIC HOUSE"
+        assert "last" not in in_new["address"] and "postal_code" not in in_new["address"]
+        assert record_order["vault"]==old_order+[jp_new["id"][4:],in_new["id"][4:]]
+        assert {k:record_editors[k] for k in old_editors}==old_editors
+        assert "SYNTHETIC HOUSE" not in pc.evaluate("JSON.stringify(localStorage)")
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Edit record: SYNTHETIC New India address")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(pc.get_by_text("Address format: India.",exact=False)).to_be_visible()
+        expect(pc.get_by_label("Record PIN code",exact=True)).to_have_value("123456")
+        expect(pc.get_by_label("Record postal code (郵便番号)",exact=True)).to_have_count(0)
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")

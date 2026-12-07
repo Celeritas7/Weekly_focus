@@ -375,12 +375,24 @@ const newRecordKinds=["create_chat","create_vault"];
 const recordLayoutKinds=["create_record_folder","set_record_folder_hue","swap_records"];
 const recordFolderNameOk=v=>recordValueOk("folder",v)&&v!==""&&!v.startsWith("@")&&
   !["__proto__","constructor","prototype","__definegetter__","__definesetter__","__lookupgetter__","__lookupsetter__"].includes(v.toLowerCase());
-const vaultRecordCategories=Object.freeze({link:"Links",implink:"Important links",vchat:"Chats in Vault",prompt:"Prompts"});
+const vaultRecordCategories=Object.freeze({link:"Links",implink:"Important links",vchat:"Chats in Vault",prompt:"Prompts",addr:"Addresses"});
+const newAddressCountries=Object.freeze({"":"Choose country",JP:"Japan (日本)",IN:"India"});
+const newAddressFields=country=>["JP","IN"].includes(country)?
+  addressFields[country].filter(field=>country!=="JP"||field!=="addr_name"):[];
+function validNewAddress(change,keys){
+  if(keys!=="address,category,country,folder,id,kind,title"||!["JP","IN"].includes(change.country)||
+     change.title!==change.title.normalize("NFKC")||!object(change.address))return false;
+  const fields=newAddressFields(change.country);
+  return Object.keys(change.address).sort().join(",")===fields.map(field=>field.slice(5)).sort().join(",")&&
+    fields.every(field=>recordAddressValueOk(field,change.address[field.slice(5)]));
+}
 const promptTools=["Claude Chat","Claude Code","Other"];
 function validNewRecord(change,keys){
   if(!recordKey(change.id)||!uuid(change.id.slice(4))||!recordValueOk("title",change.title)||!recordValueOk("folder",change.folder))return false;
   if(change.kind==="create_chat")return change.id.startsWith("__c:")&&keys==="folder,id,kind,title,url"&&recordValueOk("url",change.url);
-  if(!change.id.startsWith("__v:")||!Object.hasOwn(vaultRecordCategories,change.category)||!recordValueOk("note",change.note))return false;
+  if(!change.id.startsWith("__v:")||!Object.hasOwn(vaultRecordCategories,change.category))return false;
+  if(change.category==="addr")return validNewAddress(change,keys);
+  if(!recordValueOk("note",change.note))return false;
   if(change.category==="prompt")return keys==="body,category,folder,id,kind,note,title,tool"&&promptTools.includes(change.tool)&&recordValueOk("body",change.body);
   return keys==="category,folder,id,kind,note,title,url"&&recordValueOk("url",change.url);
 }
@@ -872,7 +884,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(!ready())return;
     parent.replaceChildren();
     const heading=document.createElement("strong");heading.textContent=kind==="create_chat"?"New Chat":"New Vault record";parent.append(heading);
-    const warning=document.createElement("p");warning.textContent="Only ordinary links and prompts are supported here. Do not enter passwords, keys or private credentials. Submitted drafts are kept on this device until resolved.";parent.append(warning);
+    const warning=document.createElement("p");warning.textContent="Ordinary links, prompts and structured addresses are supported. Do not enter passwords, keys or private credentials. Submitted drafts, including address details, are kept on this device until resolved. Use a trusted device.";parent.append(warning);
     function control(name,choices=null,multiline=false){
       const label=document.createElement("label"),input=document.createElement(choices?"select":multiline?"textarea":"input");
       label.style.display="block";label.textContent="New record "+name+" ";input.setAttribute("aria-label","New record "+name);
@@ -888,23 +900,45 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     const tool=category?control("tool",Object.fromEntries(promptTools.map(t=>[t,t]))):null;
     const body=category?control("prompt",null,true):null;
     const note=category?control("notes",null,true):null;
+    const country=category?control("country",newAddressCountries):null;
+    const addressControls=category?Object.fromEntries(
+      [...new Set([...newAddressFields("JP"),...newAddressFields("IN")])].map(field=>
+        [field,control(addressNames[field],null,addressMultiline(field))])):{};
     if(category){
       const display=()=>{
-        const prompt=category.input.value==="prompt";
-        url.label.style.display=prompt?"none":"block";
+        const prompt=category.input.value==="prompt",address=category.input.value==="addr";
+        url.label.style.display=prompt||address?"none":"block";
         tool.label.style.display=body.label.style.display=prompt?"block":"none";
+        note.label.style.display=address?"none":"block";
+        country.label.style.display=address?"block":"none";
+        const shown=address?newAddressFields(country.input.value):[];
+        for(const [field,entry] of Object.entries(addressControls))
+          entry.label.style.display=shown.includes(field)?"block":"none";
       };
-      category.input.onchange=display;display();
+      category.input.onchange=country.input.onchange=display;display();
     }
     const message=document.createElement("p");message.setAttribute("role","status");parent.append(message);
     taskControl(parent,"Create record",true,()=>{
       const change={kind,id:(kind==="create_chat"?"__c:":"__v:")+crypto.randomUUID(),title:title.input.value.trim(),folder:folder.input.value.trim()};
       if(category){
-        change.category=category.input.value;change.note=note.input.value;
-        if(change.category==="prompt"){change.tool=tool.input.value;change.body=body.input.value;}
-        else change.url=url.input.value.trim();
+        change.category=category.input.value;
+        if(change.category==="addr"){
+          change.country=country.input.value;
+          change.title=change.title.normalize("NFKC").trim();
+          change.address=Object.fromEntries(newAddressFields(change.country).map(field=>
+            [field.slice(5),normalizeAddressField(field,addressControls[field].input.value)]));
+        }else{
+          change.note=note.input.value;
+          if(change.category==="prompt"){change.tool=tool.input.value;change.body=body.input.value;}
+          else change.url=url.input.value.trim();
+        }
       }else change.url=url.input.value.trim();
-      if(!validAncillaryChange(change)){message.textContent="Enter a title and supported field values; links must be HTTP(S).";return;}
+      if(!validAncillaryChange(change)){
+        message.textContent=change.category==="addr"?
+          "Choose Japan or India, enter a title and check the address fields. Postal code: seven digits for Japan; PIN: six digits for India. Optional fields may be blank.":
+          "Enter a title and supported field values; links must be HTTP(S).";
+        return;
+      }
       retainNewRecord(observed,change,message);
     });
     taskControl(parent,"Cancel new record",true,()=>parent.replaceChildren());
