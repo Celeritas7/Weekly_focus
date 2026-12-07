@@ -45,7 +45,8 @@ def check_mounted_revision(connect,browser):
     # and preservation of its real rows are checked in hosted_candidate.py.
     ancillary_records={"goals":[{"id":"go_test","name":"Mixed goal"}],
                        "groups":[{"id":"g_test","name":"Mixed group"}],
-                       "liveGroups":["g_test"],
+                       "liveGroups":["g_test"],"archiveReady":["g_test"],"restoreReady":[],
+                       "leads":{},"goalDetails":[{"id":"go_test","links":[]}],
                        "assignments":[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}]}
     ancillary_receipts={}
     ancillary_drop_reply=set()
@@ -200,6 +201,10 @@ def check_mounted_revision(connect,browser):
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
                     current=v+len(ancillary_receipts)
                     if name=="read_ancillary":
+                        live=ancillary_records["liveGroups"]
+                        memberships=ancillary_records["assignments"][0]["groups"]
+                        ancillary_records["archiveReady"]=[g for g in live if g not in memberships or any(x!=g and x in live for x in memberships)]
+                        ancillary_records["restoreReady"]=[g["id"] for g in ancillary_records["groups"] if g["id"] not in live]
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
                                              payload=json.loads(json.dumps(ancillary_records)))],"error":None}
                     assert args["p_epoch"]==str(e)
@@ -213,7 +218,34 @@ def check_mounted_revision(connect,browser):
                     c=args["p_change"]
                     category="goals" if c["kind"].endswith("_goal") else "groups"
                     records=ancillary_records[category]
-                    if c["kind"].startswith("rename_"):
+                    if c["kind"]=="set_lead":
+                        assert set(c)=={"id","kind","item"}
+                        leads=ancillary_records["leads"]
+                        assert c["item"] in (ITEM,None)
+                        if c["item"] is None:
+                            del leads[c["id"]]
+                        else:
+                            assert c["id"] in ancillary_records["assignments"][0]["goals"]
+                            leads[c["id"]]=ITEM
+                        ancillary_records["assignments"][0]["leadGoals"]=sorted(k for k,v in leads.items() if v==ITEM)
+                    elif c["kind"] in ("add_goal_link","set_link_off"):
+                        links=next(g["links"] for g in ancillary_records["goalDetails"] if g["id"]==c["id"])
+                        if c["kind"]=="add_goal_link":
+                            assert set(c)=={"id","kind","link","name","url"}
+                            links.append(dict(id=c["link"],title=c["name"],url=c["url"],kind="web",off=False,linked=False))
+                        else:
+                            assert set(c)=={"id","kind","link","off"}
+                            next(l for l in links if l["id"]==c["link"])["off"]=c["off"]
+                    elif c["kind"]=="set_group_archived":
+                        assert set(c)=={"id","kind","on"}
+                        live=ancillary_records["liveGroups"]
+                        if c["on"]:
+                            assert c["id"] in ancillary_records["archiveReady"]
+                            live.remove(c["id"])
+                        else:
+                            assert c["id"] in ancillary_records["restoreReady"]
+                            live.append(c["id"])
+                    elif c["kind"].startswith("rename_"):
                         target=next(x for x in records if x["id"]==c["id"])
                         assert set(c)=={"id","kind","name"} and target["name"]!=c["name"]
                         target["name"]=c["name"]
@@ -221,6 +253,7 @@ def check_mounted_revision(connect,browser):
                         assert set(c)=={"id","kind","name"} and not any(x["id"]==c["id"] for x in records)
                         records.append({"id":c["id"],"name":c["name"]})
                         if category=="groups": ancillary_records["liveGroups"].append(c["id"])
+                        else: ancillary_records["goalDetails"].append({"id":c["id"],"links":[]})
                     else:
                         assert c["kind"] in ("set_goal","set_group") and set(c)=={"id","kind","item","on"}
                         assert c["item"]==ITEM and any(x["id"]==c["id"] for x in records)
@@ -711,11 +744,53 @@ def check_mounted_revision(connect,browser):
             click(pc,label)
             status(pc,"Mixed checklist ready · other records retained")
         association("Assign goal: Browser goal · Mixed project")
+        def goal_detail():
+            pc.get_by_text("Links and lead for Browser goal",exact=True).click()
+        goal_detail()
+        click(pc,"Set lead: Browser goal · Mixed project")
+        status(pc,"Mixed checklist ready · other records retained")
+        goal_detail()
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Clear lead: Browser goal")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert ancillary_records["leads"]=={}
+        # The browser link is appended; a lost acknowledgement recovers
+        # the same operation instead of creating a duplicate link.
+        goal_detail()
+        ancillary_drop_reply.add("add_goal_link")
+        answers=iter(["https://example.invalid/browser","Browser reference"])
+        def link_prompt(dialog):
+            dialog.accept(next(answers))
+        pc.on("dialog",link_prompt)
+        try:
+            click(pc,"Add link: Browser goal")
+        finally:
+            pc.remove_listener("dialog",link_prompt)
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        original_link=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_link
+        goal_detail()
+        click(pc,"Deactivate link: Browser reference")
+        status(pc,"Mixed checklist ready · other records retained")
+        goal_detail()
+        click(pc,"Activate link: Browser reference")
+        status(pc,"Mixed checklist ready · other records retained")
+        browser_goal=next(g for g in ancillary_records["goals"] if g["name"]=="Browser goal")
+        browser_links=next(g["links"] for g in ancillary_records["goalDetails"] if g["id"]==browser_goal["id"])
+        assert len(browser_links)==1 and browser_links[0]["off"] is False
         association("Unassign goal: Browser goal · Mixed project",True)
         association("Assign group: Browser group · Mixed project")
+        expect(metadata.get_by_role("button",name="Archive group: Browser group",exact=True)).to_be_disabled()
         association("Unassign group: Browser group · Mixed project",True)
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Archive group: Browser group")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Restore group: Browser group")
+        status(pc,"Mixed checklist ready · other records retained")
         assert ancillary_records["assignments"]==[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}]
-        assert len(ancillary_receipts)==8 and len([c for c in calls if c[1]=="change_ancillary"])==10
+        assert len(ancillary_receipts)==15 and len([c for c in calls if c[1]=="change_ancillary"])==18
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         assert saved(board=MIXED)==final and saved()==old_revision
         desktop.set_offline(True)
