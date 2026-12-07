@@ -271,3 +271,90 @@ test("ordinary lifecycle rechecks local recovery data after target admission and
   const late={...context,client:{rpc(){return {async setHeader(){active=false;return disposition("legacy",null,OWNER,board);}};}}};
   assert.equal(await changeOrdinaryBoard(late,action,()=>true,storage),"held");
 });
+
+
+test("Code candidate uses only its owner-bound reserved scope and exact compare-and-swap predicates",async()=>{
+  const {openScopedCodeTransport}=await import("../js/wf-revision-mount.mjs");
+  let mode="legacy",current=true,online=true,answerOwner=OWNER,answerBoard="wf-code",lost=false;
+  const requests=[],queries=[],storage=scopeStorage();
+  const client={
+    rpc(name,args){
+      assert.equal(name,"wf_rev_read_scope");requests.push(args);
+      return {setHeader(k,v){assert.equal(k,"Authorization");assert.equal(v,"Bearer pinned");
+        return disposition(mode,mode==="revision"?EPOCH:null,answerOwner,answerBoard);}};
+    },
+    from(table){
+      assert.equal(table,"weekly_focus_entries");
+      const steps=[];queries.push(steps);
+      const q={then(ok,bad){return Promise.resolve().then(()=>{
+        if(lost)current=false;
+        return {data:steps.some(x=>x[0]==="limit")?[]:null,error:null};
+      }).then(ok,bad);}};
+      for(const method of ["select","eq","or","order","limit","gt","maybeSingle","setHeader","upsert","update","is","abortSignal"])
+        q[method]=(...args)=>{steps.push([method,...args]);return q;};
+      return q;
+    }
+  };
+  const signal=new AbortController();
+  const context={client,owner:OWNER,board:"unrelated-selected-board",token:"pinned",current:()=>current,signal:signal.signal};
+  const transport=openScopedCodeTransport(context,()=>online,storage);
+  assert.deepEqual(Object.keys(transport).sort(),["insert","list","read","replace"]);
+  const stamp="2026-12-07T00:00:00Z",revision="a".repeat(32);
+  const values={payload:{kind:"file",codeRevision:revision,code:"fixture"},updated_at:stamp};
+  await transport.list("code:previous");
+  await transport.read("code:one");
+  await transport.insert("code:one",values);
+  await transport.replace("code:one",values,{stamp,revision});
+  const legacyPayload=JSON.stringify({kind:"file",code:"legacy"});
+  await transport.replace("code:one",values,{stamp,revision:null,legacyPayload});
+  assert.equal(queries.length,5);
+  assert.deepEqual(requests,Array(5).fill({p_board:"wf-code"}));
+  for(const q of queries){
+    assert(q.some(x=>x[0]==="setHeader"&&x[1]==="Authorization"&&x[2]==="Bearer pinned"));
+    assert(q.some(x=>x[0]==="abortSignal"&&x[1]===signal.signal));
+    assert(!q.some(x=>x[0]==="delete"));
+  }
+  for(const q of [queries[0],queries[1],queries[3],queries[4]]){
+    assert(q.some(x=>x[0]==="eq"&&x[1]==="board_id"&&x[2]==="wf-code"));
+    assert(q.some(x=>x[0]==="eq"&&x[1]==="user_id"&&x[2]===OWNER));
+  }
+  assert.deepEqual(queries[2].find(x=>x[0]==="upsert").slice(1),
+    [{...values,user_id:OWNER,board_id:"wf-code",item_key:"code:one"},{onConflict:"user_id,board_id,item_key",ignoreDuplicates:true}]);
+  assert(queries[3].some(x=>x[0]==="eq"&&x[1]==="updated_at"&&x[2]===stamp));
+  assert(queries[3].some(x=>x[0]==="eq"&&x[1]==="payload->>codeRevision"&&x[2]===revision));
+  assert(queries[4].some(x=>x[0]==="is"&&x[1]==="payload->>codeRevision"&&x[2]===null));
+  assert(queries[4].some(x=>x[0]==="eq"&&x[1]==="payload"&&x[2]===legacyPayload));
+  await assert.rejects(transport.read("app:foreign"),/Invalid Code/);
+  await assert.rejects(transport.insert("fold:one",values),/Invalid Code/);
+  await assert.rejects(transport.replace("code:one",values,{stamp,revision:null,legacyPayload:"{}"+" ".repeat(2049)}),/legacy Code base/);
+  assert.equal(requests.length,5);
+  online=false;await assert.rejects(transport.read("code:one"),/connection changed/);
+  online=true;answerOwner=OTHER;await assert.rejects(transport.read("code:one"),/scope held/);
+  answerOwner=OWNER;answerBoard="weekly";await assert.rejects(transport.read("code:one"),/scope held/);
+  answerBoard="wf-code";
+  lost=true;await assert.rejects(transport.read("code:one"),/connection changed/);
+  assert.equal(queries.length,6);
+  lost=false;current=true;mode="revision";
+  await assert.rejects(transport.read("code:one"),/scope held/);
+  mode="legacy";await assert.rejects(transport.read("code:one"),/scope held/);
+  assert.equal(queries.length,6);
+  signal.abort();await assert.rejects(transport.read("code:one"),/connection changed/);
+});
+
+test("Command Centre review independently checks scope but never grants shared writer authority",async()=>{
+  const {reviewCommandCentreScope}=await import("../js/wf-revision-mount.mjs");
+  let mode="legacy",online=true,active=true;const calls=[];
+  const context={owner:OWNER,board:"configured-cc-board",token:"pinned",current:()=>active,
+    client:{rpc(name,args){calls.push([name,args]);return {setHeader(k,v){
+      assert.equal(k,"Authorization");assert.equal(v,"Bearer pinned");
+      return disposition(mode,mode==="revision"?EPOCH:null,OWNER,context.board);
+    }};},from(){assert.fail("CC shared table access");}}};
+  const run=()=>reviewCommandCentreScope(context,()=>online,scopeStorage());
+  assert.deepEqual(await run(),{status:"review",board:context.board,scopeMode:"legacy",reason:"shared-cc-authority-unqualified"});
+  mode="revision";assert.equal((await run()).reason,"trusted-revision-reflector-required");
+  mode="held";assert.equal((await run()).reason,"server-held");
+  assert.deepEqual(calls,Array(3).fill(["wf_rev_read_scope",{p_board:context.board}]));
+  online=false;assert.equal((await run()).reason,"offline");
+  online=true;active=false;assert.equal((await run()).reason,"scope-unverified");
+  assert.equal(calls.length,3);
+});
