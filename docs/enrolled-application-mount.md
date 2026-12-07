@@ -726,3 +726,49 @@ Tapal import and full offline editing remain separate. Both UNQUALIFIED
 installation guards and the disabled production release switch remain.
 No hosted SQL, enrollment, permission changes, activation or additional
 expenditure is authorized.
+
+
+## A2C — Online-only private field replacement and existing custom fields
+
+A separate one-time writer admits existing Login, recognized Keys and
+Bank template fields and existing custom field labels/values in non-card
+Vault records. It does not change category/country/key type, custom field
+identity or secret classification, and does not create or remove custom
+fields. Unexpected shapes or wrong-typed fields are held. Card records,
+including card numbers and CVV, are not admitted to this writer. Other
+ordinary record editing remains unchanged.
+
+The selected private-field projection contains only exact scope, record
+identity/revision, field references, filled flags and bounded custom
+labels. No existing private values are returned. The UI uses blank
+masked single-line inputs and explicitly warns that multiline input is
+visible while typing. Replacement and clearing are separately confirmed.
+Typed private values are submitted only while online; they are not placed
+in ordinary local draft storage, snapshots, operation logs or new receipt
+payloads. The original database record storage and history trigger remain
+unchanged; this is not a new encrypted credential store.
+
+Before sending a private replacement, the mounted client records only a
+value-free receipt marker in the existing scoped outbox. The same send
+lock is used across tabs. The server accepts at most one value-bearing
+write for that operation identity, bound to owner, board, epoch, board
+revision, record and slot. A value-free resolution checks the receipt
+under the same board lock. If the write did not commit, resolution seals
+the operation as cancelled so a delayed request cannot apply later. The
+user explicitly acknowledges cancellation and re-enters the replacement
+if necessary. No raw value or digest is retained in new private receipts.
+The independent row fence checks the exact field and clocks. Existing
+history preserves original data under the existing history policy.
+
+Node, disposable PostgreSQL and mounted Chromium tests cover scope,
+private-field grammar, shape and card holds, exact custom field and
+sibling preservation, absence of values in projections/markers/receipts,
+lost committed and uncommitted responses, sealed cancellation and
+re-entry. Existing credential storage, transport/logging configuration
+and physical-device privacy require explicit qualification before
+activation. Credential creation, custom-field addition/removal and
+secret classification changes, card storage policy, Tapal integration,
+legacy inline migration and offline mixed editing remain separate.
+Both UNQUALIFIED guards and the disabled production release switch
+remain. No hosted SQL, permissions, enrollment, activation or additional
+expenditure is authorized.

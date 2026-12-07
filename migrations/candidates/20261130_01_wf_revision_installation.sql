@@ -1866,9 +1866,111 @@ REVOKE ALL ON FUNCTION public.wf_rev_read_record_layout(text) FROM PUBLIC,anon,a
 ALTER FUNCTION public.wf_rev_read_record_layout(text) OWNER TO wf_revision_writer;
 GRANT EXECUTE ON FUNCTION public.wf_rev_read_record_layout(text) TO authenticated;
 
+
+-- Private values are write-only in the revision-aware mount. This
+-- namespace is intentionally absent from the ordinary edit grammar.
+CREATE FUNCTION wf_revision_private.private_record_slot_ok(p_slot text)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(p_slot=ANY(ARRAY['cred_user','cred_pw','cred_url','cred_note','cred_val','cred_acct','cred_exp','cred_appid','cred_akey','cred_affid','cred_holder','cred_acc','cred_ifsc','cred_branch','cred_bank','cred_bcode','cred_brcode','cred_type']) OR p_slot ~ '^custom:(0|[1-9][0-9]?):(label|value)$',false)
+$$;
+CREATE FUNCTION wf_revision_private.private_record_path(p_key text,p_payload jsonb,p_slot text)
+RETURNS text[] LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE fields jsonb:=p_payload#>'{r,f}'; cat text:=p_payload#>>'{r,cat}'; shape text;
+ inner_clock jsonb:=p_payload#>'{r,u}'; key text; path text[]; x jsonb; i int;
+BEGIN
+ IF left(p_key,4)<>'__v:' OR NOT wf_revision_private.record_ready(p_key,p_payload,NULL)
+   OR wf_revision_private.record_trashed(p_payload) OR cat='card'
+   OR NOT wf_revision_private.private_record_slot_ok(p_slot)
+   OR (inner_clock IS NOT NULL AND (jsonb_typeof(inner_clock) IS DISTINCT FROM 'number'
+       OR inner_clock#>>'{}' !~ '^[0-9]{1,16}$' OR inner_clock>='9007199254740991'::jsonb))
+   THEN RETURN NULL; END IF;
+ IF left(p_slot,7)='custom:' THEN
+   IF jsonb_typeof(fields->'x') IS DISTINCT FROM 'array' THEN RETURN NULL; END IF;
+   i:=split_part(p_slot,':',2)::int;
+   IF i>=jsonb_array_length(fields->'x') THEN RETURN NULL; END IF;
+   x:=fields->'x'->i;
+   IF jsonb_typeof(x) IS DISTINCT FROM 'object' OR jsonb_typeof(x->'l') IS DISTINCT FROM 'string'
+     OR jsonb_typeof(x->'v') IS DISTINCT FROM 'string'
+     OR coalesce(x->'s' NOT IN ('0'::jsonb,'1'::jsonb),true) THEN RETURN NULL; END IF;
+   RETURN ARRAY['r','f','x',i::text,CASE WHEN split_part(p_slot,':',3)='label' THEN 'l' ELSE 'v' END];
+ END IF;
+ key:=substr(p_slot,6);
+ IF cat='login' AND key IN ('user','pw','url','note') THEN NULL;
+ ELSIF cat='keys' THEN
+   IF fields ? 'kind' AND jsonb_typeof(fields->'kind') NOT IN ('string','null') THEN RETURN NULL; END IF;
+   shape:=coalesce(fields->>'kind','');
+   IF shape='API / integration (multi‑field)' THEN
+     IF key NOT IN ('url','appid','akey','affid','acct','exp','note') THEN RETURN NULL; END IF;
+   ELSIF shape IN ('','API key','License / product key','Recovery codes','SSH key','Wi‑Fi password','Access token','Other') THEN
+     IF key NOT IN ('val','acct','exp','note') THEN RETURN NULL; END IF;
+   ELSE RETURN NULL; END IF;
+ ELSIF cat='bank' THEN
+   IF fields ? 'ctry' AND jsonb_typeof(fields->'ctry') NOT IN ('string','null') THEN RETURN NULL; END IF;
+   shape:=coalesce(fields->>'ctry','IN');
+   IF shape='JP' THEN
+     IF key NOT IN ('bank','bcode','branch','brcode','type','acc','holder','note') THEN RETURN NULL; END IF;
+   ELSIF shape IN ('IN','') THEN
+     IF key NOT IN ('holder','acc','ifsc','branch','note') THEN RETURN NULL; END IF;
+   ELSE RETURN NULL; END IF;
+ ELSE RETURN NULL; END IF;
+ path:=ARRAY['r','f',key];
+ IF p_payload#>path IS NOT NULL AND jsonb_typeof(p_payload#>path) NOT IN ('string','null') THEN RETURN NULL; END IF;
+ RETURN path;
+END $$;
+CREATE FUNCTION wf_revision_private.private_record_value_ok(p_slot text,p_value jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE v text:=p_value#>>'{}'; max_len int;
+BEGIN
+ IF NOT wf_revision_private.private_record_slot_ok(p_slot) OR jsonb_typeof(p_value) IS DISTINCT FROM 'string'
+   THEN RETURN false; END IF;
+ IF p_slot ~ ':label$' THEN
+   RETURN length(v) BETWEEN 1 AND 120 AND v=btrim(v) AND v !~ '[[:cntrl:]]';
+ END IF;
+ IF p_slot='cred_url' THEN RETURN v='' OR wf_revision_private.safe_goal_url(v); END IF;
+ IF p_slot='cred_type' THEN RETURN v IN ('','普通 Futsu (ordinary)','当座 Toza (checking)','貯蓄 Chochiku (savings)'); END IF;
+ max_len:=CASE WHEN p_slot IN ('cred_val','cred_akey','cred_note') OR p_slot ~ ':value$' THEN 32768
+   WHEN p_slot='cred_pw' THEN 4096 ELSE 400 END;
+ IF length(v)>max_len THEN RETURN false; END IF;
+ IF p_slot IN ('cred_val','cred_akey','cred_note') OR p_slot ~ ':value$' THEN
+   RETURN translate(v,E'\n\r\t','') !~ '[[:cntrl:]]';
+ END IF;
+ RETURN v !~ '[[:cntrl:]]';
+END $$;
+-- A bounded field list with presence flags, never existing values.
+-- Custom labels are shown only on demand in memory, not retained.
+CREATE FUNCTION wf_revision_private.private_record_slots(p_key text,p_payload jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE slots text[]:=ARRAY['cred_user','cred_pw','cred_url','cred_note','cred_val','cred_acct','cred_exp','cred_appid','cred_akey','cred_affid','cred_holder','cred_acc','cred_ifsc','cred_branch','cred_bank','cred_bcode','cred_brcode','cred_type']; slot text; path text[]; i int; x jsonb;
+ label text; result jsonb:='[]'::jsonb; values_array jsonb:=p_payload#>'{r,f,x}';
+BEGIN
+ IF jsonb_typeof(values_array)='array' THEN
+   FOR i IN 0..least(jsonb_array_length(values_array)-1,99) LOOP
+     slots:=slots||ARRAY['custom:'||i||':label','custom:'||i||':value'];
+   END LOOP;
+ END IF;
+ FOREACH slot IN ARRAY slots LOOP
+   path:=wf_revision_private.private_record_path(p_key,p_payload,slot);
+   IF path IS NULL THEN CONTINUE; END IF;
+   label:=NULL;
+   IF left(slot,7)='custom:' THEN
+     i:=split_part(slot,':',2)::int; x:=values_array->i;
+     label:=left(x->>'l',120);
+   END IF;
+   result:=result||jsonb_build_array(jsonb_build_object('slot',slot,
+      'label',label,'filled',coalesce(p_payload#>>path,'')<>''));
+ END LOOP;
+ RETURN result;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.private_record_slot_ok(text),
+ wf_revision_private.private_record_path(text,jsonb,text),wf_revision_private.private_record_value_ok(text,jsonb),
+ wf_revision_private.private_record_slots(text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.private_record_slot_ok(text),
+ wf_revision_private.private_record_path(text,jsonb,text),wf_revision_private.private_record_value_ok(text,jsonb),
+ wf_revision_private.private_record_slots(text,jsonb) TO wf_revision_writer;
+
 CREATE FUNCTION wf_revision_private.record_change_ok(p_key text,p_old jsonb,p_new jsonb) RETURNS boolean
 LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
-DECLARE field text; path text[]; v jsonb; expected jsonb;
+DECLARE field text; path text[]; v jsonb; expected jsonb; private_slot jsonb;
 BEGIN
  IF NOT wf_revision_private.record_ready(p_key,p_old,NULL) OR NOT wf_revision_private.record_ready(p_key,p_new,NULL)
     OR p_new->'u'<=p_old->'u' THEN RETURN false; END IF;
@@ -1899,6 +2001,16 @@ BEGIN
      IF NOT wf_revision_private.record_edit_value_ok(field,v) THEN CONTINUE; END IF;
      expected:=jsonb_set(p_old,path,v,true);
    END IF;
+   IF p_new=jsonb_set(jsonb_set(expected,'{u}',p_new->'u',true),'{r,u}',p_new->'u',true)
+      THEN RETURN true; END IF;
+ END LOOP;
+ -- Independent exact transition check for the separate one-time writer.
+ FOR private_slot IN SELECT * FROM jsonb_array_elements(wf_revision_private.private_record_slots(p_key,p_old)) LOOP
+   field:=private_slot->>'slot';
+   path:=wf_revision_private.private_record_path(p_key,p_old,field);
+   v:=p_new#>path;
+   IF v IS NOT DISTINCT FROM p_old#>path OR NOT wf_revision_private.private_record_value_ok(field,v) THEN CONTINUE; END IF;
+   expected:=jsonb_set(p_old,path,v,true);
    IF p_new=jsonb_set(jsonb_set(expected,'{u}',p_new->'u',true),'{r,u}',p_new->'u',true)
       THEN RETURN true; END IF;
  END LOOP;
@@ -1983,6 +2095,93 @@ $$;
 REVOKE ALL ON FUNCTION public.wf_rev_read_record_editor(text,text) FROM PUBLIC,anon,authenticated,service_role;
 ALTER FUNCTION public.wf_rev_read_record_editor(text,text) OWNER TO wf_revision_writer;
 GRANT EXECUTE ON FUNCTION public.wf_rev_read_record_editor(text,text) TO authenticated;
+
+-- One selected active row, with only field references, custom labels
+-- and filled flags. The response cannot contain old credential values.
+CREATE FUNCTION public.wf_rev_read_private_fields(p_board text,p_record text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,s.revision,jsonb_build_object('id',e.item_key,'revision',e.revision,
+   'slots',wf_revision_private.private_record_slots(e.item_key,e.payload))
+ FROM wf_revision_private.read_record_states(p_board) s
+ JOIN public.weekly_focus_entries e ON e.user_id=s.owner_id AND e.board_id=s.board_id AND e.item_key=p_record
+ WHERE left(p_record,4)='__v:' AND EXISTS(SELECT FROM jsonb_array_elements(s.payload->'records') a
+   WHERE a->>'id'=p_record AND a->>'trashed'='false')
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_private_fields(text,text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_private_fields(text,text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_private_fields(text,text) TO authenticated;
+
+-- One-time application: no credential values or hashes in new receipts.
+-- A NULL value resolves the operation under the same lock. If absent,
+-- seal it as cancelled so a delayed request can never apply afterward.
+-- Repeated writes (even with the same value) are refused, not replayed.
+CREATE FUNCTION public.wf_rev_private_record(p_board text,p_epoch uuid,p_operation uuid,p_base bigint,p_record text,p_slot text,p_value text)
+RETURNS TABLE(status text,version bigint) LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE actor uuid:=wf_revision_private.subject(); b wf_revision_private.inventory%ROWTYPE;
+ saved wf_revision_private.receipts%ROWTYPE; e public.weekly_focus_entries%ROWTYPE;
+ intent jsonb:=jsonb_build_array('private-record-v1',p_base,p_record,p_slot);
+ cancelled jsonb:=jsonb_build_array('private-record-cancelled-v1',p_base,p_record,p_slot);
+ board_payload jsonb; path text[]; changed jsonb; actual jsonb; next_version bigint; clock bigint;
+BEGIN
+ IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
+   OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
+   OR p_record IS NULL OR p_record !~ '^__v:[^[:cntrl:]]+$' OR length(p_record)>256
+   OR NOT wf_revision_private.private_record_slot_ok(p_slot)
+   OR (p_value IS NOT NULL AND NOT wf_revision_private.private_record_value_ok(p_slot,to_jsonb(p_value)))
+   THEN RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN; END IF;
+ UPDATE public.weekly_focus_entries SET updated_at=updated_at WHERE false;
+ IF NOT EXISTS(SELECT FROM wf_revision_private.enrollment n WHERE n.user_id=actor AND n.board_id=p_board AND n.epoch=p_epoch)
+   THEN RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN; END IF;
+ PERFORM wf_revision_private.lock_board(actor,p_board);
+ SELECT * INTO b FROM wf_revision_private.inventory i WHERE i.user_id=actor AND i.board_id=p_board FOR UPDATE;
+ IF NOT FOUND THEN RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN; END IF;
+ SELECT * INTO saved FROM wf_revision_private.receipts x WHERE x.user_id=actor AND x.board_id=p_board
+   AND x.epoch=p_epoch AND x.item_key='__ancillary' AND x.operation=p_operation;
+ IF FOUND THEN
+   IF p_value IS NULL AND saved.intent=intent THEN RETURN QUERY SELECT 'replayed'::text,saved.applied_revision;
+   ELSIF p_value IS NULL AND saved.intent=cancelled THEN RETURN QUERY SELECT 'blocked'::text,b.revision;
+   ELSE RETURN QUERY SELECT 'id-reused'::text,b.revision; END IF;
+   RETURN;
+ END IF;
+ IF b.closed OR NOT EXISTS(SELECT FROM wf_revision_private.read_scope(p_board) sc WHERE sc.mode='mixed' AND sc.epoch=p_epoch)
+   THEN RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN; END IF;
+ IF p_value IS NULL THEN
+   -- This is an immutable cancellation receipt, not a record revision.
+   -- Only the operation identifier and field reference are retained.
+   INSERT INTO wf_revision_private.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision)
+     VALUES(actor,p_board,p_epoch,'__ancillary',p_operation,cancelled,b.revision);
+   RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+ END IF;
+ IF b.revision<>p_base THEN RETURN QUERY SELECT 'conflict'::text,b.revision; RETURN; END IF;
+ SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+   AND x.item_key=p_record AND NOT x.removed FOR UPDATE;
+ IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+ SELECT x.payload INTO board_payload FROM public.weekly_focus_entries x
+   WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' AND NOT x.removed;
+ IF NOT wf_revision_private.record_ready(p_record,e.payload,board_payload)
+   THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+ path:=wf_revision_private.private_record_path(p_record,e.payload,p_slot);
+ IF path IS NULL OR coalesce(e.payload#>>path,'')=p_value THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+ clock:=greatest((e.payload->>'u')::bigint+1,coalesce((e.payload#>>'{r,u}')::bigint+1,1),
+   floor(extract(epoch FROM statement_timestamp())*1000)::bigint);
+ IF clock>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+ changed:=jsonb_set(jsonb_set(jsonb_set(e.payload,path,to_jsonb(p_value),true),'{r,u}',to_jsonb(clock),true),'{u}',to_jsonb(clock),true);
+ IF NOT wf_revision_private.record_change_ok(p_record,e.payload,changed)
+   THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+ UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+   WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=p_record RETURNING x.payload,x.revision INTO actual,next_version;
+ IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Private record change not confirmed'; END IF;
+ UPDATE wf_revision_private.inventory i SET revision=i.revision+1
+   WHERE i.user_id=actor AND i.board_id=p_board RETURNING i.revision INTO next_version;
+ IF next_version IS DISTINCT FROM p_base+1 THEN RAISE EXCEPTION 'Private record revision not confirmed'; END IF;
+ INSERT INTO wf_revision_private.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision)
+   VALUES(actor,p_board,p_epoch,'__ancillary',p_operation,intent,next_version);
+ RETURN QUERY SELECT 'applied'::text,next_version;
+END $$;
+REVOKE ALL ON FUNCTION public.wf_rev_private_record(text,uuid,uuid,bigint,text,text,text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_private_record(text,uuid,uuid,bigint,text,text,text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_private_record(text,uuid,uuid,bigint,text,text,text) TO authenticated;
 
 -- Preserve the two existing blob addresses. Validate a complete identity
 -- list before editing and never substitute an empty list for malformed data.

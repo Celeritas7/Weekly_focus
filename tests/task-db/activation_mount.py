@@ -51,6 +51,7 @@ def check_mounted_revision(connect,browser):
                        "recordState":{"held":0,"records":[
                          {"id":"__c:star","revision":1,"trashed":False,"starred":False},
                          {"id":"__v:address","revision":1,"trashed":False,"starred":None},
+                         {"id":"__v:credential","revision":1,"trashed":False,"starred":None},
                          {"id":"__v:restore","revision":1,"trashed":True,"starred":None}]},
                        "assignments":[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}],
                        "specialState":{"timeline":{"revision":1,"items":[{"id":"note-old","done":False}]},
@@ -60,9 +61,17 @@ def check_mounted_revision(connect,browser):
     record_editors={"__c:star":{"title":"SYNTHETIC Chat label","folder":"Original folder","url":"https://example.invalid/private-original","tag":"","hue":""},
                     "__v:restore":{"title":"SYNTHETIC Vault label","folder":"","body":"SYNTHETIC Private original prompt","note":""},
                     "__v:address":{"title":"SYNTHETIC Japan address","folder":"","addr_last":"SYNTHETIC Original surname",
-                                   "addr_postal_code":"100-0000","addr_last_kana":"","addr_name":"SYNTHETIC Old name"}}
-    record_order={"chat":["star"],"vault":["address","restore"]}
+                                   "addr_postal_code":"100-0000","addr_last_kana":"","addr_name":"SYNTHETIC Old name"},
+                    "__v:credential":{"title":"SYNTHETIC Login fixture","folder":""}}
+    record_order={"chat":["star"],"vault":["credential","address","restore"]}
     address_shapes={"__v:address":"JP"}
+    # Synthetic private fields attached to the existing Vault fixture;
+    # no values in the ordinary editor or ancillary read response.
+    private_values={"__v:credential":{"cred_pw":"SYNTHETIC_ORIGINAL_PASSWORD","custom:0:value":"SYNTHETIC_ORIGINAL_CUSTOM",
+                                    "custom:0:label":"Synthetic extra"}}
+    private_receipts={}
+    private_drop_before=set()
+    private_drop_after=set()
     custom_folders=["SYNTHETIC Existing folder"]
     folder_hues={"synthetic existing folder":"45"}
     ancillary_receipts={}
@@ -213,10 +222,43 @@ def check_mounted_revision(connect,browser):
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
-                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout"):
+                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record"):
                     assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
-                    current=v+len(ancillary_receipts)
+                    current=v+len(ancillary_receipts)+sum(1 for x in private_receipts.values() if x["applied"])
+                    if name=="read_private_fields":
+                        key=args["p_record"]
+                        record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==key)
+                        assert not record["trashed"]
+                        values=private_values.get(key,{})
+                        slots=[dict(slot=k,label=values.get("custom:0:label") if k.startswith("custom:") else None,filled=bool(value)) for k,value in values.items()]
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
+                          payload=dict(id=key,revision=record["revision"],slots=slots))],"error":None}
+                    if name=="private_record":
+                        assert args["p_epoch"]==str(e)
+                        op=args["p_operation"]
+                        value=args["p_value"]
+                        binding={k:args[k] for k in ("p_base","p_record","p_slot")}
+                        if op in private_receipts:
+                            old=private_receipts[op]
+                            assert old["binding"]==binding and value is None
+                            return {"data":[dict(status="replayed" if old["applied"] else "blocked",
+                                version=old["version"] if old["applied"] else current)],"error":None}
+                        if value is None:
+                            private_receipts[op]=dict(binding=binding,applied=False,version=current)
+                            return {"data":[dict(status="blocked",version=current)],"error":None}
+                        if args["p_slot"] in private_drop_before:
+                            private_drop_before.remove(args["p_slot"])
+                            return {"data":None,"error":{"message":"Synthetic uncommitted private request"}}
+                        assert args["p_base"]==current and args["p_slot"] in private_values[args["p_record"]]
+                        private_values[args["p_record"]][args["p_slot"]]=value
+                        record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==args["p_record"])
+                        record["revision"]+=1
+                        private_receipts[op]=dict(binding=binding,applied=True,version=current+1)
+                        if args["p_slot"] in private_drop_after:
+                            private_drop_after.remove(args["p_slot"])
+                            return {"data":None,"error":{"message":"Synthetic lost private acknowledgement"}}
+                        return {"data":[dict(status="applied",version=current+1)],"error":None}
                     if name=="read_special_details":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
                                              payload=json.loads(json.dumps(special_details)))],"error":None}
@@ -916,7 +958,7 @@ def check_mounted_revision(connect,browser):
         assert saved(board=MIXED)==final and saved()==old_revision
         # The browser never persists the separately fetched record labels.
         records_panel=pc.locator("#mixed-records")
-        expect(records_panel.get_by_text("3 verified records · 0 held for review.",exact=False)).to_be_visible()
+        expect(records_panel.get_by_text("4 verified records · 0 held for review.",exact=False)).to_be_visible()
         assert not any(c[1]=="read_record_labels" for c in calls)
         click(pc,"Load record labels")
         status(pc,"Mixed checklist ready · other records retained")
@@ -1178,7 +1220,7 @@ def check_mounted_revision(connect,browser):
         status(pc,"Mixed checklist ready · other records retained")
         click(pc,"Move Vault up: Browser prompt")
         status(pc,"Mixed checklist ready · other records retained")
-        assert record_order["vault"]==["address",new_vault["id"][4:],"restore"]
+        assert record_order["vault"]==["credential","address",new_vault["id"][4:],"restore"]
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         assert "SYNTHETIC New folder" not in pc.evaluate("JSON.stringify(localStorage)")
         click(pc,"Load folders and ordering")
@@ -1299,6 +1341,70 @@ def check_mounted_revision(connect,browser):
         expect(pc.get_by_text("Address format: India.",exact=False)).to_be_visible()
         expect(pc.get_by_label("Record PIN code",exact=True)).to_have_value("123456")
         expect(pc.get_by_label("Record postal code (郵便番号)",exact=True)).to_have_count(0)
+        # Write-only private replacement: old values never enter the
+        # browser. Lost acknowledgements retain only a field reference.
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Replace private fields: SYNTHETIC Login fixture")
+        status(pc,"Mixed checklist ready · other records retained")
+        password=pc.get_by_label("New Password",exact=True)
+        expect(password).to_have_value("")
+        expect(password).to_have_attribute("type","password")
+        assert "SYNTHETIC_ORIGINAL_PASSWORD" not in pc.locator("body").inner_text()
+        assert "SYNTHETIC_ORIGINAL_PASSWORD" not in pc.evaluate("JSON.stringify(localStorage)")
+        password.fill("SYNTHETIC_REPLACEMENT_PASSWORD")
+        private_drop_after.add("cred_pw")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Replace Password")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Private replacement not confirmed")
+        marker=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(marker)==1 and marker[0]["intent"]==dict(field="private_receipt",record="__v:credential",slot="cred_pw")
+        assert "SYNTHETIC_REPLACEMENT_PASSWORD" not in pc.evaluate("JSON.stringify(localStorage)")
+        assert pc.get_by_label("New Password",exact=True).count()==0
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        resolution=[c for c in calls if c[1]=="private_record"][-1][2]
+        assert resolution["p_value"] is None and resolution["p_operation"]==marker[0]["id"]
+        assert private_values["__v:credential"]["cred_pw"]=="SYNTHETIC_REPLACEMENT_PASSWORD"
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Replace private fields: SYNTHETIC Login fixture")
+        status(pc,"Mixed checklist ready · other records retained")
+        pc.get_by_label("New Custom 1 value (Synthetic extra)",exact=True).fill("SYNTHETIC_UNCOMMITTED_CUSTOM")
+        private_drop_before.add("custom:0:value")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Replace Custom 1 value (Synthetic extra)")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Private replacement not confirmed")
+        assert "SYNTHETIC_UNCOMMITTED_CUSTOM" not in pc.evaluate("JSON.stringify(localStorage)")
+        click(pc,"Sync checklists")
+        status(pc,"Private replacement not saved · acknowledge and re-enter if needed")
+        assert private_values["__v:credential"]["custom:0:value"]=="SYNTHETIC_ORIGINAL_CUSTOM"
+        assert json.loads(read_key(pc,mixed_key))["operations"][0]["status"]=="review"
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Keep saved task")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Replace private fields: SYNTHETIC Login fixture")
+        status(pc,"Mixed checklist ready · other records retained")
+        pc.get_by_label("New Custom 1 value (Synthetic extra)",exact=True).fill("SYNTHETIC_REPLACEMENT_CUSTOM")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Replace Custom 1 value (Synthetic extra)")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert private_values["__v:credential"]["custom:0:value"]=="SYNTHETIC_REPLACEMENT_CUSTOM"
+        assert "SYNTHETIC_REPLACEMENT_CUSTOM" not in pc.evaluate("JSON.stringify(localStorage)")
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Replace private fields: SYNTHETIC Login fixture")
+        status(pc,"Mixed checklist ready · other records retained")
+        pc.get_by_label("New Password",exact=True).fill("SYNTHETIC_UNSUBMITTED")
+        desktop.set_offline(True)
+        expect(pc.get_by_label("New Password",exact=True)).to_have_count(0)
+        assert "SYNTHETIC_UNSUBMITTED" not in pc.evaluate("JSON.stringify(localStorage)")
+        desktop.set_offline(False)
+        status(pc,"Mixed checklist ready · other records retained")
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")

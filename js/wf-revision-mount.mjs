@@ -22,7 +22,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({rpc(name,args){
@@ -337,6 +337,22 @@ const addressFields=Object.freeze({"JP":["addr_last","addr_first","addr_last_kan
 const addressNames=Object.freeze({"addr_last":"surname (姓)","addr_first":"given name (名)","addr_last_kana":"surname kana (セイ)","addr_first_kana":"given name kana (メイ)","addr_name":"name (one box)","addr_postal_code":"postal code (郵便番号)","addr_prefecture":"prefecture (都道府県)","addr_city":"city / ward","addr_street":"street / block","addr_building":"building / room","addr_romaji":"romaji address","addr_ph":"phone","addr_note":"address notes","addr_house":"house / flat / building","addr_district":"district","addr_state":"state","addr_pin":"PIN code","addr_a1":"legacy street / building"});
 const addressField=field=>Object.hasOwn(addressNames,field);
 const addressMultiline=field=>["addr_note","addr_a1","addr_romaji"].includes(field);
+const privateFieldNames=Object.freeze({"cred_user":"Username / email","cred_pw":"Password","cred_url":"Login or application URL","cred_note":"Notes","cred_val":"Key / recovery codes","cred_acct":"Account / service","cred_exp":"Expiry","cred_appid":"Application ID","cred_akey":"Access key","cred_affid":"Affiliate ID","cred_holder":"Account holder","cred_acc":"Account number","cred_ifsc":"IFSC / SWIFT","cred_branch":"Branch","cred_bank":"Bank name","cred_bcode":"Bank code","cred_brcode":"Branch code","cred_type":"Account type"});
+const privateSlotOk=s=>typeof s==="string"&&(Object.hasOwn(privateFieldNames,s)||/^custom:(0|[1-9][0-9]?):(label|value)$/.test(s));
+const privateMultiline=s=>["cred_val","cred_akey","cred_note"].includes(s)||s.endsWith(":value");
+export function validPrivateValue(slot,value){
+  if(!privateSlotOk(slot)||typeof value!=="string")return false;
+  const n=Array.from(value).length;
+  if(slot.endsWith(":label"))return n>0&&n<=120&&value.trim()===value&&!/[\u0000-\u001f\u007f-\u009f]/.test(value);
+  if(slot==="cred_url")return value===""||safeGoalUrl(value);
+  if(slot==="cred_type")return ["","普通 Futsu (ordinary)","当座 Toza (checking)","貯蓄 Chochiku (savings)"].includes(value);
+  return n<=(privateMultiline(slot)?32768:slot==="cred_pw"?4096:400)&&
+    !(privateMultiline(slot)?/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/:/[\u0000-\u001f\u007f-\u009f]/).test(value);
+}
+export function validPrivateMarker(intent){
+  return object(intent)&&Object.keys(intent).sort().join(",")==="field,record,slot"&&intent.field==="private_receipt"&&
+    recordKey(intent.record)&&intent.record.startsWith("__v:")&&privateSlotOk(intent.slot);
+}
 const recordFields=id=>id.startsWith("__c:")?["title","folder","url","tag","hue"]:["title","folder","url","note","body",...Object.keys(addressNames)];
 // Same half-width, kana and postal-code conventions as the original
 // Vault editor, applied only to the user's explicitly entered field.
@@ -492,6 +508,19 @@ export function validateRecordEditor(rows,{owner,board,epoch},ancillary,id){
 }
 // The layout is deliberately requested on demand; folder names and
 // labels never expand the durable ancillary snapshot.
+export function validatePrivateFields(rows,{owner,board,epoch},ancillary,id){
+  const row=Array.isArray(rows)&&rows.length===1?rows[0]:null,p=row?.payload;
+  const record=ancillary?.payload?.recordState?.records.find(r=>r.id===id);
+  if(!recordKey(id)||!id.startsWith("__v:")||!record||record.trashed||record.revision>=Number.MAX_SAFE_INTEGER||
+    !object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||row.revision!==ancillary.revision||
+    !object(p)||Object.keys(p).sort().join(",")!=="id,revision,slots"||p.id!==id||p.revision!==record.revision||
+    !Array.isArray(p.slots)||p.slots.length>218||new Set(p.slots.map(x=>x?.slot)).size!==p.slots.length||
+    p.slots.some(x=>!object(x)||Object.keys(x).sort().join(",")!=="filled,label,slot"||!privateSlotOk(x.slot)||
+      typeof x.filled!=="boolean"||(x.slot.startsWith("custom:")?
+      typeof x.label!=="string"||Array.from(x.label).length>120:x.label!==null)))
+    throw Error("Private field references could not be verified");
+  return copy(p);
+}
 export function validateRecordLayout(rows,{owner,board,epoch},ancillary){
   const row=Array.isArray(rows)&&rows.length===1?rows[0]:null,p=row?.payload;
   const state=ancillary?.payload?.recordState,ready=ancillary?.payload?.recordCreate;
@@ -635,7 +664,7 @@ export function eligibleAncillaryChange(row,change){
 export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
     throw Error("Verified mixed-board scope required");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,specialDetails=null,operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -670,6 +699,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(recordLabels&&recordLabels.revision!==observed.revision)recordLabels=null;
     if(recordEditor&&recordEditor.revision!==observed.revision)recordEditor=null;
     if(recordLayout&&recordLayout.revision!==observed.revision)recordLayout=null;
+    if(privateEditor&&privateEditor.revision!==observed.revision)privateEditor=null;
     if(specialDetails&&specialDetails.revision!==observed.revision)specialDetails=null;
     ancillary=observed;return observed;
   }
@@ -701,6 +731,24 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
              !(result.status==="refused"&&result.version===null))throw Error("Unknown ancillary receipt");
     guard();return result;
   },epoch,{single:true});
+  const isPrivateOp=o=>object(o)&&!o.batch&&o.item===ANCILLARY&&uuid(o.id)&&version(o.base)&&o.base>0&&
+    o.base<Number.MAX_SAFE_INTEGER&&["pending","review"].includes(o.status)&&validPrivateMarker(o.intent);
+  const privateQueue=openTaskOutbox(owner,board,async op=>{
+    guard();
+    if(!isPrivateOp(op)||op.owner!==owner||op.board!==board||op.epoch!==epoch||op.status!=="pending")
+      throw Error("Private operation needs review");
+    await admitMixed();handoff.assertClear();guard();
+    // Only a value-free resolution is ever dispatched from this queue.
+    const result=(await scopedRead(scope,"private_record",{p_board:board,p_epoch:epoch,p_operation:op.id,
+      p_base:op.base,p_record:op.intent.record,p_slot:op.intent.slot,p_value:null}))[0];
+    guard();
+    if(!object(result))throw Error("Private operation receipt unavailable");
+    if(result.status==="replayed"){
+      if(result.version!==op.base+1||(await pullAncillary()).revision<result.version)throw Error("Private operation not confirmed");
+    }else if(result.status!=="blocked"||!version(result.version))throw Error("Private operation receipt requires review");
+    return result;
+  },epoch,{single:true});
+  const privateSendKey="wf_revision_outbox_v2:"+JSON.stringify([owner,board,epoch])+":send";
   const isChecklistOp=o=>object(o)&&!o.batch&&uuid(o.id)&&item(o.item)&&o.item!=="app:cost-requests"&&
     version(o.base)&&o.base>0&&o.base<Number.MAX_SAFE_INTEGER&&["pending","review"].includes(o.status)&&
     validMixedIntent(o.intent);
@@ -738,17 +786,18 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;specialDetails=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
       if(action){await action();guard();operations=(await queue.inspect()).operations;}
       if(handoffState.clear&&operations.length){
         const op=operations[0];
-        if(operations.length!==1||!(isAncillaryOp(op)||isChecklistOp(op)&&rows.some(r=>r.item===op.item)))
+        if(operations.length!==1||!(isPrivateOp(op)||isAncillaryOp(op)||isChecklistOp(op)&&rows.some(r=>r.item===op.item)))
           throw Error("Retained operation needs a compatible recovery view");
         if(op.status==="pending"){
-          if(isAncillaryOp(op))await ancillaryQueue.flush(isAncillaryOp);
+          if(isPrivateOp(op))await privateQueue.flush(isPrivateOp);
+          else if(isAncillaryOp(op))await ancillaryQueue.flush(isAncillaryOp);
           else await tasks.sync(op.item);
           guard();await refreshRows();
         }
@@ -813,6 +862,46 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       const details=validateRecordEditor(await scopedRead(scope,"read_record_editor",{p_board:board,p_record:record.id}),scope,ancillary,record.id);
       guard();recordEditor={revision:ancillary.revision,details};
     });
+  }
+  function revealPrivateFields(record){
+    if(!ready())return;
+    const base=ancillary.revision;
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary||ancillary.revision!==base)throw Error("Private record changed; refresh");
+      await admitMixed();
+      const details=validatePrivateFields(await scopedRead(scope,"read_private_fields",{p_board:board,p_record:record.id}),scope,ancillary,record.id);
+      guard();privateEditor={revision:ancillary.revision,details};
+    });
+  }
+  async function submitPrivate(observed,details,slot,value){
+    if(!ready()||observed.revision!==ancillary.revision||!details.slots.some(x=>x.slot===slot)||!validPrivateValue(slot,value))return;
+    const operation=crypto.randomUUID(),intent={field:"private_receipt",record:details.id,slot};
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;paint();
+    status.textContent="Submitting private replacement online…";
+    let failed=false;
+    try{
+      // Share the outbox send lock across tabs. A recovery resolver
+      // cannot cancel a still-active local submission.
+      await navigator.locks.request(privateSendKey,async()=>{
+        guard();handoff.assertClear();
+        await privateQueue.enqueue(ANCILLARY,observed.revision,intent,operation);
+        guard();await admitMixed();handoff.assertClear();guard();
+        const result=(await scopedRead(scope,"private_record",{p_board:board,p_epoch:epoch,p_operation:operation,
+          p_base:observed.revision,p_record:details.id,p_slot:slot,p_value:value}))[0];
+        if(!object(result)||!["applied","conflict","blocked","refused","id-reused"].includes(result.status)||
+           result.status==="applied"&&result.version!==observed.revision+1)throw Error("Private replacement not confirmed");
+      });
+    }catch{
+      failed=true;
+      if(inScope()){
+        error="Private replacement not confirmed; sync to resolve the value-free operation. Re-enter the value if it was not saved.";
+        try{operations=(await queue.inspect()).operations;}catch{}
+      }
+    }finally{value="";busy=false;}
+    if(inScope()){
+      if(failed)paint();
+      else run();
+    }
   }
   function submitAncillary(row,change){
     if(!ready()||!eligibleAncillaryChange(row,change))return;
@@ -950,12 +1039,12 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     review.hidden=handoffState.clear||!handoffState.rows;
     review.disabled=busy||!online()||!!error;
     const op=operations[0],row=op&&(op.item===ANCILLARY?ancillary:rows.find(r=>r.item===op.item));
-    keep.hidden=!(operations.length===1&&(isChecklistOp(op)||isAncillaryOp(op))&&op.status==="review"&&row);
+    keep.hidden=!(operations.length===1&&(isChecklistOp(op)||isAncillaryOp(op)||isPrivateOp(op))&&op.status==="review"&&row);
     keep.disabled=busy||!online()||!!error||!handoffState.clear;
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
     list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();
-    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;specialDetails=null;}
+    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;}
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Timeline and Inbox";specialPanel.append(heading);
       const state=ancillary.payload.specialState;
@@ -1082,6 +1171,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
             }
             if(!record.trashed){
               taskControl(line,"Edit record: "+label,ready()&&record.revision<Number.MAX_SAFE_INTEGER,()=>revealRecordEditor(record));
+              if(record.id.startsWith("__v:"))taskControl(line,"Replace private fields: "+label,ready()&&record.revision<Number.MAX_SAFE_INTEGER,()=>revealPrivateFields(record));
               const trash={kind:"trash_record",id:record.id};
               taskControl(line,"Move to Trash: "+label,ready()&&eligibleAncillaryChange(ancillary,trash),()=>{
                 if(confirm("Move this one record to Trash? Its complete original content is retained and it can be restored."))submitAncillary(ancillary,trash);
@@ -1089,6 +1179,39 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
             }
             recordsPanel.append(line);
           }
+        }
+        if(privateEditor&&privateEditor.revision===ancillary.revision){
+          const panel=document.createElement("section");panel.setAttribute("aria-label","Private field replacement");
+          const caption=document.createElement("p");
+          caption.textContent="Online only. Existing values are not loaded. Enter one replacement on a trusted device. Multiline input is visible while typing. No value is saved to the new local queue; interrupted changes may require re-entry. Existing database storage and history are unchanged.";
+          panel.append(caption);
+          const details=privateEditor.details,observed=ancillary;
+          if(!details.slots.length){const p=document.createElement("p");p.textContent="No verified private fields are available for this record.";panel.append(p);}
+          for(const field of details.slots){
+            const slot=field.slot,row=document.createElement("div"),label=document.createElement("label");
+            const labelName=slot.startsWith("custom:")?
+              "Custom "+(Number(slot.split(":")[1])+1)+" "+slot.split(":")[2]+(field.label?" ("+field.label+")":""):
+              privateFieldNames[slot];
+            const input=document.createElement(privateMultiline(slot)?"textarea":"input");
+            if(input.tagName==="INPUT")input.type=slot.endsWith(":label")?"text":"password";
+            else input.rows=3;
+            input.setAttribute("aria-label","New "+labelName);input.setAttribute("autocomplete","off");
+            input.spellcheck=false;label.textContent=labelName+(field.filled?" · saved":" · empty")+" ";
+            label.append(input);row.append(label);
+            const message=document.createElement("p");message.setAttribute("role","status");row.append(message);
+            taskControl(row,"Replace "+labelName,ready(),()=>{
+              const value=input.value;
+              if(!value||!validPrivateValue(slot,value)){message.textContent="Enter a supported nonempty replacement. Use the separate Clear action to empty a field.";return;}
+              if(!confirm("Replace this one saved field online? The entered value will not be retained in the local queue."))return;
+              input.value="";submitPrivate(observed,details,slot,value);
+            });
+            if(field.filled&&!slot.endsWith(":label"))taskControl(row,"Clear "+labelName,ready(),()=>{
+              if(confirm("Clear only this saved field? Existing recovery history remains unchanged.")){input.value="";submitPrivate(observed,details,slot,"");}
+            });
+            panel.append(row);
+          }
+          taskControl(panel,"Close private fields",ready(),()=>{privateEditor=null;paint();});
+          recordsPanel.append(panel);
         }
         if(recordEditor&&recordEditor.revision===ancillary.revision){
           const editor=document.createElement("section");editor.setAttribute("aria-label","Selected record editor");
@@ -1350,7 +1473,9 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     else if(busy)status.textContent="Synchronizing mixed checklists…";
     else if(error)status.textContent="Mixed checklist held: "+error;
     else if(!handoffState.clear)status.textContent="Review retained legacy evidence before editing.";
-    else if(operations.length)status.textContent=(op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record",...newRecordKinds,...recordLayoutKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
+    else if(operations.length)status.textContent=isPrivateOp(op)?
+      (op.status==="review"?"Private replacement not saved · acknowledge and re-enter if needed":"Private replacement receipt pending · sync to resolve"):
+      (op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record",...newRecordKinds,...recordLayoutKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
     else status.textContent="Mixed checklist ready · other records retained";
   }
   sync.onclick=()=>run();
@@ -1358,20 +1483,23 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     const observed=copy(handoffState.rows);
     run(async()=>{await handoff.review(observed);handoffState=await handoff.capture();});
   }};
-  keep.onclick=()=>{if(!keep.disabled&&!keep.hidden&&confirm("Keep the confirmed task and discard this reviewed checklist intent?")){
+  keep.onclick=()=>{if(!keep.disabled&&!keep.hidden&&confirm(isPrivateOp(operations[0])?
+    "Acknowledge that this private replacement was not saved? The original operation is sealed; re-enter the value if needed.":
+    "Keep the confirmed task and discard this reviewed checklist intent?")){
     const id=operations[0].id;
     run(async()=>{
       const op=operations.find(o=>o.id===id),row=op&&(op.item===ANCILLARY?ancillary:rows.find(r=>r.item===op.item));
-      if(!handoffState.clear||!(isChecklistOp(op)||isAncillaryOp(op))||op.status!=="review"||!row)throw Error("Review changed");
-      if(isAncillaryOp(op))await ancillaryQueue.resolveReview(id,row.revision,false);
+      if(!handoffState.clear||!(isChecklistOp(op)||isAncillaryOp(op)||isPrivateOp(op))||op.status!=="review"||!row)throw Error("Review changed");
+      if(isPrivateOp(op))await privateQueue.resolveReview(id,row.revision,false);
+      else if(isAncillaryOp(op))await ancillaryQueue.resolveReview(id,row.revision,false);
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;specialDetails=null;if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;specialDetails=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,
