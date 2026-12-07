@@ -1307,6 +1307,73 @@ def check_hosted_candidate(admin,connect,pwd):
             assert address_saved("__board")== (prior_board_rev+5,expected_board)
             print("PASS A2C private management: exact private templates, atomic order append, cancellation, custom append/protect/remove, original rows preserved")
 
+            # Synthetic Tapal sources: identity namespace, atomic creation,
+            # lost reply, stale revision, manual edits, Trash and source guards.
+            base=ancillary(address_scope)[3]
+            assert base==25
+            tap_id="__v:00000000-0000-4000-8000-000000005000"
+            tap_id2="__v:00000000-0000-4000-8000-000000005001"
+            tap_id3="__v:00000000-0000-4000-8000-000000005002"
+            source={"kind":"tapal_address","id":"synthetic-tapal-1","at":100,
+                "base":{"ctry":"JP","t":"Tapal fixture","last":"Fixture","postal_code":"123-4567",
+                        "street":"Original street","building":"Original building","ph":"000"}}
+            create_tap={"kind":"import_tapal","id":tap_id,"source":source}
+            def tap(n,b,c):
+                return rename_meta(n,b,c,board=address_scope)
+            def refs():
+                return db.execute("select * from public.wf_rev_read_tapal_refs(%s)",(address_scope,)).fetchone()
+            refs_before=refs()
+            assert refs_before[:4]==(UUID(FIRST),address_scope,EPOCH,base)
+            assert refs_before[4]["ready"]
+            assert "SYNTHETIC_SOURCE_BASE" not in json.dumps(refs_before[4])
+            assert any(x["ref"]["id"]=="synthetic-source" for x in refs_before[4]["refs"])
+            for i,bad in enumerate((
+                {**source,"id":"tapal_address:already-prefixed"},
+                {**source,"kind":"unknown"},
+                {**source,"at":-1},
+                {**source,"base":{**source["base"],"x":[]}},
+                {**source,"base":{**source["base"],"ctry":"IN"}},
+                {**source,"base":{**source["base"],"postal_code":"1234567"}},
+                {**source,"base":{**source["base"],"t":""}},
+                {**source,"base":{**source["base"],"ph":""}},
+                {**source,"base":{**source["base"],"pw":"not-address"}}
+            )):
+                assert tap(5100+i,base,{**create_tap,"source":bad})==("refused",None)
+            assert tap(5110,base,{**create_tap,"source":{**source,"id":"synthetic-source"}})==("blocked",base)
+            assert tap(5111,base,create_tap)==("applied",base+1)
+            assert tap(5111,base,create_tap)==("replayed",base+1)
+            assert tap(5111,base,{**create_tap,"id":tap_id2})==("id-reused",base+1)
+            assert tap(5112,base,{**create_tap,"id":tap_id2})==("conflict",base+1)
+            assert tap(5113,base+1,{**create_tap,"id":tap_id2})==("blocked",base+1)
+            rev,copy1=address_saved(tap_id)
+            assert rev==1 and copy1["r"]["f"]==source["base"]
+            assert copy1["r"]["src"]["id"]==source["id"] and json.loads(copy1["r"]["src"]["base"])==source["base"]
+            assert address_edit(5114,base+1,tap_id,"addr_street","Manual street")==("applied",base+2)
+            changed_source={**source,"at":101,"base":{**source["base"],"t":"Tapal changed","street":"Source changed",
+                "postal_code":"765-4321"}}
+            del changed_source["base"]["building"]
+            refresh={"kind":"refresh_tapal","id":tap_id,"source":changed_source}
+            assert tap(5115,base+2,{**refresh,"source":{**changed_source,"at":99}})==("blocked",base+2)
+            assert tap(5116,base+2,{**refresh,"source":{**changed_source,"id":"wrong-source"}})==("blocked",base+2)
+            assert tap(5117,base+2,refresh)==("applied",base+3)
+            assert tap(5117,base+2,refresh)==("replayed",base+3)
+            rev,copy2=address_saved(tap_id)
+            assert rev==3 and copy2["r"]["f"]=={**source["base"],"t":"Tapal changed","street":"Manual street","postal_code":"765-4321"}
+            assert copy2["r"]["src"]["at"]==101 and json.loads(copy2["r"]["src"]["base"])==changed_source["base"]
+            assert tap(5118,base+3,refresh)==("blocked",base+3)
+            sender={"kind":"tapal_sender","id":source["id"],"at":100,"base":{"ctry":"IN","t":"Sender fixture","pin":"123456","house":"Fixture house"}}
+            assert tap(5119,base+3,{"kind":"import_tapal","id":tap_id2,"source":sender})==("applied",base+4)
+            assert tap(5120,base+4,{"kind":"trash_record","id":tap_id})==("applied",base+5)
+            assert tap(5121,base+5,{**create_tap,"id":tap_id3})==("blocked",base+5)
+            assert tap(5122,base+5,{**refresh,"source":{**changed_source,"at":102}})==("blocked",base+5)
+            state=refs()[4]
+            assert any(x["record"]==tap_id and x["trashed"] for x in state["refs"])
+            assert "Manual street" not in json.dumps(state) and "Tapal changed" not in json.dumps(state)
+            expected_board["meta"]["vord"].extend([tap_id[4:],tap_id2[4:]])
+            assert address_saved("__board")== (prior_board_rev+7,expected_board)
+            print("PASS A2C Tapal: exact source mapping, scoped refs, receipt replay, duplicate and Trash holds, non-destructive refresh")
+
+
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -1331,6 +1398,7 @@ def check_hosted_candidate(admin,connect,pwd):
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
+            assert not db.execute("select * from public.wf_rev_read_tapal_refs('mixed-address')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_editor('unsupported','__v:restore')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_layout('mixed-due')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_editor('mixed-address','__v:jp')").fetchall()
@@ -1376,7 +1444,7 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(103,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(108,)
     assert admin.execute("""select exists(select 1 from public.weekly_focus_history where user_id=%s and board_id='mixed-address'
         and item_key='__v:credential' and old_payload#>>'{r,f,x,1,v}'='SYNTHETIC_ADDED_VALUE'
         and old_payload#>'{r,f,x,1,s}'='1'::jsonb)""",(FIRST,)).fetchone()==(True,)

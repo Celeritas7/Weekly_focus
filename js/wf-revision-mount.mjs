@@ -1039,7 +1039,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // Keep the form attached until the write is confirmed so a storage
     // refusal cannot erase the user's input.
     status.textContent=newRecordKinds.includes(change.kind)?"Retaining new record draft…":
-      change.kind==="edit_record"?"Retaining record edit draft…":"Retaining record layout draft…";
+      ["edit_record","refresh_tapal"].includes(change.kind)?"Retaining record edit draft…":"Retaining record layout draft…";
     sync.disabled=true;
     const controls=Array.from(message.parentElement.querySelectorAll("input,select,textarea,button")).filter(el=>!el.disabled);
     for(const el of controls)el.disabled=true;
@@ -1061,7 +1061,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(!ready()||typeof client.readTapal!=="function")return;
     parent.replaceChildren();
     const message=document.createElement("p");message.textContent="Reading verified Tapal addresses…";parent.append(message);
-    const stillCurrent=()=>ready()&&parent.isConnected&&ancillary?.revision===observed.revision;
+    const stillCurrent=()=>ready()&&parent.isConnected&&message.parentElement===parent&&ancillary?.revision===observed.revision;
     try{
       await admitMixed();if(!stillCurrent())return;
       const [items,refs]=await Promise.all([client.readTapal({...scope,current:()=>inScope()&&online()}),
