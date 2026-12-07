@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the eighteen namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the nineteen namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,18);assert.equal(client.from,undefined);
+  assert.equal(calls.length,19);assert.equal(client.from,undefined);
 });
 
 
@@ -730,4 +730,39 @@ test("new separated record creation has exact template fields and verified order
   for(const readiness of [null,{chat:true},{chat:true,vault:1},{chat:true,vault:true,extra:true}])
     assert.throws(()=>validateAncillaryRows([{...row,payload:{...payload,recordCreate:readiness}}],scope),/Ancillary projection needs review/);
   assert(!JSON.stringify(observed).includes("New discussion"));
+});
+
+
+test("folder and order layout is scoped, content-free except requested folder names, and exact",async()=>{
+  const {validateRecordLayout,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const state={held:0,records:[
+    {id:"__c:a",revision:1,trashed:false,starred:false},{id:"__c:b",revision:2,trashed:false,starred:true},
+    {id:"__c:trash",revision:1,trashed:true,starred:false},{id:"__v:a",revision:1,trashed:false,starred:null}]};
+  const observed={revision:7,payload:{recordCreate:{chat:true,vault:true},recordState:state}};
+  const payload={chat:["__c:b","__c:a"],vault:["__v:a"],folders:[{id:"unsorted",name:"Unsorted",custom:false,hue:""},
+    {id:"my folder",name:"My folder",custom:true,hue:"255"}]};
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload};
+  assert.deepEqual(validateRecordLayout([row],scope,observed),payload);
+  for(const bad of [{...row,owner_id:OTHER},{...row,revision:8},{...row,epoch:OTHER},
+    {...row,payload:{...payload,chat:["__c:a","__c:trash"]}},{...row,payload:{...payload,chat:["__c:a","__c:a"]}},
+    {...row,payload:{...payload,vault:null}},{...row,payload:{...payload,folders:[{...payload.folders[0],secret:"hidden"}]}},
+    {...row,payload:{...payload,folders:[...payload.folders,{...payload.folders[1]}]}},
+    {...row,payload:{...payload,folders:[{...payload.folders[0],hue:"360"}]}}])
+    assert.throws(()=>validateRecordLayout([bad],scope,observed),/Record layout could not be verified/);
+  const held={...observed,payload:{...observed.payload,recordCreate:{chat:true,vault:false}}};
+  assert.deepEqual(validateRecordLayout([{...row,payload:{...payload,vault:null,folders:null}}],scope,held).chat,payload.chat);
+  const swap={kind:"swap_records",id:"__c:a",peer:"__c:b"};
+  const folder={kind:"create_record_folder",id:"My folder"};
+  const hue={kind:"set_record_folder_hue",id:"my folder",value:"255"};
+  for(const x of [swap,folder,hue,{...hue,value:""}]){
+    assert.equal(validAncillaryChange(x),true);
+    assert.equal(eligibleAncillaryChange(observed,x),true);
+  }
+  for(const x of [{...swap,peer:"__v:a"},{...swap,peer:swap.id},{...swap,order:[]},{...folder,id:"Unsorted"},
+    {...folder,id:"@vault"},{...folder,id:"__proto__"},{...folder,id:"constructor"},{...folder,id:""},
+    {...hue,id:"My folder"},{...hue,value:255},{...hue,value:"360"},{...hue,replace:{}}])
+    assert.equal(validAncillaryChange(x),false);
+  assert.equal(eligibleAncillaryChange(observed,{...swap,peer:"__c:trash"}),false);
+  assert.equal(eligibleAncillaryChange(held,folder),false);
 });

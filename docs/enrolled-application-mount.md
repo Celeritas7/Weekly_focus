@@ -605,3 +605,42 @@ Legacy board-clock/order compatibility and physical-device tests
 remain activation gates. Both UNQUALIFIED installation guards and
 the false production release switch remain; no hosted installation,
 enrollment, activation or additional expenditure is authorized.
+
+
+## A2C — Shared custom folder definitions and stored record order
+
+The existing shared `meta.cfolders` and `meta.cfoldHue` formats are
+retained. The typed candidate can append one new custom folder, set
+one existing folder's colour using the original palette, or clear its
+override to return to automatic colour. Names from inventory cards,
+custom folders and retained records are checked together, with
+case-insensitive collision and reserved-name holds. Old definitions,
+stale colour keys, assignments and all record bodies remain unchanged.
+Malformed metadata or ambiguous record namespaces hold folder edits.
+
+For `meta.cord` and `meta.vord`, only a swap of two adjacent live
+records in the verified order is admitted. The complete original
+array is retained, including all reserved and Trash positions; the
+two live IDs exchange their slots without changing any other slot.
+The original record rows, inner and outer record clocks and other
+board metadata are untouched. A separate server-side row fence
+reconstructs the exact allowed change. Each receipt retains the
+previous affected metadata and its presence flag, with existing
+board revision, owner and epoch checks and original operation ID.
+
+The mounted editor loads the layout and record labels explicitly
+online; folder names and the layout do not expand the durable
+ancillary projection. Submitted layout changes use the same
+local-first typed draft retention as creation. Node, disposable
+PostgreSQL and mounted Chromium tests cover invalid input,
+collisions, reserved positions, Trash and restoration, stale and
+foreign scopes, private projection and lost-response replay.
+
+The stored order controls do not change the legacy Chats view's
+recent-activity sorting, which remains as originally implemented.
+Renaming/deleting shared folders across existing records, structured
+Vault and credential editing, Tapal compatibility, inline migration
+and full offline mixed editing remain separate. Both UNQUALIFIED
+guards and the disabled production release switch remain. No hosted
+SQL, permissions, enrollment, activation or additional expenditure
+is authorized.

@@ -315,6 +315,9 @@ BEGIN
        IF wf_revision_private.record_order_append_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
          -- The exact order append is paired with the new separated row.
          NULL;
+       ELSIF wf_revision_private.record_layout_change_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
+         -- Exact folder metadata edit or adjacent active-record swap.
+         NULL;
        ELSIF wf_revision_private.goal_aux_change_ok(OLD.payload,NEW.payload) THEN
          -- Exact one-link or one-lead transition; no unrelated field change.
          NULL;
@@ -1576,6 +1579,202 @@ GRANT EXECUTE ON FUNCTION wf_revision_private.record_new_payload(jsonb,bigint),
  wf_revision_private.record_new_ok(text,jsonb),wf_revision_private.record_create_order(uuid,text,text,jsonb,text),
  wf_revision_private.record_order_append_ok(uuid,text,jsonb,jsonb) TO wf_revision_writer;
 
+
+-- Shared legacy folder definitions and order-only record movement.
+-- Return only live, verified IDs; reserved IDs and Trash remain in the
+-- complete stored array, never in the movement controls.
+CREATE FUNCTION wf_revision_private.record_live_order(p_owner uuid,p_board text,p_prefix text,p_meta jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE original jsonb; result jsonb;
+BEGIN
+ original:=wf_revision_private.record_create_order(p_owner,p_board,p_prefix,p_meta,NULL);
+ IF original IS NULL THEN RETURN NULL; END IF;
+ SELECT coalesce(jsonb_agg(to_jsonb(e.item_key) ORDER BY a.ord),'[]'::jsonb) INTO result
+ FROM jsonb_array_elements_text(original) WITH ORDINALITY a(id,ord)
+ JOIN public.weekly_focus_entries e ON e.user_id=p_owner AND e.board_id=p_board AND e.item_key=p_prefix||a.id
+ WHERE NOT e.removed AND NOT wf_revision_private.record_trashed(e.payload);
+ RETURN result;
+END $$;
+
+CREATE FUNCTION wf_revision_private.record_folder_name_ok(p_name text)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(length(p_name) BETWEEN 1 AND 80 AND p_name=btrim(p_name)
+   AND p_name !~ '[[:cntrl:]]' AND left(p_name,1)<>'@'
+   AND lower(p_name) NOT IN ('__proto__','constructor','prototype','__definegetter__','__definesetter__','__lookupgetter__','__lookupsetter__'),false)
+$$;
+
+-- A conservative read of the existing shared folder namespace. Include
+-- folder names from inventory cards and all retained records, even trash.
+-- Never expose record content or infer a repair for ambiguous metadata.
+CREATE FUNCTION wf_revision_private.record_folder_layout(p_owner uuid,p_board text,p_meta jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE custom_folders jsonb; hues jsonb; cards jsonb; result jsonb;
+BEGIN
+ IF wf_revision_private.record_create_order(p_owner,p_board,'__c:',p_meta,NULL) IS NULL
+    OR wf_revision_private.record_create_order(p_owner,p_board,'__v:',p_meta,NULL) IS NULL THEN RETURN NULL; END IF;
+ custom_folders:=coalesce(p_meta#>'{meta,cfolders}','[]'::jsonb);
+ hues:=coalesce(p_meta#>'{meta,cfoldHue}','{}'::jsonb);
+ IF jsonb_typeof(custom_folders) IS DISTINCT FROM 'array' OR jsonb_typeof(hues) IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(custom_folders) x
+      WHERE jsonb_typeof(x) IS DISTINCT FROM 'string' OR NOT wf_revision_private.record_folder_name_ok(x#>>'{}'))
+    OR (SELECT count(DISTINCT lower(x)) FROM jsonb_array_elements_text(custom_folders) x)<>jsonb_array_length(custom_folders)
+    OR EXISTS(SELECT FROM jsonb_each(hues) h WHERE NOT wf_revision_private.record_folder_name_ok(h.key)
+      OR h.key<>lower(h.key) OR jsonb_typeof(h.value) IS DISTINCT FROM 'number'
+      OR NOT wf_revision_private.record_edit_value_ok('hue',h.value))
+    THEN RETURN NULL; END IF;
+ SELECT i.apps||i.study||i.office INTO cards FROM public.weekly_focus_inventory i
+ WHERE i.user_id=p_owner AND i.board_id=p_board AND jsonb_typeof(i.apps)='array'
+   AND jsonb_typeof(i.study)='array' AND jsonb_typeof(i.office)='array';
+ IF cards IS NULL OR EXISTS(SELECT FROM jsonb_array_elements(cards) c
+   WHERE jsonb_typeof(c) IS DISTINCT FROM 'object' OR
+     (c ? 'group' AND jsonb_typeof(c->'group') NOT IN ('string','null')) OR
+     (coalesce(c->>'group','')<>'' AND NOT wf_revision_private.record_folder_name_ok(c->>'group')))
+   THEN RETURN NULL; END IF;
+ IF EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=p_owner AND e.board_id=p_board
+   AND left(e.item_key,4) IN ('__c:','__v:')
+   AND ((e.payload#>'{r,fold}' IS NOT NULL AND jsonb_typeof(e.payload#>'{r,fold}') NOT IN ('string','null'))
+     OR (coalesce(e.payload#>>'{r,fold}','')<>'' AND NOT wf_revision_private.record_folder_name_ok(e.payload#>>'{r,fold}'))))
+   THEN RETURN NULL; END IF;
+ WITH names AS (
+   SELECT 'Unsorted'::text AS name,0 AS priority
+   UNION ALL SELECT x,1 FROM jsonb_array_elements_text(custom_folders) x
+   UNION ALL SELECT c->>'group',2 FROM jsonb_array_elements(cards) c WHERE coalesce(c->>'group','')<>''
+   UNION ALL SELECT e.payload#>>'{r,fold}',3 FROM public.weekly_focus_entries e
+      WHERE e.user_id=p_owner AND e.board_id=p_board AND left(e.item_key,4) IN ('__c:','__v:')
+        AND coalesce(e.payload#>>'{r,fold}','')<>''
+ ), unique_names AS (
+   SELECT DISTINCT ON (lower(name)) lower(name) AS id,name FROM names ORDER BY lower(name),priority,name
+ )
+ SELECT coalesce(jsonb_agg(jsonb_build_object('id',n.id,'name',n.name,'custom',
+    EXISTS(SELECT FROM jsonb_array_elements_text(custom_folders) x WHERE lower(x)=n.id),
+    'hue',coalesce(hues->>n.id,'')) ORDER BY n.id),'[]'::jsonb) INTO result
+ FROM unique_names n;
+ RETURN result;
+END $$;
+
+-- Both the typed writer and the independent row fence reconstruct only
+-- a permitted exact transformation. No arbitrary order or metadata JSON.
+CREATE FUNCTION wf_revision_private.record_layout_change(p_owner uuid,p_board text,p_old jsonb,p_change jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE kind text:=p_change->>'kind'; k text:=p_change->>'id'; peer text:=p_change->>'peer';
+ prefix text; field text; original jsonb; live jsonb; first_pos int; second_pos int;
+ first_live int; second_live int; folders jsonb; hues jsonb; hue jsonb; custom_folders jsonb;
+BEGIN
+ IF kind='swap_records' THEN
+   prefix:=left(k,4);
+   IF prefix NOT IN ('__c:','__v:') OR left(peer,4) IS DISTINCT FROM prefix OR k=peer THEN RETURN NULL; END IF;
+   field:=CASE WHEN prefix='__c:' THEN 'cord' ELSE 'vord' END;
+   original:=wf_revision_private.record_create_order(p_owner,p_board,prefix,p_old,NULL);
+   live:=wf_revision_private.record_live_order(p_owner,p_board,prefix,p_old);
+   IF original IS NULL OR live IS NULL THEN RETURN NULL; END IF;
+   SELECT (ord-1)::int INTO first_live FROM jsonb_array_elements_text(live) WITH ORDINALITY a(id,ord) WHERE a.id=k;
+   SELECT (ord-1)::int INTO second_live FROM jsonb_array_elements_text(live) WITH ORDINALITY a(id,ord) WHERE a.id=peer;
+   IF first_live IS NULL OR second_live IS NULL OR abs(first_live-second_live)<>1 THEN RETURN NULL; END IF;
+   SELECT (ord-1)::int INTO first_pos FROM jsonb_array_elements_text(original) WITH ORDINALITY a(id,ord) WHERE a.id=substr(k,5);
+   SELECT (ord-1)::int INTO second_pos FROM jsonb_array_elements_text(original) WITH ORDINALITY a(id,ord) WHERE a.id=substr(peer,5);
+   IF first_pos IS NULL OR second_pos IS NULL THEN RETURN NULL; END IF;
+   original:=jsonb_set(jsonb_set(original,ARRAY[first_pos::text],to_jsonb(substr(peer,5)),false),
+      ARRAY[second_pos::text],to_jsonb(substr(k,5)),false);
+   RETURN jsonb_set(p_old,ARRAY['meta',field],original,false);
+ END IF;
+ folders:=wf_revision_private.record_folder_layout(p_owner,p_board,p_old);
+ IF folders IS NULL OR NOT wf_revision_private.record_folder_name_ok(k) THEN RETURN NULL; END IF;
+ hues:=coalesce(p_old#>'{meta,cfoldHue}','{}'::jsonb);
+ IF kind='create_record_folder' THEN
+   IF lower(k)='unsorted' OR hues ? lower(k) OR EXISTS(SELECT FROM jsonb_array_elements(folders) a WHERE a->>'id'=lower(k))
+      THEN RETURN NULL; END IF;
+   custom_folders:=coalesce(p_old#>'{meta,cfolders}','[]'::jsonb);
+   RETURN jsonb_set(p_old,'{meta,cfolders}',custom_folders||jsonb_build_array(k),true);
+ ELSIF kind='set_record_folder_hue' THEN
+   IF k<>lower(k) OR NOT EXISTS(SELECT FROM jsonb_array_elements(folders) a WHERE a->>'id'=k)
+     THEN RETURN NULL; END IF;
+   hue:=wf_revision_private.record_edit_value('hue',p_change->'value');
+   IF NOT wf_revision_private.record_edit_value_ok('hue',hue) THEN RETURN NULL; END IF;
+   IF hue='null'::jsonb THEN
+     IF NOT (hues ? k) THEN RETURN NULL; END IF;
+     hues:=hues-k;
+   ELSE
+     IF hues->k IS NOT DISTINCT FROM hue THEN RETURN NULL; END IF;
+     hues:=jsonb_set(hues,ARRAY[k],hue,true);
+   END IF;
+   RETURN jsonb_set(p_old,'{meta,cfoldHue}',hues,true);
+ END IF;
+ RETURN NULL;
+END $$;
+
+CREATE FUNCTION wf_revision_private.record_layout_change_ok(p_owner uuid,p_board text,p_old jsonb,p_new jsonb)
+RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE field text; prefix text; a jsonb; z jsonb; keys text[]; expected jsonb; k text; v jsonb;
+BEGIN
+ FOREACH field IN ARRAY ARRAY['cord','vord'] LOOP
+   a:=p_old#>ARRAY['meta',field]; z:=p_new#>ARRAY['meta',field];
+   IF a IS NOT DISTINCT FROM z OR jsonb_typeof(a) IS DISTINCT FROM 'array' OR jsonb_typeof(z) IS DISTINCT FROM 'array' THEN CONTINUE; END IF;
+   IF jsonb_array_length(a)<>jsonb_array_length(z) THEN CONTINUE; END IF;
+   SELECT array_agg(x.id ORDER BY x.ord) INTO keys
+   FROM jsonb_array_elements_text(a) WITH ORDINALITY x(id,ord)
+   JOIN jsonb_array_elements_text(z) WITH ORDINALITY y(id,ord) USING(ord)
+   WHERE x.id IS DISTINCT FROM y.id;
+   IF coalesce(array_length(keys,1),0)<>2 THEN CONTINUE; END IF;
+   prefix:=CASE WHEN field='cord' THEN '__c:' ELSE '__v:' END;
+   expected:=wf_revision_private.record_layout_change(p_owner,p_board,p_old,
+     jsonb_build_object('kind','swap_records','id',prefix||keys[1],'peer',prefix||keys[2]));
+   IF expected IS NOT NULL AND p_new=expected THEN RETURN true; END IF;
+ END LOOP;
+ a:=p_old#>'{meta,cfolders}'; z:=p_new#>'{meta,cfolders}';
+ IF a IS DISTINCT FROM z AND jsonb_typeof(z)='array' THEN
+   IF jsonb_array_length(z)>0 THEN
+     k:=z->>(jsonb_array_length(z)-1);
+     expected:=wf_revision_private.record_layout_change(p_owner,p_board,p_old,jsonb_build_object('kind','create_record_folder','id',k));
+     IF expected IS NOT NULL AND p_new=expected THEN RETURN true; END IF;
+   END IF;
+ END IF;
+ a:=coalesce(p_old#>'{meta,cfoldHue}','{}'::jsonb); z:=p_new#>'{meta,cfoldHue}';
+ IF a IS DISTINCT FROM z AND jsonb_typeof(a)='object' AND jsonb_typeof(z)='object' THEN
+   SELECT array_agg(q.key) INTO keys FROM
+     (SELECT key FROM jsonb_object_keys(a) key UNION SELECT key FROM jsonb_object_keys(z) key) q
+     WHERE a->q.key IS DISTINCT FROM z->q.key;
+   IF coalesce(array_length(keys,1),0)=1 THEN
+     k:=keys[1];v:=z->k;
+     expected:=wf_revision_private.record_layout_change(p_owner,p_board,p_old,
+       jsonb_build_object('kind','set_record_folder_hue','id',k,'value',coalesce(v#>>'{}','')));
+     IF expected IS NOT NULL AND p_new=expected THEN RETURN true; END IF;
+   END IF;
+ END IF;
+ RETURN false;
+END $$;
+
+REVOKE ALL ON FUNCTION wf_revision_private.record_live_order(uuid,text,text,jsonb),
+ wf_revision_private.record_folder_name_ok(text),wf_revision_private.record_folder_layout(uuid,text,jsonb),
+ wf_revision_private.record_layout_change(uuid,text,jsonb,jsonb),wf_revision_private.record_layout_change_ok(uuid,text,jsonb,jsonb)
+ FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.record_live_order(uuid,text,text,jsonb),
+ wf_revision_private.record_folder_name_ok(text),wf_revision_private.record_folder_layout(uuid,text,jsonb),
+ wf_revision_private.record_layout_change(uuid,text,jsonb,jsonb),wf_revision_private.record_layout_change_ok(uuid,text,jsonb,jsonb)
+ TO wf_revision_writer;
+
+CREATE FUNCTION wf_revision_private.read_record_layout(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,i.revision,jsonb_build_object(
+   'chat',CASE WHEN b.revision<9007199254740991 THEN wf_revision_private.record_live_order(s.owner_id,s.board_id,'__c:',b.payload) END,
+   'vault',CASE WHEN b.revision<9007199254740991 THEN wf_revision_private.record_live_order(s.owner_id,s.board_id,'__v:',b.payload) END,
+   'folders',CASE WHEN b.revision<9007199254740991 THEN wf_revision_private.record_folder_layout(s.owner_id,s.board_id,b.payload) END)
+ FROM wf_revision_private.read_scope(p_board) s
+ JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
+ LEFT JOIN public.weekly_focus_entries b ON b.user_id=s.owner_id AND b.board_id=s.board_id AND b.item_key='__board' AND NOT b.removed
+ WHERE s.mode='mixed'
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.read_record_layout(text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.read_record_layout(text) TO wf_revision_writer;
+CREATE FUNCTION public.wf_rev_read_record_layout(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.read_record_layout(p_board)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_record_layout(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_record_layout(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_record_layout(text) TO authenticated;
+
 CREATE FUNCTION wf_revision_private.record_change_ok(p_key text,p_old jsonb,p_new jsonb) RETURNS boolean
 LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE field text; path text[]; v jsonb; expected jsonb;
@@ -1868,7 +2067,7 @@ BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','create_record_folder','set_record_folder_hue','swap_records','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
@@ -1895,6 +2094,17 @@ BEGIN
     OR (kind='set_group_archived' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb
        OR jsonb_typeof(p_change->'on') IS DISTINCT FROM 'boolean'))
     OR (kind IN ('create_chat','create_vault') AND wf_revision_private.record_new_payload(p_change,1) IS NULL)
+    OR (kind='create_record_folder' AND ((p_change-ARRAY['kind','id'])<>'{}'::jsonb
+      OR NOT wf_revision_private.record_folder_name_ok(target_id) OR lower(target_id)='unsorted'))
+    OR (kind='set_record_folder_hue' AND ((p_change-ARRAY['kind','id','value'])<>'{}'::jsonb
+      OR NOT wf_revision_private.record_folder_name_ok(target_id) OR target_id<>lower(target_id)
+      OR jsonb_typeof(p_change->'value') IS DISTINCT FROM 'string'
+      OR NOT wf_revision_private.record_edit_value_ok('hue',wf_revision_private.record_edit_value('hue',p_change->'value'))))
+    OR (kind='swap_records' AND ((p_change-ARRAY['kind','id','peer'])<>'{}'::jsonb
+      OR target_id !~ '^(__v|__c):[^[:cntrl:]]+$' OR length(target_id)>256
+      OR jsonb_typeof(p_change->'peer') IS DISTINCT FROM 'string'
+      OR p_change->>'peer' !~ '^(__v|__c):[^[:cntrl:]]+$' OR length(p_change->>'peer')>256
+      OR left(target_id,4)<>left(p_change->>'peer',4) OR target_id=p_change->>'peer'))
     OR (kind IN ('restore_record','trash_record') AND ((p_change-ARRAY['kind','id'])<>'{}'::jsonb
        OR target_id !~ '^(__v|__c):[^[:cntrl:]]+$' OR length(target_id)>256))
     OR (kind='set_chat_star' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb
@@ -1998,6 +2208,19 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=special_key RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Timeline/Inbox record change not confirmed'; END IF;
+ ELSIF kind IN ('create_record_folder','set_record_folder_hue','swap_records') THEN
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
+   IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   changed:=wf_revision_private.record_layout_change(actor,p_board,e.payload,p_change);
+   IF changed IS NULL OR changed=e.payload THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   order_field:=CASE WHEN kind='create_record_folder' THEN 'cfolders' WHEN kind='set_record_folder_hue' THEN 'cfoldHue'
+     WHEN left(target_id,4)='__c:' THEN 'cord' ELSE 'vord' END;
+   retained:=jsonb_build_object('field',order_field,'previous',e.payload#>ARRAY['meta',order_field],
+     'previousPresent',(e.payload#>ARRAY['meta',order_field] IS NOT NULL));
+   UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+     WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
+   IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Record layout change not confirmed'; END IF;
  ELSIF kind IN ('create_chat','create_vault') THEN
    record_prefix:=left(target_id,4);
    order_field:=CASE WHEN record_prefix='__c:' THEN 'cord' ELSE 'vord' END;

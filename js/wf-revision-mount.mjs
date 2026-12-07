@@ -22,7 +22,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({rpc(name,args){
@@ -345,6 +345,9 @@ const recordValueOk=(field,v)=>{
   return (field==="note"?n<=16000:field==="body"&&n<=50000)&&!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(v);
 };
 const newRecordKinds=["create_chat","create_vault"];
+const recordLayoutKinds=["create_record_folder","set_record_folder_hue","swap_records"];
+const recordFolderNameOk=v=>recordValueOk("folder",v)&&v!==""&&!v.startsWith("@")&&
+  !["__proto__","constructor","prototype","__definegetter__","__definesetter__","__lookupgetter__","__lookupsetter__"].includes(v.toLowerCase());
 const vaultRecordCategories=Object.freeze({link:"Links",implink:"Important links",vchat:"Chats in Vault",prompt:"Prompts"});
 const promptTools=["Claude Chat","Claude Code","Other"];
 function validNewRecord(change,keys){
@@ -380,6 +383,11 @@ export function validAncillaryChange(change){
     }
   }
   if(newRecordKinds.includes(change.kind))return validNewRecord(change,keys);
+  if(change.kind==="create_record_folder")return keys==="id,kind"&&recordFolderNameOk(change.id)&&change.id.toLowerCase()!=="unsorted";
+  if(change.kind==="set_record_folder_hue")return keys==="id,kind,value"&&recordFolderNameOk(change.id)&&
+    change.id===change.id.toLowerCase()&&recordValueOk("hue",change.value);
+  if(change.kind==="swap_records")return keys==="id,kind,peer"&&recordKey(change.id)&&recordKey(change.peer)&&
+    change.id!==change.peer&&change.id.slice(0,4)===change.peer.slice(0,4);
   if(change.kind==="edit_record")return keys==="field,id,kind,value"&&recordKey(change.id)&&
     recordFields(change.id).includes(change.field)&&recordValueOk(change.field,change.value);
   if(["restore_record","trash_record"].includes(change.kind))return keys==="id,kind"&&recordKey(change.id);
@@ -435,6 +443,28 @@ export function validateRecordEditor(rows,{owner,board,epoch},ancillary,id){
      !object(p.fields)||!Object.keys(p.fields).every(k=>recordFields(id).includes(k)&&typeof p.fields[k]==="string"&&
        (!recordChoices(k)||recordValueOk(k,p.fields[k]))))
     throw Error("Record editor could not be verified");
+  return copy(p);
+}
+// The layout is deliberately requested on demand; folder names and
+// labels never expand the durable ancillary snapshot.
+export function validateRecordLayout(rows,{owner,board,epoch},ancillary){
+  const row=Array.isArray(rows)&&rows.length===1?rows[0]:null,p=row?.payload;
+  const state=ancillary?.payload?.recordState,ready=ancillary?.payload?.recordCreate;
+  if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||row.revision!==ancillary?.revision||
+     !validRecordState(state)||!object(ready)||!object(p)||Object.keys(p).sort().join(",")!=="chat,folders,vault")
+    throw Error("Record layout could not be verified");
+  for(const [kind,prefix] of [["chat","__c:"],["vault","__v:"]]){
+    const ids=p[kind],expected=state.records.filter(r=>!r.trashed&&r.id.startsWith(prefix)).map(r=>r.id).sort();
+    if(ready[kind]===false?ids!==null:ready[kind]!==true||!Array.isArray(ids)||
+       ids.some(id=>!recordKey(id)||!id.startsWith(prefix))||canonical(ids.slice().sort())!==canonical(expected))
+      throw Error("Record layout could not be verified");
+  }
+  if(p.folders!==null&&(!ready.chat||!ready.vault||!Array.isArray(p.folders)||
+    p.folders.some(x=>!object(x)||Object.keys(x).sort().join(",")!=="custom,hue,id,name"||
+      !recordFolderNameOk(x.id)||!recordFolderNameOk(x.name)||x.id!==x.name.toLowerCase()||
+      typeof x.custom!=="boolean"||!recordValueOk("hue",x.hue))||
+    new Set(p.folders.map(x=>x.id)).size!==p.folders.length||!p.folders.some(x=>x.id==="unsorted")))
+    throw Error("Record layout could not be verified");
   return copy(p);
 }
 export function validSpecialState(p){
@@ -509,6 +539,13 @@ export function eligibleAncillaryChange(row,change){
     // The server compares the actual existing day/place, not cached details.
     return true;
   }
+  if(change.kind==="swap_records"){
+    const state=p?.recordState;
+    return p?.recordCreate?.[change.id.startsWith("__c:")?"chat":"vault"]===true&&validRecordState(state)&&
+      [change.id,change.peer].every(id=>state.records.some(r=>r.id===id&&!r.trashed));
+  }
+  if(["create_record_folder","set_record_folder_hue"].includes(change.kind))
+    return p?.recordCreate?.chat===true&&p.recordCreate.vault===true;
   if(newRecordKinds.includes(change.kind)){
     return p?.recordCreate?.[change.kind==="create_chat"?"chat":"vault"]===true&&
       validRecordState(p.recordState)&&!p.recordState.records.some(r=>r.id===change.id);
@@ -553,7 +590,7 @@ export function eligibleAncillaryChange(row,change){
 export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
     throw Error("Verified mixed-board scope required");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,specialDetails=null,operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,specialDetails=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -587,6 +624,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     await queue.observe(ANCILLARY,observed.revision,observed.payload);guard();
     if(recordLabels&&recordLabels.revision!==observed.revision)recordLabels=null;
     if(recordEditor&&recordEditor.revision!==observed.revision)recordEditor=null;
+    if(recordLayout&&recordLayout.revision!==observed.revision)recordLayout=null;
     if(specialDetails&&specialDetails.revision!==observed.revision)specialDetails=null;
     ancillary=observed;return observed;
   }
@@ -655,7 +693,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";recordLabels=null;recordEditor=null;specialDetails=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;specialDetails=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
@@ -708,6 +746,17 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       await admitMixed();
       const labels=validateRecordLabels(await scopedRead(scope,"read_record_labels",{p_board:board}),scope,ancillary);
       guard();recordLabels={revision:ancillary.revision,labels};
+    });
+  }
+  function revealRecordLayout(){
+    if(!ready())return;
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary)throw Error("Record layout review is held");
+      await admitMixed();
+      const details=validateRecordLayout(await scopedRead(scope,"read_record_layout",{p_board:board}),scope,ancillary);
+      guard();
+      const labels=validateRecordLabels(await scopedRead(scope,"read_record_labels",{p_board:board}),scope,ancillary);
+      guard();recordLayout={revision:ancillary.revision,details,labels};
     });
   }
   function revealRecordEditor(record){
@@ -767,7 +816,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // outbox lock). Never advertise a ready board while that is pending.
     // Keep the form attached until the write is confirmed so a storage
     // refusal cannot erase the user's input.
-    status.textContent="Retaining new record draft…";
+    status.textContent=newRecordKinds.includes(change.kind)?"Retaining new record draft…":"Retaining record layout draft…";
     sync.disabled=true;
     const controls=Array.from(message.parentElement.querySelectorAll("input,select,textarea,button")).filter(el=>!el.disabled);
     for(const el of controls)el.disabled=true;
@@ -778,7 +827,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       if(inScope()){
         for(const el of controls)el.disabled=false;
         message.textContent="Could not retain this draft. Review and retry before leaving the form.";
-        status.textContent=online()?"New record draft not retained · review and retry":"Offline · new record draft not retained";
+        status.textContent=online()?"Record draft not retained · review and retry":"Offline · record draft not retained";
         sync.disabled=!online();
       }
       return;
@@ -838,7 +887,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
     list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();
-    if(!online()||busy||error){recordLabels=null;recordEditor=null;specialDetails=null;}
+    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;specialDetails=null;}
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Timeline and Inbox";specialPanel.append(heading);
       const state=ancillary.payload.specialState;
@@ -893,6 +942,57 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
         const held=document.createElement("p");held.textContent="New "+[!ancillary.payload.recordCreate.chat?"Chats":"",!ancillary.payload.recordCreate.vault?"Vault records":""].filter(Boolean).join(" and ")+" held until the existing order and records are verified.";creation.append(held);
       }
       creation.append(createForm);recordsPanel.append(creation);
+      const layoutPanel=document.createElement("section");layoutPanel.setAttribute("aria-label","Folders and record order");
+      taskControl(layoutPanel,"Load folders and ordering",ready(),revealRecordLayout);
+      if(recordLayout&&recordLayout.revision===ancillary.revision){
+        const {details,labels}=recordLayout;
+        const message=document.createElement("p");message.setAttribute("role","status");
+        taskControl(layoutPanel,"Hide folders and ordering",ready(),()=>{recordLayout=null;paint();});
+        if(details.folders===null){
+          const p=document.createElement("p");p.textContent="Folder definitions held until both record namespaces are verified.";layoutPanel.append(p);
+        }else{
+          const h=document.createElement("strong");h.textContent="Shared folders";layoutPanel.append(h);
+          const input=document.createElement("input");input.setAttribute("aria-label","New folder name");input.setAttribute("autocomplete","off");layoutPanel.append(input);
+          taskControl(layoutPanel,"Create custom folder",ready(),()=>{
+            const id=input.value.trim(),change={kind:"create_record_folder",id};
+            if(!validAncillaryChange(change)||details.folders.some(x=>x.id===id.toLowerCase())){
+              message.textContent="Enter a new, non-reserved folder name.";return;
+            }
+            retainNewRecord(observed,change,message);
+          });
+          for(const folder of details.folders){
+            const row=document.createElement("div"),label=document.createElement("label"),select=document.createElement("select");
+            label.textContent=folder.name+(folder.custom?" · custom":"")+" ";
+            select.setAttribute("aria-label","Folder colour: "+folder.name);
+            for(const value of ["",...Object.keys(chatHues).filter(k=>k!=="")]){
+              const option=document.createElement("option");option.value=value;option.textContent=value?chatHues[value]:"Auto";select.append(option);
+            }
+            select.value=folder.hue;label.append(select);row.append(label);
+            taskControl(row,"Save folder colour: "+folder.name,ready(),()=>{
+              if(select.value===folder.hue)return;
+              const change={kind:"set_record_folder_hue",id:folder.id,value:select.value};
+              if(validAncillaryChange(change))retainNewRecord(observed,change,message);
+            });
+            layoutPanel.append(row);
+          }
+        }
+        for(const [kind,title] of [["chat","Chat"],["vault","Vault"]]){
+          const h=document.createElement("p");h.textContent=title+" stored record order";layoutPanel.append(h);
+          const ids=details[kind];
+          if(ids===null){const p=document.createElement("p");p.textContent="Record ordering held for review.";layoutPanel.append(p);continue;}
+          for(const [i,id] of ids.entries()){
+            const row=document.createElement("div"),label=document.createElement("span");label.textContent=(i+1)+". "+labels.get(id);row.append(label);
+            for(const [direction,peer] of [["up",ids[i-1]],["down",ids[i+1]]]){
+              if(!peer)continue;
+              const change={kind:"swap_records",id,peer};
+              taskControl(row,"Move "+title+" "+direction+": "+labels.get(id),ready()&&eligibleAncillaryChange(observed,change),()=>retainNewRecord(observed,change,message));
+            }
+            layoutPanel.append(row);
+          }
+        }
+        layoutPanel.append(message);
+      }
+      recordsPanel.append(layoutPanel);
       if(state.records.length){
         taskControl(recordsPanel,"Load record labels",ready(),revealRecords);
         if(recordLabels&&recordLabels.revision===ancillary.revision){
@@ -1167,7 +1267,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     else if(busy)status.textContent="Synchronizing mixed checklists…";
     else if(error)status.textContent="Mixed checklist held: "+error;
     else if(!handoffState.clear)status.textContent="Review retained legacy evidence before editing.";
-    else if(operations.length)status.textContent=(op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record",...newRecordKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
+    else if(operations.length)status.textContent=(op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record",...newRecordKinds,...recordLayoutKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
     else status.textContent="Mixed checklist ready · other records retained";
   }
   sync.onclick=()=>run();
@@ -1184,11 +1284,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;specialDetails=null;if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;specialDetails=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;recordLabels=null;recordEditor=null;specialDetails=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;specialDetails=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,
