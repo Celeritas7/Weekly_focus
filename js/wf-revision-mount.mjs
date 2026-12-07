@@ -22,7 +22,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({rpc(name,args){
@@ -322,23 +322,87 @@ export function mixedDispatchEligible(row,base,intent,engine){
     base<Number.MAX_SAFE_INTEGER&&validMixedIntent(intent)&&
     (row.revision>base||row.revision===base&&eligibleMixedIntent(row,intent,engine));
 }
+// Narrow name-only metadata commands use the same single-operation queue,
+// but the shared board revision rather than any individual checklist base.
+const ANCILLARY="__ancillary";
+export function validAncillaryChange(change){
+  return object(change)&&Object.keys(change).sort().join(",")==="id,kind,name"&&
+    ["rename_goal","rename_group"].includes(change.kind)&&text(change.id)&&
+    typeof change.name==="string"&&change.name===change.name.trim()&&
+    change.name.length>0&&Array.from(change.name).length<=80&&!/[\u0000-\u001f\u007f-\u009f]/.test(change.name);
+}
+export function validateAncillaryRows(rows,{owner,board,epoch}){
+  const row=Array.isArray(rows)&&rows.length===1?rows[0]:null;
+  const list=items=>Array.isArray(items)&&items.every(x=>object(x)&&Object.keys(x).sort().join(",")==="id,name"&&text(x.id)&&text(x.name))&&
+    new Set(items.map(x=>x.id)).size===items.length;
+  if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||
+     !version(row.revision)||row.revision<1||!object(row.payload)||
+     Object.keys(row.payload).sort().join(",")!=="goals,groups"||
+     !(row.payload.goals===null||list(row.payload.goals))||!list(row.payload.groups))
+    throw Error("Ancillary projection needs review");
+  return {item:ANCILLARY,revision:row.revision,payload:copy(row.payload)};
+}
+export function eligibleAncillaryChange(row,change){
+  if(!validAncillaryChange(change)||!row||row.revision>=Number.MAX_SAFE_INTEGER)return false;
+  const list=change.kind==="rename_goal"?row.payload?.goals:row.payload?.groups;
+  return Array.isArray(list)&&list.some(x=>x.id===change.id&&x.name!==change.name)&&
+    !list.some(x=>x.id!==change.id&&x.name.toLowerCase()===change.name.toLowerCase());
+}
 export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
     throw Error("Verified mixed-board scope required");
-  let disposed=false,busy=false,error="",rows=[],operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
   const handoff=openLegacyHandoff({owner,board,epoch,current:inScope});
   const queue=openTaskOutbox(owner,board,async()=>{throw Error("Mixed view cannot send untyped work");},epoch,{single:true});
-  async function projection(){
+  async function admitMixed(){
     guard();
     const access=await resolveBoardAccess(scope,online);
     guard();
     if(access.mode!=="mixed"||access.epoch!==epoch)throw Error("Mixed-board admission changed; reopen the board");
+  }
+  async function projection(){
+    await admitMixed();
     const observed=validateMixedRows(await scopedRead(scope,"read_mixed",{p_board:board}),scope);
     guard();return observed;
   }
+  async function pullAncillary(){
+    await admitMixed();
+    const observed=validateAncillaryRows(await scopedRead(scope,"read_ancillary",{p_board:board}),scope);
+    const old=(await queue.inspect()).snapshots.find(s=>s.item===ANCILLARY);
+    guard();
+    if(old&&(old.revision>observed.revision||old.revision===observed.revision&&canonical(old.payload)!==canonical(observed.payload)))
+      throw Error("Ancillary observation differs; retained work kept");
+    await queue.observe(ANCILLARY,observed.revision,observed.payload);guard();
+    ancillary=observed;return observed;
+  }
+  const isAncillaryOp=o=>object(o)&&!o.batch&&o.item===ANCILLARY&&uuid(o.id)&&
+    version(o.base)&&o.base>0&&o.base<Number.MAX_SAFE_INTEGER&&["pending","review"].includes(o.status)&&
+    object(o.intent)&&Object.keys(o.intent).sort().join(",")==="change,field"&&
+    o.intent.field==="ancillary"&&validAncillaryChange(o.intent.change);
+  const ancillaryQueue=openTaskOutbox(owner,board,async op=>{
+    guard();
+    if(!isAncillaryOp(op)||op.owner!==owner||op.board!==board||op.epoch!==epoch||op.status!=="pending")
+      throw Error("Retained ancillary operation needs review");
+    const latest=await pullAncillary();
+    if(latest.revision<op.base||latest.revision===op.base&&!eligibleAncillaryChange(latest,op.intent.change))
+      throw Error("Ancillary rename is no longer eligible");
+    handoff.assertClear();
+    guard();
+    const response=await scopedRead(scope,"change_ancillary",{p_board:board,p_epoch:epoch,
+      p_operation:op.id,p_base:op.base,p_change:op.intent.change});
+    guard();
+    const result=response.length===1?response[0]:null;
+    if(!object(result))throw Error("Ancillary receipt not confirmed");
+    if(["applied","replayed"].includes(result.status)){
+      if(result.version!==op.base+1||(await pullAncillary()).revision<result.version)
+        throw Error("Ancillary commit not confirmed");
+    }else if(!(["conflict","blocked","id-reused"].includes(result.status)&&version(result.version))&&
+             !(result.status==="refused"&&result.version===null))throw Error("Unknown ancillary receipt");
+    guard();return result;
+  },epoch,{single:true});
   const isChecklistOp=o=>object(o)&&!o.batch&&uuid(o.id)&&item(o.item)&&o.item!=="app:cost-requests"&&
     version(o.base)&&o.base>0&&o.base<Number.MAX_SAFE_INTEGER&&["pending","review"].includes(o.status)&&
     validMixedIntent(o.intent);
@@ -371,6 +435,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
         throw Error("Mixed checklist observation differs; retained work kept");
       await queue.observe(row.item,row.revision,row.payload);guard();
     }
+    await pullAncillary();
     rows=observed;operations=(await queue.inspect()).operations;guard();
   }
   async function run(action){
@@ -382,10 +447,12 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       if(action){await action();guard();operations=(await queue.inspect()).operations;}
       if(handoffState.clear&&operations.length){
         const op=operations[0];
-        if(operations.length!==1||!isChecklistOp(op)||!rows.some(r=>r.item===op.item))
+        if(operations.length!==1||!(isAncillaryOp(op)||isChecklistOp(op)&&rows.some(r=>r.item===op.item)))
           throw Error("Retained operation needs a compatible recovery view");
         if(op.status==="pending"){
-          await tasks.sync(op.item);guard();await refreshRows();
+          if(isAncillaryOp(op))await ancillaryQueue.flush(isAncillaryOp);
+          else await tasks.sync(op.item);
+          guard();await refreshRows();
         }
       }
       return true;
@@ -399,7 +466,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   host.replaceChildren();
   add("b","Mixed board · checklist editing");
   const status=add("output","Verifying mixed-board access…","revision-mount-status");status.setAttribute("aria-live","polite");
-  add("p","Other board records are retained and cannot be edited here.");
+  add("p","Checklist editing and existing goal/group renaming only. Other records are retained.");
   const sync=add("button","Sync checklists"),review=add("button","Review retained legacy evidence"),
     keep=add("button","Keep saved task");
   const evidence=add("details","","revision-handoff-evidence");
@@ -407,6 +474,17 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   const raw=document.createElement("textarea");raw.readOnly=true;raw.rows=6;raw.setAttribute("aria-label","Original legacy evidence");
   evidence.append(summary,raw);
   const list=add("div","","mixed-completion-projects");
+  const metadata=add("div","","mixed-ancillary");
+  function rename(row,change){
+    if(!ready()||!eligibleAncillaryChange(row,change))return;
+    const retained=copy(change);
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary||ancillary.revision!==row.revision||
+         !eligibleAncillaryChange(ancillary,retained))throw Error("Metadata changed; refresh before editing");
+      handoff.assertClear();
+      await ancillaryQueue.enqueue(ANCILLARY,row.revision,{field:"ancillary",change:retained});
+    });
+  }
   function submit(row,intent){
     if(!ready()||!eligibleMixedIntent(row,intent,engine)||row.revision>=Number.MAX_SAFE_INTEGER)return;
     const retained=copy(intent);
@@ -439,12 +517,29 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     sync.disabled=busy||!online();
     review.hidden=handoffState.clear||!handoffState.rows;
     review.disabled=busy||!online()||!!error;
-    const op=operations[0],row=op&&rows.find(r=>r.item===op.item);
-    keep.hidden=!(operations.length===1&&isChecklistOp(op)&&op.status==="review"&&row);
+    const op=operations[0],row=op&&(op.item===ANCILLARY?ancillary:rows.find(r=>r.item===op.item));
+    keep.hidden=!(operations.length===1&&(isChecklistOp(op)||isAncillaryOp(op))&&op.status==="review"&&row);
     keep.disabled=busy||!online()||!!error||!handoffState.clear;
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
-    list.replaceChildren();
+    list.replaceChildren();metadata.replaceChildren();
+    if(ancillary){
+      const heading=document.createElement("strong");heading.textContent="Goals and focus groups";metadata.append(heading);
+      for(const [kind,label,records] of [["rename_goal","goal",ancillary.payload.goals],["rename_group","group",ancillary.payload.groups]]){
+        if(records===null){const note=document.createElement("p");note.textContent="Goal metadata needs review; no goal renames enabled.";metadata.append(note);continue;}
+        for(const record of records){
+          const row=ancillary;
+          taskControl(metadata,"Rename "+label+": "+record.name,ready()&&row.revision<Number.MAX_SAFE_INTEGER,()=>{
+            const name=prompt("Rename "+label+":",record.name)?.trim();
+            if(name&&name!==record.name){
+              const change={kind,id:record.id,name};
+              if(!eligibleAncillaryChange(row,change)){alert("Choose a unique nonempty name of at most 80 characters.");return;}
+              rename(row,change);
+            }
+          });
+        }
+      }
+    }
     for(const r of rows){
       const section=document.createElement("section"),heading=document.createElement("strong");
       heading.textContent=r.name;section.append(heading);
@@ -561,9 +656,10 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   keep.onclick=()=>{if(!keep.disabled&&!keep.hidden&&confirm("Keep the confirmed task and discard this reviewed checklist intent?")){
     const id=operations[0].id;
     run(async()=>{
-      const op=operations.find(o=>o.id===id),row=op&&rows.find(r=>r.item===op.item);
-      if(!handoffState.clear||!isChecklistOp(op)||op.status!=="review"||!row)throw Error("Review changed");
-      await tasks.review(id,row.revision,false);
+      const op=operations.find(o=>o.id===id),row=op&&(op.item===ANCILLARY?ancillary:rows.find(r=>r.item===op.item));
+      if(!handoffState.clear||!(isChecklistOp(op)||isAncillaryOp(op))||op.status!=="review"||!row)throw Error("Review changed");
+      if(isAncillaryOp(op))await ancillaryQueue.resolveReview(id,row.revision,false);
+      else await tasks.review(id,row.revision,false);
     });
   }};
   const wake=()=>{if(inScope()){if(online())run();else paint();}};
