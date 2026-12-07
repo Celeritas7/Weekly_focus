@@ -478,7 +478,10 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
   const {validateAncillaryRows,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
   const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
   const record={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:5,payload:{
-    goals:[{id:"g1",name:"Goal one"},{id:"g2",name:"Goal two"}],groups:[{id:"f1",name:"Focus one"}]}};
+    goals:[{id:"g1",name:"Goal one"},{id:"g2",name:"Goal two"}],
+    groups:[{id:"f1",name:"Focus one"},{id:"f2",name:"Archived group"}],liveGroups:["f1"],
+    assignments:[{item:"app:one",goals:["g1"],groups:["f1","f2"],leadGoals:["g1"]},
+      {item:"study:two",goals:[],groups:[],leadGoals:[]}]}};
   const row=validateAncillaryRows([record],scope);
   assert.deepEqual(row,{item:"__ancillary",revision:5,payload:record.payload});
   const rename={kind:"rename_goal",id:"g1",name:"New goal"};
@@ -495,9 +498,30 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
   const invalidGoals=validateAncillaryRows([{...record,payload:{...record.payload,goals:null}}],scope);
   assert.equal(eligibleAncillaryChange(invalidGoals,rename),false);
   assert.equal(eligibleAncillaryChange(invalidGoals,{kind:"rename_group",id:"f1",name:"New group"}),true);
+  const createGoal={kind:"create_goal",id:"go_"+EPOCH,name:"New goal"};
+  const createGroup={kind:"create_group",id:"g_"+EPOCH,name:"New group"};
+  for(const change of [createGoal,createGroup])assert.equal(eligibleAncillaryChange(row,change),true);
+  assert.equal(validAncillaryChange({...createGoal,id:"old"}),false);
+  assert.equal(eligibleAncillaryChange(row,{...createGoal,name:"Goal two"}),false);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_goal",id:"g1",item:"app:one",on:false}),false);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_goal",id:"g2",item:"app:one",on:true}),true);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_goal",id:"g1",item:"study:two",on:true}),true);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_group",id:"f1",item:"app:one",on:false}),false);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_group",id:"f1",item:"study:two",on:true}),true);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_group",id:"f2",item:"study:two",on:true}),false);
+  assert.equal(validAncillaryChange({kind:"set_group",id:"f1",item:"app:cost-requests",on:true}),false);
+  assert.equal(validAncillaryChange({kind:"set_goal",id:"g1",item:"study:two",on:"true"}),false);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_goal",id:"g1",item:"app:missing",on:true}),false);
+  const removable=validateAncillaryRows([{...record,payload:{...record.payload,assignments:[
+    {item:"study:two",goals:["g1"],groups:["f1"],leadGoals:[]}]}}],scope);
+  assert.equal(eligibleAncillaryChange(removable,{kind:"set_goal",id:"g1",item:"study:two",on:false}),true);
+  assert.equal(eligibleAncillaryChange(removable,{kind:"set_group",id:"f1",item:"study:two",on:false}),true);
   for(const rows of [[],[record,record],[{...record,owner_id:OTHER}],[{...record,epoch:OTHER}],
     [{...record,board_id:"another"}],[{...record,revision:0}],
     [{...record,payload:{...record.payload,goals:[record.payload.goals[0],record.payload.goals[0]]}}],
-    [{...record,payload:{...record.payload,groups:[{id:"f1",name:"Group",note:"unqualified"}]}}]])
+    [{...record,payload:{...record.payload,groups:[{id:"f1",name:"Group",note:"unqualified"}]}}],
+    [{...record,payload:{...record.payload,liveGroups:["missing"]}}],
+    [{...record,payload:{...record.payload,assignments:[record.payload.assignments[0],record.payload.assignments[0]]}}],
+    [{...record,payload:{...record.payload,assignments:[{item:"app:one",goals:["g1","g1"],groups:[],leadGoals:[]}]}}]])
     assert.throws(()=>validateAncillaryRows(rows,scope),/Ancillary projection needs review/);
 });
