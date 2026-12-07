@@ -162,7 +162,7 @@ def check_mounted_revision(connect,browser):
             if path=="/":return r.fulfill(content_type="text/html",body=shell,headers={"Content-Security-Policy":
                 "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'none'"})
             if name=="weekly-focus-app.js":return r.fulfill(content_type="text/javascript",body=enabled)
-            if name in scripts or re.fullmatch(r"wf-revision-[\w-]+\.mjs",name):
+            if name in scripts or name=="wf-tapal-address.mjs" or re.fullmatch(r"wf-revision-[\w-]+\.mjs",name):
                 return r.fulfill(content_type="text/javascript",body=(ROOT/"js"/name).read_bytes())
             if re.fullmatch(r"/css/[\w-]+\.css",path) and (ROOT/path[1:]).is_file():
                 return r.fulfill(content_type="text/css",body=(ROOT/path[1:]).read_bytes())

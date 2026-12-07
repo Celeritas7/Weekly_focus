@@ -357,11 +357,13 @@ BEGIN
        record_order:=wf_revision_private.record_create_order(NEW.user_id,NEW.board_id,left(NEW.item_key,4),record_board,NULL);
        IF NEW.removed OR record_order IS NULL OR record_order ? substr(NEW.item_key,5)
           OR NOT (wf_revision_private.record_new_ok(NEW.item_key,NEW.payload)
-            OR wf_revision_private.private_new_ok(NEW.item_key,NEW.payload)) THEN
+            OR wf_revision_private.private_new_ok(NEW.item_key,NEW.payload))
+          OR (NEW.payload#>>'{r,src,app}'='tapal' AND wf_revision_private.tapal_source_conflict(NEW.user_id,NEW.board_id,NEW.payload#>'{r,src}',NULL)) THEN
          RAISE EXCEPTION 'Only exact new separated record creation is admitted' USING ERRCODE='42501';
        END IF;
      ELSIF TG_OP='UPDATE' AND OLD.item_key=NEW.item_key AND OLD.item_key ~ '^(__v|__c):.+$' THEN
-       IF OLD.removed OR NEW.removed OR NOT wf_revision_private.record_change_ok(OLD.item_key,OLD.payload,NEW.payload) THEN
+       IF OLD.removed OR NEW.removed OR NOT wf_revision_private.record_change_ok(OLD.item_key,OLD.payload,NEW.payload)
+          OR (OLD.payload#>'{r,src}' IS DISTINCT FROM NEW.payload#>'{r,src}' AND wf_revision_private.tapal_source_conflict(NEW.user_id,NEW.board_id,NEW.payload#>'{r,src}',NEW.item_key)) THEN
          RAISE EXCEPTION 'Only typed retained record trash, restore, star or exact field edit is admitted' USING ERRCODE='42501';
        END IF;
      ELSIF NEW.item_key !~ '^(app|study|office):.+' OR (TG_OP='UPDATE' AND OLD.item_key IS DISTINCT FROM NEW.item_key) THEN
@@ -1530,13 +1532,139 @@ REVOKE ALL ON FUNCTION wf_revision_private.record_edit_path(text,jsonb,text),
 GRANT EXECUTE ON FUNCTION wf_revision_private.record_edit_path(text,jsonb,text),
  wf_revision_private.record_edit_value_ok(text,jsonb),wf_revision_private.record_edit_value(text,jsonb) TO wf_revision_writer;
 
+-- Tapal copies admit only typed address fields and stable source identity.
+-- Source metadata is provenance, not authority to read or write Tapal.
+CREATE FUNCTION wf_revision_private.tapal_ref(p_src jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE k text; i text; pref text;
+BEGIN
+ IF jsonb_typeof(p_src) IS DISTINCT FROM 'object' OR p_src->>'app' IS DISTINCT FROM 'tapal'
+    OR jsonb_typeof(p_src->'id') NOT IN ('string','number') THEN RETURN NULL; END IF;
+ i:=p_src->>'id'; k:=p_src->>'kind';
+ IF k IS NULL OR k NOT IN ('tapal_address','tapal_sender') THEN k:=NULL; END IF;
+ FOREACH pref IN ARRAY ARRAY['tapal_address','tapal_sender'] LOOP
+   IF left(i,length(pref)+1)=pref||':' THEN
+     IF k IS NOT NULL AND k<>pref THEN RETURN NULL; END IF;
+     k:=pref;i:=substr(i,length(pref)+2);EXIT;
+   END IF;
+ END LOOP;
+ IF i IS NULL OR length(i) NOT BETWEEN 1 AND 180 OR i~'^[[:space:]]|[[:space:]]$|[[:cntrl:]:]'
+    OR (jsonb_typeof(p_src->'id')='number' AND (i !~ '^-?[0-9]{1,16}$' OR abs(i::numeric)>9007199254740991))
+    THEN RETURN NULL; END IF;
+ RETURN jsonb_build_object('kind',k,'id',i);
+END $$;
+
+CREATE FUNCTION wf_revision_private.tapal_keys(p_country text)
+RETURNS text[] LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT CASE p_country WHEN 'JP' THEN ARRAY['t','first','last','postal_code','prefecture','city','street','building','ph']
+ WHEN 'IN' THEN ARRAY['t','name','house','city','district','state','pin','ph'] ELSE NULL END
+$$;
+
+CREATE FUNCTION wf_revision_private.tapal_source_ok(p_source jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE f jsonb:=p_source->'base'; k text; keys text[]; i text:=p_source->>'id';
+BEGIN
+ IF jsonb_typeof(p_source) IS DISTINCT FROM 'object' OR p_source-ARRAY['kind','id','at','base']<>'{}'::jsonb
+    OR jsonb_typeof(p_source->'kind') IS DISTINCT FROM 'string' OR p_source->>'kind' NOT IN ('tapal_address','tapal_sender')
+    OR jsonb_typeof(p_source->'id') IS DISTINCT FROM 'string' OR length(i) NOT BETWEEN 1 AND 180
+    OR i~'^[[:space:]]|[[:space:]]$|[[:cntrl:]:]'
+    OR jsonb_typeof(p_source->'at') IS DISTINCT FROM 'number' OR p_source->>'at' !~ '^[0-9]{1,16}$'
+    OR p_source->'at'>'9007199254740991'::jsonb OR jsonb_typeof(f) IS DISTINCT FROM 'object'
+    OR jsonb_typeof(f->'ctry') IS DISTINCT FROM 'string' THEN RETURN false; END IF;
+ keys:=wf_revision_private.tapal_keys(f->>'ctry');
+ IF keys IS NULL OR f-(keys||ARRAY['ctry'])<>'{}'::jsonb
+    OR NOT wf_revision_private.record_edit_value_ok('title',f->'t')
+    OR f->>'t'<>normalize(f->>'t',NFKC) OR f->>'t'~'^[[:space:]]|[[:space:]]$' THEN RETURN false; END IF;
+ FOREACH k IN ARRAY keys LOOP
+   IF k<>'t' AND f?k AND (NOT wf_revision_private.record_address_value_ok('addr_'||k,f->k)
+      OR f->>k='') THEN RETURN false; END IF;
+ END LOOP;
+ RETURN true;
+END $$;
+
+CREATE FUNCTION wf_revision_private.tapal_saved_source(p_src jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE result jsonb;
+BEGIN
+ IF p_src->>'app' IS DISTINCT FROM 'tapal' OR jsonb_typeof(p_src->'base') IS DISTINCT FROM 'string'
+    OR length(p_src->>'base')>32768 THEN RETURN NULL; END IF;
+ result:=jsonb_build_object('kind',p_src->'kind','id',p_src->'id','at',p_src->'at','base',(p_src->>'base')::jsonb);
+ IF wf_revision_private.tapal_source_ok(result) THEN RETURN result; END IF;
+ RETURN NULL;
+EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN RETURN NULL;
+END $$;
+
+CREATE FUNCTION wf_revision_private.tapal_source_conflict(p_owner uuid,p_board text,p_source jsonb,p_skip text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT EXISTS(SELECT FROM public.weekly_focus_entries e
+   CROSS JOIN LATERAL (SELECT wf_revision_private.tapal_ref(e.payload#>'{r,src}') AS ref) q
+   WHERE e.user_id=p_owner AND e.board_id=p_board AND left(e.item_key,4)='__v:'
+     AND e.item_key IS DISTINCT FROM p_skip AND e.payload#>>'{r,src,app}'='tapal'
+     AND (q.ref IS NULL OR (q.ref->>'id'=p_source->>'id'
+       AND (q.ref->>'kind' IS NULL OR q.ref->>'kind'=p_source->>'kind'))))
+$$;
+
+CREATE FUNCTION wf_revision_private.tapal_refresh(p_key text,p_old jsonb,p_source jsonb,p_clock bigint)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE src jsonb:=p_old#>'{r,src}'; f jsonb:=p_old#>'{r,f}'; old_base jsonb;
+ incoming jsonb:=p_source->'base'; k text; result jsonb:=p_old;
+ previous jsonb; next_value jsonb; inner_clock jsonb:=p_old#>'{r,u}';
+BEGIN
+ IF NOT wf_revision_private.tapal_source_ok(p_source)
+    OR NOT wf_revision_private.record_ready(p_key,p_old,NULL) OR wf_revision_private.record_trashed(p_old)
+    OR left(p_key,4)<>'__v:' OR p_old#>>'{r,cat}' IS DISTINCT FROM 'addr'
+    OR src->>'app' IS DISTINCT FROM 'tapal' OR src->'kind' IS DISTINCT FROM p_source->'kind'
+    OR src->'id' IS DISTINCT FROM p_source->'id'
+    OR f->'ctry' IS DISTINCT FROM incoming->'ctry'
+    OR p_clock IS NULL OR p_clock NOT BETWEEN 1 AND 9007199254740990
+    OR to_jsonb(p_clock)<=p_old->'u' OR (inner_clock IS NOT NULL AND
+      (jsonb_typeof(inner_clock) IS DISTINCT FROM 'number' OR inner_clock#>>'{}' !~ '^[0-9]{1,16}$'
+      OR to_jsonb(p_clock)<=inner_clock))
+    OR (src?'at' AND (jsonb_typeof(src->'at') IS DISTINCT FROM 'number' OR src->>'at' !~ '^[0-9]{1,16}$'
+      OR src->'at'>p_source->'at'))
+    OR jsonb_typeof(src->'base') IS DISTINCT FROM 'string' OR length(src->>'base')>32768
+    THEN RETURN NULL; END IF;
+ old_base:=(src->>'base')::jsonb;
+ IF jsonb_typeof(old_base) IS DISTINCT FROM 'object' OR old_base->'ctry' IS DISTINCT FROM incoming->'ctry' THEN RETURN NULL; END IF;
+ FOREACH k IN ARRAY wf_revision_private.tapal_keys(incoming->>'ctry') LOOP
+   previous:=coalesce(old_base->k,'""'::jsonb);next_value:=coalesce(incoming->k,'""'::jsonb);
+   IF jsonb_typeof(previous) IS DISTINCT FROM 'string' THEN RETURN NULL; END IF;
+   IF next_value<>previous AND next_value<>'""'::jsonb AND coalesce(f->k,'""'::jsonb)=previous THEN
+     result:=jsonb_set(result,ARRAY['r','f',k],next_value,true);
+   END IF;
+ END LOOP;
+ IF result=p_old THEN RETURN NULL; END IF;
+ result:=jsonb_set(result,'{r,src}',src||jsonb_build_object('at',p_source->'at','imp',p_clock,'base',incoming::text),true);
+ RETURN jsonb_set(jsonb_set(result,'{r,u}',to_jsonb(p_clock),true),'{u}',to_jsonb(p_clock),true);
+EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.tapal_ref(jsonb),wf_revision_private.tapal_keys(text),
+ wf_revision_private.tapal_source_ok(jsonb),wf_revision_private.tapal_saved_source(jsonb),
+ wf_revision_private.tapal_source_conflict(uuid,text,jsonb,text),wf_revision_private.tapal_refresh(text,jsonb,jsonb,bigint)
+ FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.tapal_ref(jsonb),wf_revision_private.tapal_keys(text),
+ wf_revision_private.tapal_source_ok(jsonb),wf_revision_private.tapal_saved_source(jsonb),
+ wf_revision_private.tapal_source_conflict(uuid,text,jsonb,text),wf_revision_private.tapal_refresh(text,jsonb,jsonb,bigint)
+ TO wf_revision_writer;
+
 -- Exact new-record grammar. The server supplies the clocks; clients can
 -- submit only the ordinary non-credential templates, not raw records.
 CREATE FUNCTION wf_revision_private.record_new_payload(p_change jsonb,p_clock bigint)
 RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE kind text:=p_change->>'kind'; k text:=p_change->>'id'; cat text:=p_change->>'category';
  folder jsonb; fields jsonb; r jsonb; address jsonb; country text; address_keys text[]; address_key text;
+ src jsonb:=p_change->'source';
 BEGIN
+ IF kind='import_tapal' THEN
+   IF p_clock IS NULL OR p_clock NOT BETWEEN 1 AND 9007199254740990
+      OR jsonb_typeof(p_change) IS DISTINCT FROM 'object' OR p_change-ARRAY['kind','id','source']<>'{}'::jsonb
+      OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string'
+      OR k !~ '^__v:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      OR NOT wf_revision_private.tapal_source_ok(src) THEN RETURN NULL; END IF;
+   RETURN jsonb_build_object('u',p_clock,'r',jsonb_build_object('id',substr(k,5),'cat','addr',
+     'f',src->'base','fold',NULL,'u',p_clock,'src',jsonb_build_object('app','tapal','kind',src->'kind',
+     'id',src->'id','at',src->'at','imp',p_clock,'base',(src->'base')::text)));
+ END IF;
  IF p_clock IS NULL OR p_clock NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string'
@@ -1589,15 +1717,17 @@ BEGIN
 END $$;
 
 -- Independently reconstruct the exact admitted shape in the row fence.
--- No source, credential, custom field, trash marker or arbitrary extension
--- can arrive through the new-record path.
+-- Only the dedicated Tapal template may carry typed source metadata.
+-- No credential, custom field, trash marker or arbitrary extension is admitted.
 CREATE FUNCTION wf_revision_private.record_new_ok(p_key text,p_payload jsonb)
 RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE r jsonb:=p_payload->'r'; fields jsonb:=r->'f'; change jsonb; expected jsonb;
 BEGIN
  IF NOT wf_revision_private.record_ready(p_key,p_payload,NULL)
     OR p_payload->>'u' !~ '^[0-9]{1,16}$' THEN RETURN false; END IF;
- IF left(p_key,4)='__c:' THEN
+ IF r#>>'{src,app}'='tapal' THEN
+   change:=jsonb_build_object('kind','import_tapal','id',p_key,'source',wf_revision_private.tapal_saved_source(r->'src'));
+ ELSIF left(p_key,4)='__c:' THEN
    change:=jsonb_build_object('kind','create_chat','id',p_key,'title',r->'t','url',r->'url',
       'folder',coalesce(r->>'fold',''));
  ELSE
@@ -2154,6 +2284,8 @@ BEGIN
  -- An edit updates exactly one allowed field plus both edit clocks.
  IF p_new#>'{r,u}' IS DISTINCT FROM p_new->'u' OR
     (p_old#>'{r,u}' IS NOT NULL AND p_new->'u'<=p_old#>'{r,u}') THEN RETURN false; END IF;
+ IF p_new#>>'{r,src,app}'='tapal' AND p_new=wf_revision_private.tapal_refresh(p_key,p_old,
+    wf_revision_private.tapal_saved_source(p_new#>'{r,src}'),(p_new->>'u')::bigint) THEN RETURN true; END IF;
  FOREACH field IN ARRAY wf_revision_private.record_editor_fields() LOOP
    path:=wf_revision_private.record_edit_path(p_key,p_old,field);
    IF path IS NULL THEN CONTINUE; END IF;
@@ -2208,6 +2340,29 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
 $$;
 REVOKE ALL ON FUNCTION wf_revision_private.read_record_states(text) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION wf_revision_private.read_record_states(text) TO wf_revision_writer;
+
+-- Explicit on-demand source identities only; no saved address fields or
+-- credentials are projected into the durable ancillary snapshot.
+CREATE FUNCTION public.wf_rev_read_tapal_refs(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,s.revision,jsonb_build_object(
+  'ready',wf_revision_private.record_create_order(s.owner_id,s.board_id,'__v:',b.payload,NULL) IS NOT NULL
+     AND NOT EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=s.owner_id AND e.board_id=s.board_id
+       AND left(e.item_key,4)='__v:' AND e.payload#>>'{r,src,app}'='tapal'
+       AND wf_revision_private.tapal_ref(e.payload#>'{r,src}') IS NULL),
+  'refs',coalesce((SELECT jsonb_agg(jsonb_build_object('record',e.item_key,'ref',wf_revision_private.tapal_ref(e.payload#>'{r,src}'),
+     'trashed',wf_revision_private.record_trashed(e.payload),'country',wf_revision_private.record_address_shape(e.payload),
+     'compatible',jsonb_typeof(e.payload#>'{r,src,base}') IS NOT DISTINCT FROM 'string'
+       AND e.payload#>>'{r,cat}'='addr' AND NOT e.removed) ORDER BY e.item_key)
+   FROM public.weekly_focus_entries e WHERE e.user_id=s.owner_id AND e.board_id=s.board_id
+     AND left(e.item_key,4)='__v:' AND e.payload#>>'{r,src,app}'='tapal'),'[]'::jsonb))
+ FROM wf_revision_private.read_record_states(p_board) s
+ LEFT JOIN public.weekly_focus_entries b ON b.user_id=s.owner_id AND b.board_id=s.board_id AND b.item_key='__board' AND NOT b.removed
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_tapal_refs(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_tapal_refs(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_tapal_refs(text) TO authenticated;
 
 CREATE FUNCTION wf_revision_private.read_record_labels(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
@@ -2561,7 +2716,7 @@ BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','create_record_folder','set_record_folder_hue','swap_records','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','swap_records','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
@@ -2587,7 +2742,9 @@ BEGIN
        OR jsonb_typeof(p_change->'off') IS DISTINCT FROM 'boolean'))
     OR (kind='set_group_archived' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb
        OR jsonb_typeof(p_change->'on') IS DISTINCT FROM 'boolean'))
-    OR (kind IN ('create_chat','create_vault') AND wf_revision_private.record_new_payload(p_change,1) IS NULL)
+    OR (kind IN ('create_chat','create_vault','import_tapal') AND wf_revision_private.record_new_payload(p_change,1) IS NULL)
+    OR (kind='refresh_tapal' AND (p_change-ARRAY['kind','id','source']<>'{}'::jsonb OR target_id !~ '^__v:[^[:cntrl:]]+$'
+      OR length(target_id)>256 OR NOT wf_revision_private.tapal_source_ok(p_change->'source')))
     OR (kind='create_record_folder' AND ((p_change-ARRAY['kind','id'])<>'{}'::jsonb
       OR NOT wf_revision_private.record_folder_name_ok(target_id) OR lower(target_id)='unsorted'))
     OR (kind='set_record_folder_hue' AND ((p_change-ARRAY['kind','id','value'])<>'{}'::jsonb
@@ -2715,7 +2872,7 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Record layout change not confirmed'; END IF;
- ELSIF kind IN ('create_chat','create_vault') THEN
+ ELSIF kind IN ('create_chat','create_vault','import_tapal') THEN
    record_prefix:=left(target_id,4);
    order_field:=CASE WHEN record_prefix='__c:' THEN 'cord' ELSE 'vord' END;
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
@@ -2725,6 +2882,8 @@ BEGIN
    IF record_list IS NULL OR record_list ? substr(target_id,5)
       OR EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=target_id)
       THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   IF kind='import_tapal' AND wf_revision_private.tapal_source_conflict(actor,p_board,p_change->'source',NULL)
+     THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
    record_clock:=floor(extract(epoch FROM statement_timestamp())*1000)::bigint;
    new_record:=wf_revision_private.record_new_payload(p_change,record_clock);
    IF new_record IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
@@ -2737,6 +2896,27 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'New record order not confirmed'; END IF;
+ ELSIF kind='refresh_tapal' THEN
+   SELECT x.payload INTO board_payload FROM public.weekly_focus_entries x
+     WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
+   IF wf_revision_private.record_create_order(actor,p_board,'__v:',board_payload,NULL) IS NULL
+      OR wf_revision_private.tapal_source_conflict(actor,p_board,p_change->'source',target_id)
+      THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND x.item_key=target_id AND NOT x.removed FOR UPDATE;
+   IF NOT FOUND OR e.revision>=9007199254740991 OR NOT wf_revision_private.record_ready(target_id,e.payload,board_payload)
+      OR (e.payload#>'{r,u}' IS NOT NULL AND (jsonb_typeof(e.payload#>'{r,u}') IS DISTINCT FROM 'number'
+        OR e.payload#>>'{r,u}' !~ '^[0-9]{1,16}$' OR e.payload#>'{r,u}'>='9007199254740991'::jsonb))
+      THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   record_clock:=greatest((e.payload->>'u')::bigint+1,coalesce((e.payload#>>'{r,u}')::bigint+1,1),
+      floor(extract(epoch FROM statement_timestamp())*1000)::bigint);
+   changed:=wf_revision_private.tapal_refresh(target_id,e.payload,p_change->'source',record_clock);
+   IF changed IS NULL OR NOT wf_revision_private.record_change_ok(target_id,e.payload,changed)
+      THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   retained:=jsonb_build_object('id',target_id,'u',e.payload->'u','recordU',e.payload#>'{r,u}');
+   UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+     WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=target_id RETURNING x.payload,x.revision INTO actual,next_version;
+   IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Tapal refresh not confirmed'; END IF;
  ELSIF kind IN ('restore_record','trash_record','set_chat_star','edit_record') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key=target_id AND NOT x.removed FOR UPDATE;
