@@ -1307,6 +1307,47 @@ def check_hosted_candidate(admin,connect,pwd):
             assert address_saved("__board")== (prior_board_rev+5,expected_board)
             print("PASS A2C private management: exact private templates, atomic order append, cancellation, custom append/protect/remove, original rows preserved")
 
+            # A2C Tapal import: create through the one-time writer only.
+            tapal_key="__v:00000000-0000-4000-8000-000000005001"
+            duplicate_key="__v:00000000-0000-4000-8000-000000005002"
+            tapal_base={"ctry":"JP","t":"SYNTHETIC_TAPAL_LABEL","last":"SYNTHETIC_TAPAL_NAME","postal_code":"123-4567"}
+            tapal_new={"title":"Reviewed Japan address","folder":"References","country":"JP",
+                "address":{k:tapal_base.get(k,"") for k in ("last","first","last_kana","first_kana","postal_code","prefecture","city","street","building","romaji","ph","note")},
+                "source":{"kind":"tapal_address","id":"synthetic-tapal-new","at":123},"base":json.dumps(tapal_base,ensure_ascii=False,separators=(",",":"))}
+            before_tapal=db.execute("select * from public.weekly_focus_entries where board_id=%s and item_key<>'__board' order by item_key",(address_scope,)).fetchall()
+            before_tapal_board_rev,before_tapal_board=address_saved("__board")
+            for op,bad in ((5000,{**tapal_new,"source":{**tapal_new["source"],"kind":"other"}}),
+                           (5001,{**tapal_new,"base":json.dumps({**tapal_base,"x":[]})}),
+                           (5002,{**tapal_new,"address":{**tapal_new["address"],"postal_code":"123456"}}),
+                           (5003,{**tapal_new,"source":{**tapal_new["source"],"at":-1}})):
+                assert new_private_change(op,25,tapal_key,"create:tapal",bad)==("refused",None)
+            assert new_private_change(5004,25,tapal_key,"create:tapal",{**tapal_new,"source":{**tapal_new["source"],"id":"synthetic-source"}})==("blocked",25)
+            assert new_private_change(5005,24,tapal_key,"create:tapal",tapal_new)==("conflict",25)
+            assert new_private_change(5006,25,tapal_key,"create:tapal",tapal_new)==("applied",26)
+            assert new_private_change(5006,25,tapal_key,"create:tapal",None)==("replayed",26)
+            assert new_private_change(5006,25,tapal_key,"create:tapal",tapal_new)==("id-reused",26)
+            assert new_private_change(5007,26,duplicate_key,"create:tapal",tapal_new)==("blocked",26)
+            trev,stored=address_saved(tapal_key)
+            assert trev==1 and stored["r"]["src"]=={"app":"tapal","kind":"tapal_address","id":"synthetic-tapal-new",
+                "at":123,"imp":stored["u"],"base":tapal_new["base"]}
+            assert stored["r"]["f"]=={**tapal_new["address"],"ctry":"JP","t":tapal_new["title"]}
+            assert stored["r"]["fold"]=="References"
+            assert db.execute("select * from public.weekly_focus_entries where board_id=%s and item_key not in ('__board',%s) order by item_key",(address_scope,tapal_key)).fetchall()==before_tapal
+            expected_tapal_board=json.loads(json.dumps(before_tapal_board))
+            expected_tapal_board["meta"]["vord"].append(tapal_key[4:])
+            assert address_saved("__board")== (before_tapal_board_rev+1,expected_tapal_board)
+            assert address_edit(5008,26,tapal_key,"addr_postal_code","987-6543")==("applied",27)
+            assert address_saved(tapal_key)[1]["r"]["src"]==stored["r"]["src"]
+            assert new_private_change(5009,27,duplicate_key,"create:tapal",tapal_new)==("blocked",27)
+            assert "SYNTHETIC_TAPAL_" not in json.dumps(ancillary(address_scope)[4])
+            assert db.execute("select * from public.wf_rev_change_ancillary(%s,%s,%s,27,%s::jsonb)",
+                (address_scope,EPOCH,UUID(int=5010),json.dumps({"kind":"trash_record","id":tapal_key}))).fetchone()==("applied",28)
+            assert new_private_change(5011,28,duplicate_key,"create:tapal",tapal_new)==("blocked",28)
+            assert new_private_change(5012,28,duplicate_key,"create:tapal",None)==("blocked",28)
+            assert new_private_change(5012,28,duplicate_key,"create:tapal",tapal_new)==("id-reused",28)
+            print("PASS A2C Tapal: source-linked creation, existing and Trash duplicate hold, exact field edit preserves source, value-free recovery")
+
+
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -1376,7 +1417,11 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(103,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(107,)
+    assert admin.execute("select intent,retained,applied_revision from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=5006),)).fetchone()==(
+        ["private-record-v1",25,tapal_key,"create:tapal"],None,26)
+    assert all("SYNTHETIC_TAPAL_" not in json.dumps(row) for row in admin.execute(
+        "select intent,retained from wf_revision_private.receipts where intent->>0 in ('private-record-v1','private-record-cancelled-v1')").fetchall())
     assert admin.execute("""select exists(select 1 from public.weekly_focus_history where user_id=%s and board_id='mixed-address'
         and item_key='__v:credential' and old_payload#>>'{r,f,x,1,v}'='SYNTHETIC_ADDED_VALUE'
         and old_payload#>'{r,f,x,1,s}'='1'::jsonb)""",(FIRST,)).fetchone()==(True,)

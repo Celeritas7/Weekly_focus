@@ -811,3 +811,10 @@ privacy remain qualification gates. Tests use synthetic values only.
 Both UNQUALIFIED installation guards and the disabled production
 release switch remain. No hosted SQL, enrollment, permission changes,
 activation, automatic merge or additional expenditure is authorized.
+
+### A2C — Tapal source-linked address creation (candidate)
+
+- Inspect original `vImportTapal`, `tapalToVault`, `tpStatus`, `tpSave` and Akatsuki R057. The legacy review is intentionally unchanged in this candidate; it can collapse duplicate source references and retain a stale record object. Do not treat that path as qualified for concurrent imports.
+- The dormant mixed-board mount reads only the existing owner-filtered `akatsuki_addresses` view with the pinned authenticated token. A missing/incomplete/ambiguous list is held. Review one new sender/address at a time, with the original JP/IN mapping and explicit review of editable fields. No write to Tapal.
+- New copies have the existing `src {app,kind,id,at,imp,base}` shape and an atomic append of a fresh record ID. Under the board lock, a source match in any separated Vault row (including Trash and ambiguous older kind-less references) holds creation. The row fence independently checks this. Old inline rows remain held by the existing creation gate. The one-time private receipt transport retains only the operation identity and slot, not the address fields or source reference; interrupted writes resolve or seal the same identity.
+- Existing copied records are not replaced; use the selected record editor for exact individual fields. Automated re-import/merge of upstream changes, source freshness/authenticity independent of the authenticated client, legacy concurrent import and expired Trash evidence, live shared-view coverage/RLS, and physical-device acceptance remain explicit holds. No new hosted grants, SQL execution, installation, enrollment, production activation, or cost. Both installation guards remain UNQUALIFIED.

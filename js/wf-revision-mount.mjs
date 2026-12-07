@@ -28,6 +28,10 @@ export function hostedRevisionClient(client) {
   return Object.freeze({rpc(name,args){
     if(!HOSTED_RPC.has(name))throw Error("Unsupported hosted revision endpoint");
     return client.rpc("wf_rev_"+name,args);
+  },async readTapalAddresses(owner,token){
+    if(!uuid(owner)||!text(token)||typeof client.from!=="function")throw Error("Verified Tapal read required");
+    return client.from("akatsuki_addresses").select("key,source,source_id,user_id,label,name,phone,line,city,district,state,pin,country,retired,updated_at",{count:"exact"})
+      .eq("user_id",owner).eq("retired",false).order("key").range(0,500).setHeader("Authorization","Bearer "+token);
   }});
 }
 async function scopedRead({client,token,current},name,args) {
@@ -350,10 +354,11 @@ export function validPrivateValue(slot,value){
     !(privateMultiline(slot)?/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/:/[\u0000-\u001f\u007f-\u009f]/).test(value);
 }
 const privateCreateSlots=["create:login","create:keys","create:bank"];
+const privateCreationSlots=[...privateCreateSlots,"create:tapal"];
 const privateCreateNames=Object.freeze({"create:login":"Login","create:keys":"Key / integration","create:bank":"Bank account"});
 const privateKeyKinds=["API key","API / integration (multi‑field)","License / product key","Recovery codes","SSH key","Wi‑Fi password","Access token","Other"];
 const privateBankTypes=["","普通 Futsu (ordinary)","当座 Toza (checking)","貯蓄 Chochiku (savings)"];
-const privateOperationSlotOk=s=>privateSlotOk(s)||privateCreateSlots.includes(s)||s==="custom:add"||
+const privateOperationSlotOk=s=>privateSlotOk(s)||privateCreationSlots.includes(s)||s==="custom:add"||
   typeof s==="string"&&/^custom:(0|[1-9][0-9]?):(remove|protect)$/.test(s);
 function privateTemplateKeys(slot,fields){
   if(!object(fields))return null;
@@ -373,8 +378,9 @@ export function validPrivateCreation(slot,p){
 }
 export function validPrivateOperationValue(slot,value){
   if(!privateOperationSlotOk(slot)||typeof value!=="string"||value.length>200000)return false;
-  if(privateCreateSlots.includes(slot)||slot==="custom:add"){
+  if(privateCreationSlots.includes(slot)||slot==="custom:add"){
     let p;try{p=JSON.parse(value);}catch{return false;}
+    if(slot==="create:tapal")return validTapalCreation(p);
     if(privateCreateSlots.includes(slot))return validPrivateCreation(slot,p);
     return object(p)&&Object.keys(p).sort().join(",")==="l,s,v"&&[0,1].includes(p.s)&&
       validPrivateValue("custom:0:label",p.l)&&validPrivateValue("custom:0:value",p.v);
@@ -386,7 +392,7 @@ export function validPrivateOperationValue(slot,value){
 export function validPrivateMarker(intent){
   return object(intent)&&Object.keys(intent).sort().join(",")==="field,record,slot"&&intent.field==="private_receipt"&&
     recordKey(intent.record)&&intent.record.startsWith("__v:")&&privateOperationSlotOk(intent.slot)&&
-    (!privateCreateSlots.includes(intent.slot)||uuid(intent.record.slice(4)));
+    (!privateCreationSlots.includes(intent.slot)||uuid(intent.record.slice(4)));
 }
 const recordFields=id=>id.startsWith("__c:")?["title","folder","url","tag","hue"]:["title","folder","url","note","body",...Object.keys(addressNames)];
 // Same half-width, kana and postal-code conventions as the original
@@ -437,6 +443,99 @@ function validNewAddress(change,keys){
   return Object.keys(change.address).sort().join(",")===fields.map(field=>field.slice(5)).sort().join(",")&&
     fields.every(field=>recordAddressValueOk(field,change.address[field.slice(5)]));
 }
+
+// Preserve the legacy Tapal mapping and source identity. This copy is
+// cross-checked against the original mapping by synthetic tests.
+const tapalNorm=v=>String(v==null?"":v).normalize("NFKC");
+function jpAddrRow(a) {   // Tapal stores no country for addresses: JP if said so, if the pin looks like NNN-NNNN, or the state is a 都道府県
+  var pin = tapalNorm(String(a.pin || "")).trim();
+  var c = String(a.country || "").trim().toUpperCase();
+  if (c === "IN" || c === "INDIA" || c === "BHARAT") return false;
+  return c === "JP" || c === "JAPAN" || c === "\u65e5\u672c" || /^\u3012?\s*\d{3}-?\d{4}$/.test(pin) || /[\u90fd\u9053\u5e9c\u770c]$/.test(String(a.state || "").trim());   // a 7-digit postal code is Japanese (Indian PINs have 6)
+}
+function tapalToVault(a) {
+  function n(v) { return tapalNorm(v == null ? "" : String(v)).trim(); }
+  var f, t = n(a.label) || n(a.name) || "Tapal address";
+  if (jpAddrRow(a)) {
+    var nm = n(a.name).split(/\s+/).filter(Boolean), pc = n(a.pin).replace(/^\u3012\s*/, "").replace(/\s+/g, "");
+    if (/^\d{7}$/.test(pc)) pc = pc.slice(0, 3) + "-" + pc.slice(3);
+    f = { ctry: "JP", t: t, first: nm.length > 1 ? nm.slice(0, -1).join(" ") : "", last: nm.length > 1 ? nm[nm.length - 1] : n(a.name),   // can't split safely → all of it in 姓
+      postal_code: pc, prefecture: /[\u90fd\u9053\u5e9c\u770c]$/.test(n(a.state)) ? n(a.state) : "", city: [n(a.city), n(a.district)].filter(Boolean).join(""), ph: n(a.phone), note: n(a.notes) };
+    var pe = jpPeel(a.line), sp = jpSplitLine(pe.rest);   // v128: a line that starts with 都道府県 / 市区町村 fills those fields when Tapal's own are empty
+    if (pe.pref && !f.prefecture) f.prefecture = pe.pref;
+    if (pe.city && (!f.city || /^[\x00-\x7f]+$/.test(f.city) || f.city === pe.city)) f.city = pe.city;   // a romaji city ("Saitama") gives way to the Japanese one
+    f.street = sp.street; f.building = sp.building;
+  } else {
+    f = { ctry: "IN", t: t, name: n(a.name), house: n(a.line), city: n(a.city), district: n(a.district), state: n(a.state), pin: n(a.pin), ph: n(a.phone), note: n(a.notes) };
+  }
+  Object.keys(f).forEach(function (k) { if (f[k] === "") delete f[k]; });
+  return f;
+}
+/* v127: a Japanese one-line address → 番地 and 建物名. Comma parts: the one with 丁目/番/1-1-22 is the street,
+   the rest is the building. One part: the street runs up to the last word that looks like a street number. */
+/* v128: "埼玉県さいたま市南区文蔵2丁目11番15号 …" → prefecture 埼玉県, city さいたま市南区, rest 文蔵2丁目11番15号 … */
+function jpPeel(line) {
+  var L = tapalNorm(line || "").trim(), out = { pref: "", city: "", rest: L };
+  var m = /^(\u6771\u4eac\u90fd|\u5317\u6d77\u9053|\u4eac\u90fd\u5e9c|\u5927\u962a\u5e9c|[^\s\d,\u3001]{2,3}\u770c)/.exec(L);
+  if (m) { out.pref = m[1]; L = L.slice(m[1].length); }
+  var c = /^([^\s\d,\u3001]+?[\u5e02\u90e1](?:[^\s\d,\u3001]+?\u533a)?|[^\s\d,\u3001]+?\u533a)/.exec(L);   // ○○市 / ○○市○○区 / ○○郡 / 東京の○○区
+  if (c && (m || /\u5e02/.test(c[1]))) { out.city = c[1]; L = L.slice(c[1].length); }
+  out.rest = L.trim();
+  return out;
+}
+function jpSplitLine(line) {
+  var L = tapalNorm(line || "").trim(), ST = /(丁目|番地|\d番|\d+-\d+)/;
+  if (!L) return { street: "", building: "" };
+  var parts = L.split(/\s*[,、，]\s*/).filter(Boolean);
+  if (parts.length > 1) {
+    var st = parts.filter(function (x) { return ST.test(x); }), bd = parts.filter(function (x) { return !ST.test(x); });
+    if (st.length) return { street: st.join(" "), building: bd.join(" ") };
+  }
+  var w = L.split(/\s+/), last = -1;
+  w.forEach(function (x, i) { if (ST.test(x)) last = i; });
+  if (last < 0) return /(\u53f7\u5ba4|\u5ba4$|\d+\u53f7$)/.test(L) ? { street: "", building: L } : { street: L, building: "" };   // only a building + room
+  return { street: w.slice(0, last + 1).join(" "), building: w.slice(last + 1).join(" ") };
+}
+
+const tapalKinds=["tapal_address","tapal_sender"];
+const tapalIdOk=id=>typeof id==="string"&&id.trim()===id&&Array.from(id).length>0&&
+  Array.from(id).length<=252&&!/[\u0000-\u001f\u007f-\u009f]/.test(id);
+const tapalSourceOk=s=>object(s)&&Object.keys(s).sort().join(",")==="at,id,kind"&&
+  tapalKinds.includes(s.kind)&&tapalIdOk(s.id)&&version(s.at);
+export function validateTapalRows(reply,owner){
+  if(!uuid(owner)||!reply||reply.error||!Array.isArray(reply.data)||reply.count!==reply.data.length||reply.data.length>500)
+    throw Error("Tapal list unavailable or incomplete");
+  const seen=new Set();
+  return reply.data.map(row=>{
+    if(!object(row)||row.user_id!==owner||row.retired!==false||
+       !tapalKinds.includes(row.source)||!tapalIdOk(row.source_id)||
+       row.key!==row.source+":"+row.source_id||seen.has(row.key))
+      throw Error("Tapal source identity needs review");
+    seen.add(row.key);
+    for(const k of ["label","name","phone","line","city","district","state","pin","country"])
+      if(row[k]!=null&&typeof row[k]!=="string")throw Error("Tapal address format needs review");
+    const at=row.updated_at==null?0:typeof row.updated_at==="string"?Date.parse(row.updated_at):NaN;
+    if(!version(at))throw Error("Tapal source timestamp needs review");
+    return {row:copy(row),source:{kind:row.source,id:row.source_id,at}};
+  });
+}
+export function mapTapalAddress(row,country){
+  if(country!==undefined&&!["JP","IN"].includes(country))throw Error("Unsupported Tapal address country");
+  return tapalToVault(country===undefined?row:{...row,country});
+}
+export function validTapalCreation(p){
+  if(!object(p)||Object.keys(p).sort().join(",")!=="address,base,country,folder,source,title"||
+     !tapalSourceOk(p.source)||!recordValueOk("title",p.title)||!recordValueOk("folder",p.folder)||
+     !validNewAddress(p,"address,category,country,folder,id,kind,title")||
+     typeof p.base!=="string"||p.base.length>24000)return false;
+  let base;try{base=JSON.parse(p.base);}catch{return false;}
+  if(!object(base)||!["JP","IN"].includes(base.ctry)||!recordValueOk("title",base.t)||
+     base.t!==base.t.normalize("NFKC"))return false;
+  const keys=newAddressFields(base.ctry).map(f=>f.slice(5));
+  return Object.keys(base).every(k=>k==="ctry"||k==="t"||
+    keys.includes(k)&&recordAddressValueOk("addr_"+k,base[k]));
+}
+
 const promptTools=["Claude Chat","Claude Code","Other"];
 function validNewRecord(change,keys){
   if(!recordKey(change.id)||!uuid(change.id.slice(4))||!recordValueOk("title",change.title)||!recordValueOk("folder",change.folder))return false;
@@ -788,7 +887,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(result.status==="replayed"){
       if(result.version!==op.base+1)throw Error("Private operation not confirmed");
       const confirmed=await pullAncillary();
-      if(confirmed.revision<result.version||privateCreateSlots.includes(op.intent.slot)&&
+      if(confirmed.revision<result.version||privateCreationSlots.includes(op.intent.slot)&&
         !confirmed.payload.recordState.records.some(r=>r.id===op.intent.record))
         throw Error("Private operation not confirmed");
     }else if(result.status!=="blocked"||!version(result.version))throw Error("Private operation receipt requires review");
@@ -928,7 +1027,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   async function submitPrivateOperation(observed,id,slot,value){
     const intent={field:"private_receipt",record:id,slot};
     if(!ready()||observed.revision!==ancillary.revision||!validPrivateMarker(intent)||!validPrivateOperationValue(slot,value))return;
-    if(privateCreateSlots.includes(slot)&&(!observed.payload.recordCreate.vault||
+    if(privateCreationSlots.includes(slot)&&(!observed.payload.recordCreate.vault||
       observed.payload.recordState.records.some(r=>r.id===id)))return;
     const operation=crypto.randomUUID();
     busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;paint();
@@ -1075,6 +1174,58 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     taskControl(parent,"Cancel private creation",true,()=>parent.replaceChildren());
     title.focus();
   }
+
+  async function openTapalImport(parent,observed){
+    if(!ready()||!observed.payload.recordCreate.vault||observed.revision!==ancillary.revision)return;
+    parent.replaceChildren();
+    const h=document.createElement("strong");h.textContent="Import from Tapal — review";parent.append(h);
+    const intro=document.createElement("p");intro.textContent="Read-only Tapal source. Review one new address at a time; existing copies (including Trash) are never replaced. Use the record editor for manual corrections. Switching the source or country clears unsaved review fields. Nothing is written until confirmed.";parent.append(intro);
+    const message=document.createElement("p");message.setAttribute("role","status");message.textContent="Loading your Tapal addresses…";parent.append(message);
+    const still=()=>ready()&&parent.isConnected&&ancillary?.revision===observed.revision;
+    try{
+      await admitMixed();if(!still())return;
+      const entries=validateTapalRows(await client.readTapalAddresses(owner,token),owner);
+      guard();if(!still())return;
+      message.textContent=entries.length?"Choose an address to review.":"No active Tapal addresses.";
+      function control(host,labelText,choices=null,multiline=false){
+        const label=document.createElement("label"),input=document.createElement(choices?"select":multiline?"textarea":"input");
+        label.style.display="block";label.textContent=labelText+" ";input.setAttribute("aria-label",labelText);input.autocomplete="off";input.spellcheck=false;
+        if(choices)for(const [value,title] of choices){const o=document.createElement("option");o.value=value;o.textContent=title;input.append(o);}
+        label.append(input);host.append(label);return input;
+      }
+      const select=control(parent,"Tapal source",[["","Choose address"],...entries.map((e,i)=>[String(i),(e.source.kind==="tapal_sender"?"Sender · ":"Address · ")+(e.row.label||e.row.name||"Untitled")+" ("+e.source.id+")"])]);
+      const details=document.createElement("section");parent.append(details);
+      select.onchange=()=>{
+        details.replaceChildren();
+        if(!still()||select.value==="")return;
+        const entry=entries[Number(select.value)];if(!entry)return;
+        const base=mapTapalAddress(entry.row);
+        const raw=document.createElement("p");raw.textContent="In Tapal: "+["label","name","line","city","district","state","pin","phone","country"].map(k=>entry.row[k]).filter(Boolean).join(" · ");details.append(raw);
+        const country=control(details,"Tapal address country",[["JP","Japan (日本)"],["IN","India"]]);country.value=base.ctry;
+        const fields=document.createElement("div");details.append(fields);
+        const render=()=>{
+          fields.replaceChildren();
+          const mapped=mapTapalAddress(entry.row,country.value);
+          const title=control(fields,"Tapal address title");title.value=mapped.t;
+          const folder=control(fields,"Tapal address folder");
+          const inputs=Object.fromEntries(newAddressFields(country.value).map(f=>{
+            const input=control(fields,"Tapal "+addressNames[f],null,addressMultiline(f));input.value=mapped[f.slice(5)]||"";return [f,input];
+          }));
+          taskControl(fields,"Save Tapal address",true,()=>{
+            if(!still())return;
+            const payload={title:title.value.normalize("NFKC").trim(),folder:folder.value.trim(),country:country.value,
+              address:Object.fromEntries(Object.entries(inputs).map(([f,input])=>[f.slice(5),normalizeAddressField(f,input.value)])),
+              source:entry.source,base:JSON.stringify(base)};
+            if(!validTapalCreation(payload)){message.textContent="Check the address fields and postal code. If the source is malformed, correct it in Tapal first.";return;}
+            if(!confirm("Import this new address? Existing copies and Trash will not be replaced."))return;
+            submitPrivateOperation(observed,"__v:"+crypto.randomUUID(),"create:tapal",JSON.stringify(payload));
+          });
+        };
+        country.onchange=render;render();
+      };
+    }catch{if(still())message.textContent="Tapal list could not be verified. No address was imported.";}
+    if(still())taskControl(parent,"Cancel Tapal review",true,()=>parent.replaceChildren());
+  }
   function openNewRecord(parent,observed,kind){
     if(!ready())return;
     parent.replaceChildren();
@@ -1202,6 +1353,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       taskControl(creation,"New Chat",ready()&&ancillary.payload.recordCreate.chat,()=>openNewRecord(createForm,observed,"create_chat"));
       taskControl(creation,"New Vault record",ready()&&ancillary.payload.recordCreate.vault,()=>openNewRecord(createForm,observed,"create_vault"));
       taskControl(creation,"New private Vault record",ready()&&ancillary.payload.recordCreate.vault,()=>openPrivateCreation(createForm,observed));
+      taskControl(creation,"Import from Tapal",ready()&&ancillary.payload.recordCreate.vault,()=>openTapalImport(createForm,observed));
       if(!ancillary.payload.recordCreate.chat||!ancillary.payload.recordCreate.vault){
         const held=document.createElement("p");held.textContent="New "+[!ancillary.payload.recordCreate.chat?"Chats":"",!ancillary.payload.recordCreate.vault?"Vault records":""].filter(Boolean).join(" and ")+" held until the existing order and records are verified.";creation.append(held);
       }

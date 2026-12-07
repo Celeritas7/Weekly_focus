@@ -915,3 +915,38 @@ test("private creation and custom management use exact template values and value
     {add:true,remove:[0,0],protect:[]},{add:1,remove:[],protect:[]},{add:true,remove:[],protect:[],value:"secret"}])
     assert.throws(()=>validatePrivateFields([{...row,payload:{...row.payload,custom}}],scope,observed,id),/Private field references/);
 });
+
+
+test("Tapal source identity, original address mapping and value-free creation grammar",async()=>{
+  const {validateTapalRows,mapTapalAddress,validTapalCreation,validPrivateOperationValue,validPrivateMarker,validAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const owner="11111111-1111-4111-8111-111111111111";
+  const id="__v:11111111-1111-4111-8111-111111111112";
+  const row={key:"tapal_address:fixture",source:"tapal_address",source_id:"fixture",user_id:owner,
+    label:"SYNTHETIC Japan",name:"Fixture Person",line:"埼玉県さいたま市南区文蔵2丁目11番15号 Fixture",city:"Saitama",district:null,state:"埼玉県",pin:"〒１２３４５６７",country:null,phone:"0123456789",retired:false,updated_at:"2026-12-01T00:00:00Z"};
+  const result=data=>({data,count:data.length,error:null});
+  const [entry]=validateTapalRows(result([row]),owner);
+  assert.deepEqual(entry.source,{kind:"tapal_address",id:"fixture",at:Date.parse(row.updated_at)});
+  const original=require("node:fs").readFileSync(require("node:path").join(__dirname,"../js/weekly-focus-app.js"),"utf8");
+  const block=original.slice(original.indexOf("  function jpAddrRow(a)"),original.indexOf("  /* ---- v127: Import from Tapal opens a review first."));
+  const originalMap=require("node:vm").runInNewContext(block+"\ntapalToVault",{vNorm:(_f,v)=>String(v??"").normalize("NFKC")});
+  for(const r of [row,{...row,country:"IN",pin:"123456",line:"Fixture house",state:"Fixture state"}]){
+    assert.deepEqual(mapTapalAddress(r),JSON.parse(JSON.stringify(originalMap(r))));
+  }
+  assert.equal(mapTapalAddress(row).postal_code,"123-4567");
+  for(const bad of [[row,row],[{...row,user_id:"foreign"}],[{...row,retired:true}],[{...row,source:"other"}],[{...row,key:"tapal_sender:fixture"}],[{...row,source_id:""}],[{...row,updated_at:"bad"}]])
+    assert.throws(()=>validateTapalRows(result(bad),owner));
+  assert.throws(()=>validateTapalRows({...result([row]),count:2},owner));
+  const base=mapTapalAddress(row);
+  const fields=["last","first","last_kana","first_kana","postal_code","prefecture","city","street","building","romaji","ph","note"];
+  const payload={title:base.t,folder:"",country:"JP",address:Object.fromEntries(fields.map(k=>[k,base[k]||""])),source:entry.source,base:JSON.stringify(base)};
+  assert(validTapalCreation(payload));
+  assert(validPrivateOperationValue("create:tapal",JSON.stringify(payload)));
+  assert(validPrivateMarker({field:"private_receipt",record:id,slot:"create:tapal"}));
+  assert(!validPrivateMarker({field:"private_receipt",record:id,slot:"create:tapal",source:entry.source}));
+  assert(!validPrivateMarker({field:"private_receipt",record:"__v:old",slot:"create:tapal"}));
+  for(const bad of [{...payload,source:{...payload.source,app:"tapal"}},{...payload,source:{...payload.source,kind:"other"}},
+    {...payload,address:{...payload.address,pin:"123456"}},{...payload,address:{...payload.address,postal_code:"123456"}},
+    {...payload,base:JSON.stringify({...base,x:[]})},{...payload,base:"malformed"},{...payload,extra:true}])
+    assert(!validTapalCreation(bad));
+  assert(!validAncillaryChange({kind:"create_vault",id,category:"addr",...payload}));
+});

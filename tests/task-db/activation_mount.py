@@ -132,6 +132,15 @@ def check_mounted_revision(connect,browser):
                   window.fixtureCodeReads++;
                   return {data:{payload:{kind:"file",code:"owner-local"},updated_at:"2026-12-07T00:00:00Z"},error:null};
                 }
+                if(table==="akatsuki_addresses"){
+                  if(method!=="select"||auth!=="Bearer "+session()?.access_token||filters.user_id!==owner||
+                     filters.retired!==false||owner!==a)throw Error("Tapal query outside verified scope");
+                  window.fixtureTapalReads=(window.fixtureTapalReads||0)+1;
+                  const rows=[{key:"tapal_address:fixture-tapal",source:"tapal_address",source_id:"fixture-tapal",user_id:owner,
+                    label:"SYNTHETIC_TAPAL_IMPORT",name:"SYNTHETIC_TAPAL_PERSON",line:"Fixture house",city:"Fixture city",district:"",state:"Fixture state",
+                    pin:"123456",country:"IN",retired:false,phone:"0123",updated_at:"2026-12-01T00:00:00Z"}];
+                  return {data:rows,count:rows.length,error:null};
+                }
                 window.fixtureLegacyCalls++;
                 if(method!=="select"){window.fixtureLegacyWrites++;return {data:null,error:{message:"Synthetic legacy write held"}};}
                 if(table==="akatsuki_vocab")return {data:[],count:0,error:null};
@@ -260,7 +269,13 @@ def check_mounted_revision(connect,browser):
                             assert key not in record_editors and key[4:] not in record_order["vault"]
                             entry=json.loads(value)
                             record_editors[key]={"title":entry["title"],"folder":entry["folder"]}
-                            private_values[key]={"cred_"+k:v for k,v in entry["fields"].items() if k not in ("kind","ctry")}
+                            if slot=="create:tapal":
+                                assert entry["source"]["kind"]=="tapal_address" and entry["source"]["id"]=="fixture-tapal"
+                                address_shapes[key]=entry["country"]
+                                record_editors[key].update({"addr_"+k:v for k,v in entry["address"].items()})
+                                private_values[key]={}
+                            else:
+                                private_values[key]={"cred_"+k:v for k,v in entry["fields"].items() if k not in ("kind","ctry")}
                             custom_flags[key]=[]
                             record_order["vault"].append(key[4:])
                             ancillary_records["recordState"]["records"].append(dict(id=key,revision=1,trashed=False,starred=None))
@@ -1501,6 +1516,35 @@ def check_mounted_revision(connect,browser):
         assert private_values[key]["cred_pw"]=="SYNTHETIC_CREATED_PASSWORD"
         assert record_order["vault"]==before_order+[key[4:]]
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        # Tapal review: original view is read with pinned account token.
+        # Lost acknowledgement must retain only the original operation identity.
+        tapal_before=record_order["vault"][:]
+        click(pc,"Import from Tapal")
+        expect(pc.get_by_label("Tapal source",exact=True)).to_be_visible()
+        assert pc.evaluate("window.fixtureTapalReads")==1
+        pc.get_by_label("Tapal source",exact=True).select_option("0")
+        expect(pc.get_by_label("Tapal address country",exact=True)).to_have_value("IN")
+        expect(pc.get_by_label("Tapal PIN code",exact=True)).to_have_value("123456")
+        pc.get_by_label("Tapal address title",exact=True).fill("Reviewed imported fixture")
+        pc.get_by_label("Tapal PIN code",exact=True).fill("12345")
+        click(pc,"Save Tapal address")
+        expect(pc.get_by_text("Check the address fields and postal code.",exact=False)).to_be_visible()
+        pc.get_by_label("Tapal PIN code",exact=True).fill("123456")
+        private_drop_after.add("create:tapal")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Save Tapal address")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("not confirmed")
+        retained=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(retained)==1 and retained[0]["intent"]["slot"]=="create:tapal"
+        assert "SYNTHETIC_TAPAL_" not in read_key(pc,mixed_key)
+        imported=retained[0]["intent"]["record"]
+        assert record_order["vault"]==tapal_before+[imported[4:]]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert record_order["vault"]==tapal_before+[imported[4:]]
+        assert record_editors[imported]["addr_pin"]=="123456"
+        assert record_editors[imported]["title"]=="Reviewed imported fixture"
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
