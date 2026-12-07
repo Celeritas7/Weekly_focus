@@ -951,6 +951,13 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
        WHEN EXISTS(SELECT FROM wf_revision_private.receipts x WHERE x.user_id=a.actor AND x.board_id=p_board)
          OR EXISTS(SELECT FROM wf_revision_private.roadmap_requests x WHERE x.user_id=a.actor AND x.board_id=p_board)
        THEN 'held' ELSE 'legacy' END
+     -- Mixed admission is only for an independent, mapped checklist.
+     -- It never authorizes the full lifecycle or ancillary writers.
+     WHEN i.created AND NOT i.closed AND wf_revision_private.unsupported(a.actor,p_board)
+       AND EXISTS(SELECT FROM public.weekly_focus_entries e
+          WHERE e.user_id=a.actor AND e.board_id=p_board AND NOT e.removed
+            AND wf_revision_private.mixed_completion_ready(a.actor,p_board,e.item_key))
+       THEN 'mixed'
      WHEN i.user_id IS NULL OR wf_revision_private.unsupported(a.actor,p_board)
        OR (i.created AND NOT EXISTS(SELECT FROM public.weekly_focus_inventory v
            WHERE v.user_id=a.actor AND v.board_id=p_board AND jsonb_typeof(v.apps)='array'
@@ -1072,6 +1079,34 @@ $$;
 REVOKE ALL ON FUNCTION public.wf_rev_list_inventory_boards() FROM PUBLIC,anon,authenticated,service_role;
 ALTER FUNCTION public.wf_rev_list_inventory_boards() OWNER TO wf_revision_writer;
 GRANT EXECUTE ON FUNCTION public.wf_rev_list_inventory_boards() TO authenticated;
+
+-- Project only the eligible target cards, not the ordinary mixed-board
+-- document, special Cost row, ancillary payloads, or group membership.
+-- The existing completion RPC independently validates the flat task graph,
+-- mapping, epoch and base revision in the transaction.
+CREATE FUNCTION wf_revision_private.read_mixed(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,item_key text,name text,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,e.item_key,i.projects->e.item_key->>'name',e.revision,e.payload
+ FROM wf_revision_private.read_scope(p_board) s
+ JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
+ JOIN public.weekly_focus_entries e ON (e.user_id,e.board_id)=(i.user_id,i.board_id)
+ WHERE s.mode='mixed' AND NOT e.removed
+   AND wf_revision_private.mixed_completion_ready(s.owner_id,s.board_id,e.item_key)
+   AND jsonb_typeof(i.projects->e.item_key->'name')='string'
+   AND nullif(btrim(i.projects->e.item_key->>'name'),'') IS NOT NULL
+ ORDER BY e.item_key
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.read_mixed(text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.read_mixed(text) TO wf_revision_writer;
+CREATE FUNCTION public.wf_rev_read_mixed(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,item_key text,name text,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.read_mixed(p_board)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_mixed(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_mixed(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_mixed(text) TO authenticated;
 
 CREATE FUNCTION public.wf_rev_read_scope(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,protocol integer,mode text) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$

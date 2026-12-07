@@ -22,7 +22,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({rpc(name,args){
@@ -105,8 +105,8 @@ export async function resolveBoardAccess(context,online=()=>navigator.onLine,sto
     const rows=await scopedRead(context,"read_scope",{p_board:board});
     const row=rows[0];
     if(rows.length!==1||!object(row)||row.owner_id!==owner||row.board_id!==board||
-       row.protocol!==1||!["legacy","held","revision"].includes(row.mode)||
-       (row.mode==="revision"?!uuid(row.epoch):row.mode==="legacy"?row.epoch!==null:row.epoch!==null&&!uuid(row.epoch)))
+       row.protocol!==1||!["legacy","held","revision","mixed"].includes(row.mode)||
+       (["revision","mixed"].includes(row.mode)?!uuid(row.epoch):row.mode==="legacy"?row.epoch!==null:row.epoch!==null&&!uuid(row.epoch)))
       return held("invalid-disposition");
     if(!current())return held("scope-changed");
     const key=protectionKey(owner,board);
@@ -121,9 +121,9 @@ export async function resolveBoardAccess(context,online=()=>navigator.onLine,sto
       }
       return Object.freeze({mode:"legacy",owner_id:owner,board_id:board,epoch:null,protocol:1});
     }
-    storage.setItem(key,"revision");
+    storage.setItem(key,row.mode);
     if(!current())return held("scope-changed");
-    return Object.freeze({mode:"revision",owner_id:owner,board_id:board,epoch:row.epoch,protocol:1});
+    return Object.freeze({mode:row.mode,owner_id:owner,board_id:board,epoch:row.epoch,protocol:1});
   }catch{
     return held("disposition-unavailable");
   }
@@ -135,7 +135,7 @@ export async function discoverRevisionScope(context,online=()=>navigator.onLine)
   const key=bindingKey(owner,board);
   if(!online()){
     const raw=localStorage.getItem(key),cached=raw===null?null:JSON.parse(raw);
-    if(localStorage.getItem(protectionKey(owner,board))==="held"||
+    if(["held","mixed"].includes(localStorage.getItem(protectionKey(owner,board)))||
        !validBinding(cached,owner,board)||!current())throw Error("Connect to verify this board's enrollment first");
     return Object.freeze(cached);
   }
@@ -284,7 +284,163 @@ export async function reviewCommandCentreScope(context,online=()=>navigator.onLi
   const result=await resolveBoardAccess({...context,client:hostedRevisionClient(context.client)},online,storage);
   return Object.freeze({status:"review",board:context.board,scopeMode:result.mode,
     reason:result.mode==="held"?(result.reason||"scope-held"):
-      result.mode==="revision"?"trusted-revision-reflector-required":"shared-cc-authority-unqualified"});
+      ["revision","mixed"].includes(result.mode)?"trusted-revision-reflector-required":"shared-cc-authority-unqualified"});
+}
+
+// The mixed board projection is deliberately not a lifecycle snapshot.
+// It contains only exact owner/epoch-bound ordinary mapped checklist rows.
+export function validateMixedRows(rows,{owner,board,epoch}){
+  if(!Array.isArray(rows)||!rows.length)throw Error("No verified mixed-board checklist projection");
+  const seen=new Set();
+  return rows.map(r=>{
+    if(!object(r)||r.owner_id!==owner||r.board_id!==board||r.epoch!==epoch||
+       !item(r.item_key)||r.item_key==="app:cost-requests"||seen.has(r.item_key)||
+       !text(r.name)||!version(r.revision)||r.revision<1||!object(r.payload))
+      throw Error("Mixed-board projection needs review");
+    seen.add(r.item_key);return {item:r.item_key,name:r.name,revision:r.revision,payload:copy(r.payload)};
+  });
+}
+
+export function createMixedCompletionView({client,owner,board,epoch,token,current,host,online=()=>navigator.onLine}){
+  if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||typeof current!=="function")
+    throw Error("Verified mixed-board scope required");
+  let disposed=false,busy=false,error="",rows=[],operations=[],handoffState={clear:false};
+  const inScope=()=>!disposed&&current();
+  const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
+  const scope={client,owner,board,epoch,token,current:inScope};
+  const handoff=openLegacyHandoff({owner,board,epoch,current:inScope});
+  const queue=openTaskOutbox(owner,board,async()=>{throw Error("Mixed view cannot send untyped work");},epoch,{single:true});
+  async function projection(){
+    guard();
+    const access=await resolveBoardAccess(scope,online);
+    guard();
+    if(access.mode!=="mixed"||access.epoch!==epoch)throw Error("Mixed-board admission changed; reopen the board");
+    const observed=validateMixedRows(await scopedRead(scope,"read_mixed",{p_board:board}),scope);
+    guard();return observed;
+  }
+  const isFlatOp=o=>object(o)&&!o.batch&&uuid(o.id)&&item(o.item)&&o.item!=="app:cost-requests"&&
+    version(o.base)&&o.base>0&&o.base<Number.MAX_SAFE_INTEGER&&["pending","review"].includes(o.status)&&
+    object(o.intent)&&Object.keys(o.intent).length===3&&o.intent.field==="done"&&text(o.intent.sub)&&typeof o.intent.value==="boolean";
+  const limited={rpc(name,args){return {async setHeader(header,value){
+    guard();
+    if(header!=="Authorization"||value!=="Bearer "+token||args.p_board!==board||
+       !["read_entry","complete"].includes(name))throw Error("Unsupported mixed-board request");
+    const latest=await projection(),target=latest.find(r=>r.item===args.p_item);
+    guard();
+    if(!target)throw Error("Checklist is no longer mapped");
+    if(name==="complete"){
+      if(args.p_epoch!==epoch||!eligible(target,args.p_sub,args.p_done))throw Error("Mixed checklist is not eligible");
+      handoff.assertClear();
+    }
+    const reply=await client.rpc(name,args).setHeader(header,value);
+    guard();return reply;
+  }};}};
+  const tasks=openRevisionCompletion({...scope,client:limited,combined:true});
+  function ready(){return inScope()&&online()&&!busy&&!error&&handoffState.clear&&!operations.length;}
+  async function refreshRows(){
+    const observed=await projection(),q=await queue.inspect();
+    guard();
+    if(!Array.isArray(q.snapshots)||!Array.isArray(q.operations))throw Error("Retained queue needs review");
+    for(const row of observed){
+      const old=q.snapshots.find(s=>s.item===row.item);
+      if(old&&(old.revision>row.revision||old.revision===row.revision&&canonical(old.payload)!==canonical(row.payload)))
+        throw Error("Mixed checklist observation differs; retained work kept");
+      await queue.observe(row.item,row.revision,row.payload);guard();
+    }
+    rows=observed;operations=(await queue.inspect()).operations;guard();
+  }
+  async function run(action){
+    if(!inScope()||busy)return false;
+    busy=true;error="";paint();
+    try{
+      guard();handoffState=await handoff.capture();guard();
+      await refreshRows();
+      if(action){await action();guard();operations=(await queue.inspect()).operations;}
+      if(handoffState.clear&&operations.length){
+        const op=operations[0];
+        if(operations.length!==1||!isFlatOp(op)||!rows.some(r=>r.item===op.item))
+          throw Error("Retained operation needs a compatible recovery view");
+        if(op.status==="pending"){
+          await tasks.sync(op.item);guard();await refreshRows();
+        }
+      }
+      return true;
+    }catch(e){error=String(e?.message||e);try{if(inScope())operations=(await queue.inspect()).operations;}catch{}return false;}
+    finally{busy=false;if(inScope())paint();}
+  }
+  function add(tag,label,id){
+    const el=document.createElement(tag);el.textContent=label||"";
+    if(id)el.id=id;if(tag==="button")el.type="button";host.append(el);return el;
+  }
+  host.replaceChildren();
+  add("b","Mixed board · checklist completion only");
+  const status=add("output","Verifying mixed-board access…","revision-mount-status");status.setAttribute("aria-live","polite");
+  add("p","Other board records are retained and cannot be edited here.");
+  const sync=add("button","Sync checklists"),review=add("button","Review retained legacy evidence"),
+    keep=add("button","Keep saved task");
+  const evidence=add("details","","revision-handoff-evidence");
+  const summary=document.createElement("summary");summary.textContent="Original retained evidence";
+  const raw=document.createElement("textarea");raw.readOnly=true;raw.rows=6;raw.setAttribute("aria-label","Original legacy evidence");
+  evidence.append(summary,raw);
+  const list=add("div","","mixed-completion-projects");
+  function paint(){
+    if(!inScope())return;
+    sync.disabled=busy||!online();
+    review.hidden=handoffState.clear||!handoffState.rows;
+    review.disabled=busy||!online()||!!error;
+    const op=operations[0],row=op&&rows.find(r=>r.item===op.item);
+    keep.hidden=!(operations.length===1&&isFlatOp(op)&&op.status==="review"&&row);
+    keep.disabled=busy||!online()||!!error||!handoffState.clear;
+    evidence.hidden=!handoffState.captures;
+    raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
+    list.replaceChildren();
+    for(const r of rows){
+      const section=document.createElement("section"),heading=document.createElement("strong");
+      heading.textContent=r.name;section.append(heading);
+      const candidates=Array.isArray(r.payload.subtasks)?r.payload.subtasks.filter(t=>eligible(r,t?.id,!t?.done)):[];
+      if(!candidates.length){const note=document.createElement("p");note.textContent="No supported flat checklist tasks.";section.append(note);}
+      for(const t of candidates){
+        const button=document.createElement("button");button.type="button";
+        button.textContent=(t.done?"Reopen: ":"Complete: ")+(typeof t.t==="string"&&t.t?t.t:t.id);
+        button.disabled=!ready()||r.revision>=Number.MAX_SAFE_INTEGER;
+        button.onclick=()=>{
+          if(!ready())return;
+          run(async()=>{
+            const latest=rows.find(x=>x.item===r.item);
+            if(!handoffState.clear||operations.length||!latest||latest.revision!==r.revision||
+               !eligible(latest,t.id,!t.done))throw Error("Checklist changed; refresh before editing");
+            handoff.assertClear();await tasks.enqueue(r.item,r.revision,t.id,!t.done);
+          });
+        };
+        section.append(button);
+      }
+      list.append(section);
+    }
+    if(!online())status.textContent="Offline · mixed-board edits held; pending work retained";
+    else if(busy)status.textContent="Synchronizing mixed checklists…";
+    else if(error)status.textContent="Mixed checklist held: "+error;
+    else if(!handoffState.clear)status.textContent="Review retained legacy evidence before editing.";
+    else if(operations.length)status.textContent=(op.status==="review"?"Review needed: ":"Pending: ")+JSON.stringify(op);
+    else status.textContent="Mixed checklist ready · other records retained";
+  }
+  sync.onclick=()=>run();
+  review.onclick=()=>{if(!review.disabled&&!review.hidden){
+    const observed=copy(handoffState.rows);
+    run(async()=>{await handoff.review(observed);handoffState=await handoff.capture();});
+  }};
+  keep.onclick=()=>{if(!keep.disabled&&!keep.hidden&&confirm("Keep the confirmed task and discard this reviewed checklist intent?")){
+    const id=operations[0].id;
+    run(async()=>{
+      const op=operations.find(o=>o.id===id),row=op&&rows.find(r=>r.item===op.item);
+      if(!handoffState.clear||!isFlatOp(op)||op.status!=="review"||!row)throw Error("Review changed");
+      await tasks.review(id,row.revision,false);
+    });
+  }};
+  const wake=()=>{if(inScope()){if(online())run();else paint();}};
+  window.addEventListener("online",wake);window.addEventListener("offline",wake);
+  run();
+  return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
+    dispose(){disposed=true;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,
@@ -296,7 +452,7 @@ export function createMountedRevisionView({client,owner,board,epoch,token,curren
   const guard=()=>{if(!inScope())throw Error("Account, board or enrollment changed");};
   const handoff=openLegacyHandoff({owner,board,epoch,current:inScope});
   const rawScope={client,owner,board,epoch,token,current:inScope};
-  const protectionHeld=()=>{try{return localStorage.getItem(protectionKey(owner,board))==="held";}catch{return true;}};
+  const protectionHeld=()=>{try{return ["held","mixed"].includes(localStorage.getItem(protectionKey(owner,board)));}catch{return true;}};
   const mutation=new Set(["complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap"]);
   const guardedClient={rpc(name,args){return {async setHeader(header,value){
     guard();
