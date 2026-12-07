@@ -246,6 +246,14 @@
         suspendLegacyRoute();paintScopeHold(true);
         throw Error("Previous legacy board access changed; saved work held for recovery");
       }
+      if(access&&access.mode==="mixed"){
+        // A partial checklist projection is not the full application board.
+        // Do not paint it into legacy state or enable any other writers.
+        paintScopeHold(true);
+        var mixed=module.createMixedCompletionView(Object.assign({},revisionCtx,{epoch:access.epoch,host:host}));
+        revisionMount={ctx:ctx,view:mixed};revisionOpening=null;previewSync=null;
+        updateCloudStatus();return;
+      }
       if(access&&access.mode!=="revision")throw Error("Board access could not be verified");
       var binding=await module.discoverRevisionScope(revisionCtx);
       if(revisionOpening!==opening||!opening.current())return;
