@@ -326,27 +326,52 @@ export function mixedDispatchEligible(row,base,intent,engine){
 // but the shared board revision rather than any individual checklist base.
 const ANCILLARY="__ancillary";
 export function validAncillaryChange(change){
-  return object(change)&&Object.keys(change).sort().join(",")==="id,kind,name"&&
-    ["rename_goal","rename_group"].includes(change.kind)&&text(change.id)&&
-    typeof change.name==="string"&&change.name===change.name.trim()&&
+  if(!object(change)||!text(change.id))return false;
+  if(["set_goal","set_group"].includes(change.kind))
+    return Object.keys(change).sort().join(",")==="id,item,kind,on"&&item(change.item)&&
+      change.item!=="app:cost-requests"&&typeof change.on==="boolean";
+  if(!["rename_goal","rename_group","create_goal","create_group"].includes(change.kind)||
+     Object.keys(change).sort().join(",")!=="id,kind,name")return false;
+  if(change.kind==="create_goal"&&(!change.id.startsWith("go_")||!uuid(change.id.slice(3))))return false;
+  if(change.kind==="create_group"&&(!change.id.startsWith("g_")||!uuid(change.id.slice(2))))return false;
+  return typeof change.name==="string"&&change.name===change.name.trim()&&
     change.name.length>0&&Array.from(change.name).length<=80&&!/[\u0000-\u001f\u007f-\u009f]/.test(change.name);
 }
 export function validateAncillaryRows(rows,{owner,board,epoch}){
   const row=Array.isArray(rows)&&rows.length===1?rows[0]:null;
   const list=items=>Array.isArray(items)&&items.every(x=>object(x)&&Object.keys(x).sort().join(",")==="id,name"&&text(x.id)&&text(x.name))&&
     new Set(items.map(x=>x.id)).size===items.length;
+  const ids=values=>Array.isArray(values)&&values.every(text)&&new Set(values).size===values.length;
   if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||
      !version(row.revision)||row.revision<1||!object(row.payload)||
-     Object.keys(row.payload).sort().join(",")!=="goals,groups"||
-     !(row.payload.goals===null||list(row.payload.goals))||!list(row.payload.groups))
+     Object.keys(row.payload).sort().join(",")!=="assignments,goals,groups,liveGroups"||
+     !(row.payload.goals===null||list(row.payload.goals))||!list(row.payload.groups)||
+     !ids(row.payload.liveGroups)||row.payload.liveGroups.some(id=>!row.payload.groups.some(g=>g.id===id))||
+     !Array.isArray(row.payload.assignments)||row.payload.assignments.some(a=>!object(a)||
+       Object.keys(a).sort().join(",")!=="goals,groups,item,leadGoals"||!item(a.item)||a.item==="app:cost-requests"||
+       !(a.goals===null||ids(a.goals))||!ids(a.groups)||!(a.leadGoals===null||ids(a.leadGoals)))||
+     new Set(row.payload.assignments.map(a=>a.item)).size!==row.payload.assignments.length)
     throw Error("Ancillary projection needs review");
   return {item:ANCILLARY,revision:row.revision,payload:copy(row.payload)};
 }
 export function eligibleAncillaryChange(row,change){
   if(!validAncillaryChange(change)||!row||row.revision>=Number.MAX_SAFE_INTEGER)return false;
-  const list=change.kind==="rename_goal"?row.payload?.goals:row.payload?.groups;
-  return Array.isArray(list)&&list.some(x=>x.id===change.id&&x.name!==change.name)&&
-    !list.some(x=>x.id!==change.id&&x.name.toLowerCase()===change.name.toLowerCase());
+  const goal=change.kind.endsWith("_goal"),p=row.payload;
+  const list=goal?p?.goals:p?.groups;
+  if(!Array.isArray(list))return false;
+  if(change.kind.startsWith("set_")){
+    const a=p.assignments?.find(x=>x.item===change.item);
+    if(!a||!list.some(x=>x.id===change.id))return false;
+    const values=goal?a.goals:a.groups;
+    if(!Array.isArray(values)||values.includes(change.id)===change.on)return false;
+    if(goal)return change.on||Array.isArray(a.leadGoals)&&!a.leadGoals.includes(change.id);
+    if(!p.liveGroups.includes(change.id))return false;
+    const remaining=values.filter(id=>id!==change.id);
+    return change.on||!remaining.length||remaining.some(id=>p.liveGroups.includes(id));
+  }
+  if(list.some(x=>x.id!==change.id&&x.name.toLowerCase()===change.name.toLowerCase()))return false;
+  if(change.kind.startsWith("create_"))return !list.some(x=>x.id===change.id);
+  return list.some(x=>x.id===change.id&&x.name!==change.name);
 }
 export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
@@ -373,7 +398,13 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     const observed=validateAncillaryRows(await scopedRead(scope,"read_ancillary",{p_board:board}),scope);
     const old=(await queue.inspect()).snapshots.find(s=>s.item===ANCILLARY);
     guard();
-    if(old&&(old.revision>observed.revision||old.revision===observed.revision&&canonical(old.payload)!==canonical(observed.payload)))
+    // Earlier dormant candidates retained the name-only projection. At
+    // the same revision accept expansion only if both original lists match.
+    // Preserve that original snapshot until a newer observed revision.
+    const oldNamesOnly=old&&object(old.payload)&&Object.keys(old.payload).sort().join(",")==="goals,groups"&&
+      canonical(old.payload)===canonical({goals:observed.payload.goals,groups:observed.payload.groups});
+    if(old&&(old.revision>observed.revision||old.revision===observed.revision&&
+       !oldNamesOnly&&canonical(old.payload)!==canonical(observed.payload)))
       throw Error("Ancillary observation differs; retained work kept");
     await queue.observe(ANCILLARY,observed.revision,observed.payload);guard();
     ancillary=observed;return observed;
@@ -388,7 +419,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       throw Error("Retained ancillary operation needs review");
     const latest=await pullAncillary();
     if(latest.revision<op.base||latest.revision===op.base&&!eligibleAncillaryChange(latest,op.intent.change))
-      throw Error("Ancillary rename is no longer eligible");
+      throw Error("Ancillary change is no longer eligible");
     handoff.assertClear();
     guard();
     const response=await scopedRead(scope,"change_ancillary",{p_board:board,p_epoch:epoch,
@@ -466,7 +497,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   host.replaceChildren();
   add("b","Mixed board · checklist editing");
   const status=add("output","Verifying mixed-board access…","revision-mount-status");status.setAttribute("aria-live","polite");
-  add("p","Checklist editing and existing goal/group renaming only. Other records are retained.");
+  add("p","Checklist and goal/group management. Other records are retained.");
   const sync=add("button","Sync checklists"),review=add("button","Review retained legacy evidence"),
     keep=add("button","Keep saved task");
   const evidence=add("details","","revision-handoff-evidence");
@@ -475,7 +506,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   evidence.append(summary,raw);
   const list=add("div","","mixed-completion-projects");
   const metadata=add("div","","mixed-ancillary");
-  function rename(row,change){
+  function submitAncillary(row,change){
     if(!ready()||!eligibleAncillaryChange(row,change))return;
     const retained=copy(change);
     run(async()=>{
@@ -526,7 +557,15 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Goals and focus groups";metadata.append(heading);
       for(const [kind,label,records] of [["rename_goal","goal",ancillary.payload.goals],["rename_group","group",ancillary.payload.groups]]){
-        if(records===null){const note=document.createElement("p");note.textContent="Goal metadata needs review; no goal renames enabled.";metadata.append(note);continue;}
+        if(records===null){const note=document.createElement("p");note.textContent="Goal metadata needs review; goal edits held.";metadata.append(note);continue;}
+        const observed=ancillary,createKind=label==="goal"?"create_goal":"create_group";
+        taskControl(metadata,"New "+label,ready()&&observed.revision<Number.MAX_SAFE_INTEGER,()=>{
+          const name=prompt("New "+label+" name:")?.trim();
+          if(!name)return;
+          const change={kind:createKind,id:(label==="goal"?"go_":"g_")+crypto.randomUUID(),name};
+          if(!eligibleAncillaryChange(observed,change)){alert("Choose a unique nonempty name of at most 80 characters.");return;}
+          submitAncillary(observed,change);
+        });
         for(const record of records){
           const row=ancillary;
           taskControl(metadata,"Rename "+label+": "+record.name,ready()&&row.revision<Number.MAX_SAFE_INTEGER,()=>{
@@ -534,7 +573,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
             if(name&&name!==record.name){
               const change={kind,id:record.id,name};
               if(!eligibleAncillaryChange(row,change)){alert("Choose a unique nonempty name of at most 80 characters.");return;}
-              rename(row,change);
+              submitAncillary(row,change);
             }
           });
         }
@@ -544,6 +583,30 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       const section=document.createElement("section"),heading=document.createElement("strong");
       heading.textContent=r.name;section.append(heading);
       const enabled=ready()&&r.revision<Number.MAX_SAFE_INTEGER;
+      // Only exact mapped projects appear in the association projection.
+      // Display the current links; do not reconstruct them from names.
+      const metaRow=ancillary,a=metaRow?.payload.assignments.find(x=>x.item===r.item);
+      if(a){
+        const panel=document.createElement("details"),summary=document.createElement("summary");
+        summary.textContent="Goals and groups for "+r.name;panel.append(summary);
+        for(const [kind,label,records,values] of [
+          ["set_goal","goal",metaRow.payload.goals,a.goals],["set_group","group",metaRow.payload.groups,a.groups]]){
+          if(!Array.isArray(records)||!Array.isArray(values)){
+            const note=document.createElement("p");note.textContent="Existing "+label+" associations need review.";panel.append(note);continue;
+          }
+          for(const record of records){
+            const on=!values.includes(record.id),change={kind,id:record.id,item:r.item,on};
+            const button=taskControl(panel,(on?"Assign ":"Unassign ")+label+": "+record.name+" · "+r.name,
+              ready()&&eligibleAncillaryChange(metaRow,change),()=>{
+                if(on||confirm("Remove only this association? The goal/group and project records remain."))submitAncillary(metaRow,change);
+              });
+            if(!eligibleAncillaryChange(metaRow,change))button.title="Association held to preserve lead or visibility dependencies.";
+          }
+          const unknown=values.filter(id=>!records.some(x=>x.id===id));
+          if(unknown.length){const note=document.createElement("p");note.textContent="Unrecognized "+label+" IDs retained: "+unknown.join(", ");panel.append(note);}
+        }
+        section.append(panel);
+      }
       const all=Array.isArray(r.payload.subtasks)?r.payload.subtasks:[];
       const graph=advancedGraph(r,engine,true);
       if(!graph){
