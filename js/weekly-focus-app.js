@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v197", BUILD_N = 197;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v198", BUILD_N = 198;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -90,7 +90,7 @@
   function paintScopeHold(held) {
     var main=document.querySelector("main.app");
     if(main)main.inert=held;
-    if(held){closeBuildSheet();closeAdd();closePicker();closeReminderEditor();
+    if(held){tpClose();closeBuildSheet();closeAdd();closePicker();closeReminderEditor();
       if(typeof closeTaskDiagram==="function")closeTaskDiagram(false);
       document.querySelectorAll(".modal-bg.open:not(#cloudModal)").forEach(function(el){el.classList.remove("open");});
     }
@@ -4182,7 +4182,9 @@
         if(event==="SIGNED_OUT")scopeSignedOut=true;
         else if(uidNow)scopeSignedOut=false;
       }
+      if(TP && !TP.ctx.current())tpClose();
       session = sess || null;
+      if(TP && !TP.ctx.current())tpClose();
       if(reminderAccount&&!reminderAccountCurrent(reminderAccount))stopReminderAccount();
       if (event === "SIGNED_OUT" || (uidNow && lastUid && uidNow !== lastUid)) { resetBoardState(); ENTER = true; renderAll(); }   // v100
       if (uidNow) { lastUid = uidNow; try { localStorage.setItem("wf2_last_uid", uidNow); } catch (e) {} }
@@ -4198,6 +4200,7 @@
     return sb;
   }
   function dropClient() {
+    tpClose();
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();legacyView=false;paintScopeHold(false);}
     stopReminderAccount();reminderLogoutFence=null;++reminderAuthRevision;
     akReset();
@@ -6572,7 +6575,7 @@
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();legacyView=false;paintScopeHold(false);}
-    boardScope++;closeReminderEditor();resetReminderStatuses();flushing = false; boardWriteFlight=null;
+    boardScope++;tpClose();closeReminderEditor();resetReminderStatuses();flushing = false; boardWriteFlight=null;
     fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false; if (typeof weekResetSync === "function") weekResetSync();
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
@@ -8158,31 +8161,6 @@
   /* ---- v126: Import from Tapal (via Akatsuki). Tapal owns the addresses; the Vault keeps a copy tagged
      src {app:"tapal", kind, id, at}. Reading goes through Akatsuki's shared view, never Tapal's own tables.
      Re-running updates a copy only if it was not edited in WF since the last import. ---- */
-  var ADDR_VIEW = "akatsuki_addresses";
-  function jpAddrRow(a) {   // Tapal stores no country for addresses: JP if said so, if the pin looks like NNN-NNNN, or the state is a 都道府県
-    var pin = vNorm(null, String(a.pin || "")).trim();
-    var c = String(a.country || "").trim().toUpperCase();
-    if (c === "IN" || c === "INDIA" || c === "BHARAT") return false;
-    return c === "JP" || c === "JAPAN" || c === "\u65e5\u672c" || /^\u3012?\s*\d{3}-?\d{4}$/.test(pin) || /[\u90fd\u9053\u5e9c\u770c]$/.test(String(a.state || "").trim());   // a 7-digit postal code is Japanese (Indian PINs have 6)
-  }
-  function tapalToVault(a) {
-    function n(v) { return vNorm(null, v == null ? "" : String(v)).trim(); }
-    var f, t = n(a.label) || n(a.name) || "Tapal address";
-    if (jpAddrRow(a)) {
-      var nm = n(a.name).split(/\s+/).filter(Boolean), pc = n(a.pin).replace(/^\u3012\s*/, "").replace(/\s+/g, "");
-      if (/^\d{7}$/.test(pc)) pc = pc.slice(0, 3) + "-" + pc.slice(3);
-      f = { ctry: "JP", t: t, first: nm.length > 1 ? nm.slice(0, -1).join(" ") : "", last: nm.length > 1 ? nm[nm.length - 1] : n(a.name),   // can't split safely → all of it in 姓
-        postal_code: pc, prefecture: /[\u90fd\u9053\u5e9c\u770c]$/.test(n(a.state)) ? n(a.state) : "", city: [n(a.city), n(a.district)].filter(Boolean).join(""), ph: n(a.phone), note: n(a.notes) };
-      var pe = jpPeel(a.line), sp = jpSplitLine(pe.rest);   // v128: a line that starts with 都道府県 / 市区町村 fills those fields when Tapal's own are empty
-      if (pe.pref && !f.prefecture) f.prefecture = pe.pref;
-      if (pe.city && (!f.city || /^[\x00-\x7f]+$/.test(f.city) || f.city === pe.city)) f.city = pe.city;   // a romaji city ("Saitama") gives way to the Japanese one
-      f.street = sp.street; f.building = sp.building;
-    } else {
-      f = { ctry: "IN", t: t, name: n(a.name), house: n(a.line), city: n(a.city), district: n(a.district), state: n(a.state), pin: n(a.pin), ph: n(a.phone), note: n(a.notes) };
-    }
-    Object.keys(f).forEach(function (k) { if (f[k] === "") delete f[k]; });
-    return f;
-  }
   /* v127: a Japanese one-line address → 番地 and 建物名. Comma parts: the one with 丁目/番/1-1-22 is the street,
      the rest is the building. One part: the street runs up to the last word that looks like a street number. */
   /* v128: "埼玉県さいたま市南区文蔵2丁目11番15号 …" → prefecture 埼玉県, city さいたま市南区, rest 文蔵2丁目11番15号 … */
@@ -8208,95 +8186,152 @@
     if (last < 0) return /(\u53f7\u5ba4|\u5ba4$|\d+\u53f7$)/.test(L) ? { street: "", building: L } : { street: L, building: "" };   // only a building + room
     return { street: w.slice(0, last + 1).join(" "), building: w.slice(last + 1).join(" ") };
   }
-  /* ---- v127: Import from Tapal opens a review first. Nothing reaches the Vault until Save. ---- */
-  var TP = null;   // { rows: [{ a, kind, id, at, ex, status, on, ctry, f }] }
-  function tpStatus(r) {
-    if (!r.ex) return r.kind === "tapal_sender" ? ["new", "Your sender address", false] : ["new", "New", true];
-    if ((r.ex.u || 0) > (r.ex.src.imp || 0) + 1000) return ["edited", "You edited this copy in WF — tick to replace it", false];
-    if (r.ex.src.base) {   // v127: compare Tapal with what Tapal looked like at the last import, not with the copy (which may hold your fixes)
-      if (r.auto === r.ex.src.base) return ["same", "Already in the Vault", false];
-      var mine = JSON.stringify(Object.assign({}, r.ex.f, { x: undefined }));
-      return mine === r.ex.src.base ? ["upd", "Changed in Tapal \u2014 will update", true] : ["edited", "Changed in Tapal \u2014 tick to replace your fixed copy", false];
-    }
-    var cur = JSON.stringify(Object.assign({}, r.f, r.ex.f.x ? { x: r.ex.f.x } : {}));
-    return cur === JSON.stringify(r.ex.f) ? ["same", "Already in the Vault", false] : ["upd", "Will update the copy", true];
+  /* Review data stays in memory and is bound to the original account,
+     board and record snapshot. The legacy writer is otherwise unchanged. */
+  var TP = null, TP_LOAD = null;
+  function tpClose() {
+    TP = null; TP_LOAD = null;
+    var modal = $("tapalModal");
+    if (modal) { modal.classList.remove("open"); modal.replaceChildren(); modal.onclick = null; modal.onchange = null; }
   }
-  function vImportTapal(btn) {
-    if (!sb || !signedIn()) { toast("Sign in first — the Vault lives in the cloud."); return; }
-    if (btn) { btn.disabled = true; btn.textContent = "Loading…"; }
-    sb.from(ADDR_VIEW).select("*").then(function (r) {
-      if (r.error) throw r.error;
-      var rows = (r.data || []).filter(function (a) { return !a.archived && !a.retired && !a.retired_at; });
-      if (!rows.length) { toast("Tapal has no addresses to import."); return; }
-      var by = {}; vaultArr().forEach(function (x) { if (x && x.src && x.src.app === "tapal") by[x.src.kind + ":" + x.src.id] = x; });
-      rows.sort(function (x, y) { return (x.source === y.source ? 0 : x.source === "tapal_sender" ? 1 : -1) || String(x.label || x.name || "").localeCompare(String(y.label || y.name || "")); });
-      TP = { rows: rows.map(function (a) {
-        var kind = a.source || "tapal_address", id = String(a.source_id || a.id || (a.key || "").split(":")[1] || "");
-        var o = { a: a, kind: kind, id: id, at: a.updated_at ? Date.parse(a.updated_at) || 0 : 0, ex: by[kind + ":" + id] || null };
-        o.f = tapalToVault(a); o.ctry = o.f.ctry; o.auto = JSON.stringify(o.f); var st = tpStatus(o); o.status = st[0]; o.note = st[1]; o.on = st[2];
-        return o;
-      }).filter(function (o) { return o.id; }) };
+  function tpReady() {
+    return navigator.onLine && syncReady() && legacyNetworkReady() && boardPulled && !STALE && !recMigrating &&
+      !Object.keys(outbox).some(function(k){return k === "entry:" + BOARD_ITEM || k.indexOf("__v:") >= 0;}) &&
+      !Object.keys(HELD.dk || {}).some(function(k){return k === "cvault" || k === "vord";});
+  }
+  function tpMatches(module, source) {
+    return module.findTapalMatches(source, vaultArr(), Object.keys(TRASH).filter(function(k){return k.indexOf("__v:") === 0;})
+      .map(function(k){return TRASH[k].r;}));
+  }
+  function tpReview(module, item) {
+    var a = item.row, source = item.source, found = tpMatches(module, source);
+    var o = {a:a, source:source, kind:source.kind, id:source.id, ctry:source.base.ctry,
+      f:Object.assign({},source.base), ex:null, fingerprint:null, on:false, blocked:false};
+    function status(k,n,on,blocked){o.status=k;o.note=n;o.on=on;o.blocked=blocked;return o;}
+    if(found.ambiguous || found.matches.length>1)return status("edited","Ambiguous source reference — held",false,true);
+    if(!found.matches.length)return status("new",source.kind==="tapal_sender"?"Your sender address":"New",source.kind!=="tapal_sender",false);
+    var match=found.matches[0];o.ex=match.record;o.fingerprint=JSON.stringify(o.ex);
+    if(match.trashed)return status("edited","Already in Trash — restore the original record first",false,true);
+    // Do not display an unknown extension or custom secret in the review.
+    o.f=Object.assign({},o.ex.f || {});o.ctry=o.f.ctry==="JP"?"JP":"IN";
+    var merged=module.mergeTapal(o.ex,source);
+    if(!merged)return status("edited","Existing format or source baseline needs manual review",false,true);
+    o.f=merged.fields;
+    if(!merged.sourceChanged)return status("same","Already in the Vault — local edits retained",false,true);
+    if(!merged.changed)return status("edited","No safe source-field update — local values retained",false,true);
+    return status("upd",merged.conflict?"Some fields changed locally — tick to update unchanged fields only":"Changed in Tapal — update unchanged fields",!merged.conflict,false);
+  }
+  async function vImportTapal(btn) {
+    var ctx=revisionContext();
+    if(!ctx || !ctx.current() || !tpReady()) { toast("Connect and finish pending Vault changes before importing from Tapal."); return; }
+    if(TP_LOAD)return;
+    tpClose();TP_LOAD=ctx;
+    if(btn){btn.disabled=true;btn.textContent="Loading…";}
+    try {
+      var module=await import("./wf-tapal-address.mjs");
+      if(TP_LOAD!==ctx||!ctx.current()||!tpReady())return;
+      var rows=await module.readTapalRows(ctx.client,ctx);
+      if(TP_LOAD!==ctx||!ctx.current()||!tpReady())return;
+      if(!rows.length){toast("Tapal has no addresses to import.");return;}
+      rows.sort(function(x,y){return (x.source.kind===y.source.kind?0:x.source.kind==="tapal_sender"?1:-1) ||
+        String(x.row.label||x.row.name||"").localeCompare(String(y.row.label||y.row.name||""));});
+      TP={ctx:ctx,module:module,rows:rows.map(function(item){return tpReview(module,item);})};
       tpOpen();
-    }).catch(function (e) {
-      var m = String((e && e.message) || e || "");
-      toast(/does not exist|could not find|PGRST205|42P01/i.test(m + " " + ((e && e.code) || "")) ? "Akatsuki hasn’t opened the shared address list yet." : "Couldn’t load Tapal’s addresses: " + m);
-    }).then(function () { if (btn && document.contains(btn)) { btn.disabled = false; btn.textContent = "Import from Tapal"; } });
+    } catch(e) {
+      if(TP_LOAD===ctx&&ctx.current())toast("Could not verify Tapal addresses. Nothing was imported.");
+    } finally {
+      if(TP_LOAD===ctx)TP_LOAD=null;
+      if(btn&&document.contains(btn)){btn.disabled=false;btn.textContent="Import from Tapal";}
+    }
   }
   function tpFields(ctry) { return (ctry === "JP" ? V_ADDR_JP : V_ADDR_IN).filter(function (fd) { return !fd.lg && fd.k !== "romaji" && fd.k !== "note"; }); }
   function tpCard(o, i) {
     var a = o.a, raw = [["Label", a.label], ["Name", a.name], ["Address line", a.line], ["City", a.city], ["District", a.district], ["State", a.state], ["PIN", a.pin], ["Phone", a.phone], ["Country", a.country]]
       .filter(function (x) { return String(x[1] || "").trim(); }).map(function (x) { return '<div><span>' + esc(x[0]) + '</span>' + esc(x[1]) + '</div>'; }).join("");
     var fields = tpFields(o.ctry).map(function (fd) {
-      return '<label class="tp-f"><span>' + esc(fd.l) + '</span><input type="text" data-tpk="' + fd.k + '" value="' + esc(o.f[fd.k] || "") + '" autocomplete="off"></label>';
+      return '<label class="tp-f"><span>' + esc(fd.l) + '</span><input type="text" data-tpk="' + fd.k + '" value="' + esc(o.blocked ? "" : (o.f[fd.k] || "")) + '" autocomplete="off"' + (o.blocked ? " disabled" : "") + '></label>';
     }).join("");
     return '<div class="tp-card' + (o.on ? " on" : "") + '" data-tpi="' + i + '">' +
-      '<div class="tp-top"><label class="tp-pick"><input type="checkbox" data-tpon="' + i + '"' + (o.on ? " checked" : "") + '> <b>' + esc(a.label || a.name || "Address") + '</b></label>' +
+      '<div class="tp-top"><label class="tp-pick"><input type="checkbox" data-tpon="' + i + '"' + (o.on ? " checked" : "") + (o.blocked ? " disabled" : "") + '> <b>' + esc(a.label || a.name || "Address") + '</b></label>' +
         '<span class="tp-st tp-' + o.status + '">' + esc(o.note) + '</span>' +
-        '<span class="tp-seg">' + ["IN", "JP"].map(function (c) { return '<button type="button" data-tpc="' + c + '" class="' + (o.ctry === c ? "on" : "") + '">' + (c === "JP" ? "Japan" : "India") + '</button>'; }).join("") + '</span></div>' +
+        '<span class="tp-seg">' + ["IN", "JP"].map(function (c) { return '<button type="button" data-tpc="' + c + '" class="' + (o.ctry === c ? "on" : "") + '"' + (o.ex || o.blocked ? " disabled" : "") + '>' + (c === "JP" ? "Japan" : "India") + '</button>'; }).join("") + '</span></div>' +
       '<div class="tp-cols"><div class="tp-raw"><h5>In Tapal (as typed)</h5>' + raw + '</div><div class="tp-new"><h5>Saved in the Vault as</h5>' + fields + '</div></div></div>';
   }
   function tpCount() { var n = TP.rows.filter(function (o) { return o.on; }).length, b = $("tpSave"); if (b) { b.textContent = n ? "Save " + n + " to the Vault" : "Nothing ticked"; b.disabled = !n; } }
-  function tpRead(i) {   // the card's inputs → o.f (normalised the same way the Vault's own form does)
-    var o = TP.rows[i], card = document.querySelector('.tp-card[data-tpi="' + i + '"]'); if (!card) return;
-    var f = { ctry: o.ctry, t: o.f.t };
-    tpFields(o.ctry).forEach(function (fd) { var el = card.querySelector('[data-tpk="' + fd.k + '"]'); var v = el ? vNorm(fd, el.value).trim() : ""; if (v) f[fd.k] = v; });
-    if (!f.t) f.t = String(o.a.label || o.a.name || "Tapal address");
-    o.f = f;
+  function tpRead(i) {
+    var o = TP.rows[i], card = document.querySelector('.tp-card[data-tpi="' + i + '"]');
+    if (!card || o.blocked) return null;
+    var f = Object.assign({},o.f), valid=true;
+    tpFields(o.ctry).forEach(function(fd){
+      var el=card.querySelector('[data-tpk="'+fd.k+'"]');
+      if(!el){valid=false;return;}
+      var original=String(o.f[fd.k] == null ? "" : o.f[fd.k]);
+      if(o.ex && el.value===original)return; // preserve even an older noncanonical value
+      var v=vNorm(fd,el.value).trim();
+      if((fd.k==="pin"&&v&&!/^\d{6}$/.test(v))||(fd.k==="postal_code"&&v&&!/^\d{3}-\d{4}$/.test(v)))valid=false;
+      if(v || o.ex) f[fd.k]=v;
+      else delete f[fd.k];
+    });
+    if(!String(f.t||"").trim())valid=false;
+    return valid?f:null;
   }
   function tpOpen() {
     var m = $("tapalModal");
     if (!m) { m = document.createElement("div"); m.className = "modal-bg"; m.id = "tapalModal"; document.body.appendChild(m); }
     m.innerHTML = '<div class="modal tp-modal" role="dialog" aria-modal="true" aria-labelledby="tpT"><div class="modal-head"><h3 id="tpT">Import from Tapal — review</h3>' +
-      '<p>Left: the address as it is in Tapal. Right: what the Vault will keep. Fix any field, switch India / Japan, untick what you don’t want. Nothing is saved until you press Save.</p></div>' +
+      '<p>Left: the address as it is in Tapal. Right: what the Vault will keep. Review any changes, switch India / Japan for new copies only, and untick what you don’t want. Existing local edits and custom fields are kept. Nothing is saved until you press Save.</p></div>' +
       '<div class="modal-body tp-body">' + TP.rows.map(tpCard).join("") + '</div>' +
       '<div class="modal-foot"><button type="button" class="tbtn" id="tpCancel">Cancel</button><button type="button" class="tbtn primary" id="tpSave"></button></div></div>';
     m.classList.add("open"); tpCount();
     m.onclick = function (e) {
-      if (e.target.id === "tpCancel" || e.target === m) { m.classList.remove("open"); TP = null; return; }
+      if (e.target.id === "tpCancel" || e.target === m) { tpClose(); return; }
+      if (!TP || !TP.ctx.current()) { tpClose(); return; }
       var cb = e.target.closest("[data-tpc]");
       if (cb) {
-        var card = cb.closest(".tp-card"), i = +card.getAttribute("data-tpi"), o = TP.rows[i], c = cb.getAttribute("data-tpc"); if (o.ctry === c) return;
-        o.ctry = c; o.f = tapalToVault(Object.assign({}, o.a, { country: c === "JP" ? "JP" : "IN" }));
+        var card = cb.closest(".tp-card"), i = +card.getAttribute("data-tpi"), o = TP.rows[i], c = cb.getAttribute("data-tpc"); if (o.ctry === c || o.ex || o.blocked) return;
+        if(!confirm("Change the new copy's address format? Unsubmitted review edits in this card will be reset."))return;
+        o.source = TP.module.sourceFromRow(o.a,c); o.ctry=c; o.f=Object.assign({},o.source.base);
         card.outerHTML = tpCard(o, i); return;
       }
       if (e.target.id === "tpSave") tpSave();
     };
-    m.onchange = function (e) { var t = e.target; if (t.hasAttribute("data-tpon")) { var i = +t.getAttribute("data-tpon"); TP.rows[i].on = t.checked; t.closest(".tp-card").classList.toggle("on", t.checked); tpCount(); } };
+    m.onchange = function (e) { var t = e.target; if (t.hasAttribute("data-tpon")) { var i = +t.getAttribute("data-tpon"); if (!TP || TP.rows[i].blocked) return; TP.rows[i].on = t.checked; t.closest(".tp-card").classList.toggle("on", t.checked); tpCount(); } };
   }
   function tpSave() {
-    var now = Date.now(), added = 0, updated = 0;
-    TP.rows.forEach(function (o, i) {
-      if (!o.on) return; tpRead(i);
-      var src = { app: "tapal", kind: o.kind, id: o.id, at: o.at, imp: now, base: o.auto };   // base: Tapal's data as mapped at this import
-      if (!o.ex) { vaultArr().push({ id: uid(), cat: "addr", f: o.f, fold: null, u: now, src: src }); added++; return; }
-      if (o.ex.f) Object.keys(o.ex.f).forEach(function (k) {   // v130: what the review doesn't show (notes, romaji, extra fields, old text) stays on the copy
-        if (o.f[k] === undefined && (k === "x" || k === "note" || k === "romaji" || k === "old" || k === "name_kana" || k === "last_kana" || k === "first_kana")) o.f[k] = o.ex.f[k];
-      });
-      o.ex.f = o.f; o.ex.u = now; o.ex.src = src; updated++;
+    if(!TP || !TP.ctx.current()){tpClose();return;}
+    if(!tpReady()){toast("Pending Vault changes or connection interrupted. Review held; nothing imported.");return;}
+    var plan=[],now=Date.now(),reserved=new Set(vaultArr().map(function(r){return String(r.id);}));
+    (Array.isArray(meta.vord)?meta.vord:[]).forEach(function(id){reserved.add(String(id));});
+    Object.keys(TRASH).filter(function(k){return k.indexOf("__v:")===0;}).forEach(function(k){reserved.add(k.slice(4));});
+    for(var i=0;i<TP.rows.length;i++){
+      var o=TP.rows[i];if(!o.on)continue;
+      var fields=tpRead(i),found=tpMatches(TP.module,o.source);
+      if(!fields || o.blocked){toast("Check the selected address fields and postal codes. Nothing imported.");return;}
+      if(found.ambiguous||found.matches.length!==(o.ex?1:0)||
+        (o.ex&&(found.matches[0].trashed||JSON.stringify(found.matches[0].record)!==o.fingerprint))){
+        toast("The Vault changed during review. Reopen import; nothing imported.");return;
+      }
+      var record=o.ex?found.matches[0].record:null,id=record?record.id:null;
+      if(!record){
+        for(var j=0;j<20;j++){id=uid();if(!reserved.has(id))break;id=null;}
+        if(!id){toast("Could not reserve a new record identity. Nothing imported.");return;}
+        reserved.add(id);
+      }
+      var stamp=Math.max(now,record&&Number.isSafeInteger(record.u)?record.u+1:now);
+      if(!Number.isSafeInteger(stamp)){toast("Record clock needs review. Nothing imported.");return;}
+      var src=Object.assign({},record?record.src:{app:"tapal",kind:o.source.kind,id:o.source.id},
+        {at:o.source.at,imp:stamp,base:JSON.stringify(o.source.base)});
+      plan.push({record:record,id:id,fields:fields,stamp:stamp,src:src});
+    }
+    if(!TP.ctx.current()||!tpReady()){toast("Vault changed; import held.");return;}
+    var added=0,updated=0;
+    plan.forEach(function(p){
+      if(p.record){p.record.f=p.fields;p.record.u=p.stamp;p.record.src=p.src;updated++;}
+      else{vaultArr().push({id:p.id,cat:"addr",f:p.fields,fold:null,u:p.stamp,src:p.src});added++;}
     });
-    $("tapalModal").classList.remove("open"); TP = null;
-    if (added || updated) { saveChats(); renderChats(); }
-    toast([added && added + " added", updated && updated + " updated"].filter(Boolean).join(" · ") || "Nothing saved.");
+    tpClose();
+    if(added||updated){saveChats();renderChats();}
+    toast([added&&added+" added",updated&&updated+" updated"].filter(Boolean).join(" · ")||"Nothing saved.");
   }
   function vRowHtml(c, it) {
     var f = it.f || {};
