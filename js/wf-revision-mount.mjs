@@ -56,6 +56,43 @@ function retainedProtection(storage,owner,board){
   return false;
 }
 
+// This record is a local draft hint, NOT an enrollment or transport
+// authorization. It is written only after a fresh server legacy response.
+// A local cache or forged hint cannot cause resolveBoardAccess to return
+// legacy, or bypass the server's protected-row fence.
+const ordinaryDraftKey=(owner,board)=>"wf_ordinary_draft_v1:"+JSON.stringify([owner,board]);
+export function rememberOrdinaryDraft(context,access,storage=localStorage,online=()=>navigator.onLine){
+  const {owner,board,current}=context;
+  if(!uuid(owner)||!text(board)||!current()||!online()||
+     access?.mode!=="legacy"||access.owner_id!==owner||access.board_id!==board||
+     access.epoch!==null||access.protocol!==1)return false;
+  try{
+    if(retainedProtection(storage,owner,board))return false;
+    storage.setItem(ordinaryDraftKey(owner,board),JSON.stringify({owner,board,protocol:1}));
+    return current();
+  }catch{return false;}
+}
+
+export function canOpenOrdinaryDraft({owner,board,current},storage=localStorage){
+  if(!uuid(owner)||!text(board)||typeof current!=="function"||!current())return false;
+  try{
+    if(retainedProtection(storage,owner,board))return false;
+    const marker=JSON.parse(storage.getItem(ordinaryDraftKey(owner,board)));
+    if(!object(marker)||marker.owner!==owner||marker.board!==board||marker.protocol!==1)return false;
+    const raw=storage.getItem("wf_cache:"+owner+":"+board);
+    const cache=JSON.parse(raw);
+    if(!object(cache)||cache.v!==1||!object(cache.inv)||
+       !["apps","study","office"].every(k=>Array.isArray(cache.inv[k]))||
+       !object(cache.entries)||!object(cache.meta)||!Array.isArray(cache.t))return false;
+    // Do not open an editable local view over unreadable recovery evidence.
+    for(const prefix of ["wf_outbox:","wf_held:"]){
+      const value=storage.getItem(prefix+owner+":"+board);
+      if(value!==null&&!object(JSON.parse(value)))return false;
+    }
+    return current();
+  }catch{return false;}
+}
+
 // A fresh explicit server legacy response is distinct from unavailable,
 // malformed, stale or held enrollment. This selects a route but does
 // not start either transport. An offline cache cannot choose a live route.
