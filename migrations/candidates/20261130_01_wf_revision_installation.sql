@@ -1384,9 +1384,9 @@ BEGIN
    RETURN NOT (p_new ? 'del') AND (p_new-'u')=(p_old-ARRAY['u','del']);
  END IF;
  IF left(p_key,4)<>'__c:' OR wf_revision_private.record_trashed(p_new) THEN RETURN false; END IF;
- RETURN jsonb_typeof(p_new#>'{r,star}')='boolean' AND
+ RETURN coalesce(jsonb_typeof(p_new#>'{r,star}')='boolean' AND
    coalesce(p_old#>'{r,star}','false'::jsonb) IS DISTINCT FROM p_new#>'{r,star}' AND
-   (p_old-'u' #- '{r,star}')=(p_new-'u' #- '{r,star}');
+   ((p_old-'u') #- '{r,star}')=((p_new-'u') #- '{r,star}'),false);
 END $$;
 REVOKE ALL ON FUNCTION wf_revision_private.record_ready(text,jsonb,jsonb),wf_revision_private.record_trashed(jsonb),
  wf_revision_private.record_change_ok(text,jsonb,jsonb) FROM PUBLIC,anon,authenticated,service_role;
@@ -1419,8 +1419,10 @@ CREATE FUNCTION wf_revision_private.read_record_labels(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
  SELECT s.owner_id,s.board_id,s.epoch,s.revision,coalesce((SELECT jsonb_agg(jsonb_build_object(
-    'id',e.item_key,'label',left(coalesce(nullif(btrim(CASE WHEN left(e.item_key,4)='__v:'
-      THEN e.payload#>>'{r,f,t}' ELSE e.payload#>>'{r,t}' END),''),'Untitled'),120)) ORDER BY e.item_key)
+    'id',e.item_key,'label',left(coalesce(nullif(btrim(CASE
+      WHEN left(e.item_key,4)='__v:' AND jsonb_typeof(e.payload#>'{r,f,t}')='string' THEN e.payload#>>'{r,f,t}'
+      WHEN left(e.item_key,4)='__c:' AND jsonb_typeof(e.payload#>'{r,t}')='string' THEN e.payload#>>'{r,t}'
+      ELSE '' END),''),'Untitled'),120)) ORDER BY e.item_key)
   FROM jsonb_array_elements(s.payload->'records') a
   JOIN public.weekly_focus_entries e ON e.user_id=s.owner_id AND e.board_id=s.board_id AND e.item_key=a->>'id'),'[]'::jsonb)
  FROM wf_revision_private.read_record_states(p_board) s
