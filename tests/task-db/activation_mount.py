@@ -14,6 +14,7 @@ from activation_fence import FIRST, SECOND, EPOCH, OTHER
 ROOT=Path(__file__).resolve().parents[2]
 BOARD="mount-board"
 RESERVED="mount-reserved"
+MIXED="mount-mixed"
 ITEM="app:mount"
 PREVIOUS="11111111-aaaa-4111-8111-111111111111"
 
@@ -35,6 +36,7 @@ def check_mounted_revision(connect,browser):
         admin.execute("lock table wf_activation.entries in share row exclusive mode")
         insert(admin,FIRST,BOARD,EPOCH,"Owner A project")
         insert(admin,FIRST,RESERVED,EPOCH)
+        insert(admin,FIRST,MIXED,EPOCH,"Mixed project")
         insert(admin,SECOND,BOARD,OTHER,"Owner B private project")
     calls=[]; pending=[]; acks=[]; defers=[]; held_scopes=set()
     ordinary_created=set(); ordinary_retired=set()
@@ -174,9 +176,16 @@ def check_mounted_revision(connect,browser):
                                              mode="held" if (owner,board) in held_scopes or (owner,board) in ordinary_retired else "legacy")],"error":None}
                     rows=db.execute("select * from wf_activation.read_mount(%s)",(board,)).fetchall()
                     return {"data":[dict(owner_id=str(o),board_id=b,epoch=str(e),protocol=p,
-                                         mode="held" if (str(o),b) in held_scopes else "revision") for o,b,e,p in rows],"error":None}
+                                         mode="held" if (str(o),b) in held_scopes else "mixed" if b==MIXED else "revision") for o,b,e,p in rows],"error":None}
                 if name=="read_mount":
                     raise AssertionError("Mount must use explicit scope disposition")
+                if name=="read_mixed":
+                    # This browser fixture uses the isolated activation writer;
+                    # hosted_candidate.py exercises the actual mixed SQL projection.
+                    assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
+                    rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
+                    return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
+                                         revision=v,payload=p) for e,v,p in rows],"error":None}
                 if name in ("read_entry","read_lifecycle"):
                     stmt="select * from wf_activation.read_entry(%s,%s)" if name=="read_entry" else "select * from wf_activation.read_lifecycle(%s)"
                     values=(board,args["p_item"]) if name=="read_entry" else (board,)
@@ -464,6 +473,36 @@ def check_mounted_revision(connect,browser):
         assert pc.evaluate("""async()=>{try{await window.fixtureOldCode.read("code:fixture");return false;}catch(e){return true;}}""")
         assert pc.evaluate("window.fixtureCodeReads")==1
         held_scopes.discard((FIRST,"wf-code"))
+        # Mixed admission mounts the restricted pane, never the full board.
+        old_revision=saved()
+        select_board(pc,MIXED)
+        status(pc,"Mixed checklist ready · other records retained")
+        assert pc.evaluate("document.querySelector('main.app').inert")
+        expect(pc.locator("#mixed-completion-projects")).to_contain_text("Mixed project")
+        before_mixed=len(writes())
+        click(pc,"Complete: Root task")
+        expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Reopen: Root task")).to_be_enabled()
+        assert saved(board=MIXED)[1]["subtasks"][0]["done"] is True
+        assert saved(board=MIXED)[1]["notes"]=="Retain notes: Mixed project"
+        assert saved()==old_revision
+        assert len(writes())==before_mixed+1 and writes()[-1][1]=="complete" and writes()[-1][2]["p_board"]==MIXED
+        desktop.set_offline(True)
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Offline")
+        expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Reopen: Root task")).to_be_disabled()
+        desktop.set_offline(False)
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Reopen: Root task")
+        expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Complete: Root task")).to_be_enabled()
+        assert saved(board=MIXED)[1]["subtasks"][0]["done"] is False
+        assert len(writes())==before_mixed+2
+        held_scopes.add((FIRST,MIXED))
+        click(pc,"Sync checklists")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Complete: Root task")).to_be_disabled()
+        assert len(writes())==before_mixed+2
+        held_scopes.discard((FIRST,MIXED))
+        select_board(pc,BOARD);status(pc,"Synced · board revision 10")
+        assert saved()==old_revision
         pc.evaluate("fixtureAuth(null,'SIGNED_OUT')")
         expect(pc.locator("#revisionMountHost")).to_have_count(0)
         assert pc.evaluate("""async()=>{try{await window.fixtureOldCode.read("code:fixture");return false;}catch(e){return true;}}""")
