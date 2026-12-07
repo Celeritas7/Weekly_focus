@@ -480,6 +480,9 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
   const record={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:5,payload:{
     goals:[{id:"g1",name:"Goal one"},{id:"g2",name:"Goal two"}],
     groups:[{id:"f1",name:"Focus one"},{id:"f2",name:"Archived group"}],liveGroups:["f1"],
+    archiveReady:[],restoreReady:["f2"],leads:{g1:"app:one"},goalDetails:[
+      {id:"g1",links:[{id:"existing",title:"Original link",url:"https://example.invalid/old",kind:"chat",off:false,linked:true}]},
+      {id:"g2",links:[]}],
     assignments:[{item:"app:one",goals:["g1"],groups:["f1","f2"],leadGoals:["g1"]},
       {item:"study:two",goals:[],groups:[],leadGoals:[]}]}};
   const row=validateAncillaryRows([record],scope);
@@ -495,7 +498,7 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
   }
   for(const blocked of [{...rename,name:"goal TWO"},{...rename,id:"missing"},{...rename,name:"Goal one"}])
     assert.equal(eligibleAncillaryChange(row,blocked),false);
-  const invalidGoals=validateAncillaryRows([{...record,payload:{...record.payload,goals:null}}],scope);
+  const invalidGoals=validateAncillaryRows([{...record,payload:{...record.payload,goals:null,goalDetails:[]}}],scope);
   assert.equal(eligibleAncillaryChange(invalidGoals,rename),false);
   assert.equal(eligibleAncillaryChange(invalidGoals,{kind:"rename_group",id:"f1",name:"New group"}),true);
   const createGoal={kind:"create_goal",id:"go_"+EPOCH,name:"New goal"};
@@ -516,11 +519,33 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
     {item:"study:two",goals:["g1"],groups:["f1"],leadGoals:[]}]}}],scope);
   assert.equal(eligibleAncillaryChange(removable,{kind:"set_goal",id:"g1",item:"study:two",on:false}),true);
   assert.equal(eligibleAncillaryChange(removable,{kind:"set_group",id:"f1",item:"study:two",on:false}),true);
+  const addLink={kind:"add_goal_link",id:"g1",link:"gl_"+EPOCH,name:"New reference",url:"https://example.invalid/new"};
+  assert.equal(eligibleAncillaryChange(row,addLink),true);
+  for(const url of ["javascript:alert(1)","https://user@example.invalid","https://example.invalid/a b"])
+    assert.equal(validAncillaryChange({...addLink,url}),false);
+  assert.equal(eligibleAncillaryChange(row,{...addLink,url:"https://example.invalid/old"}),false);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_link_off",id:"g1",link:"existing",off:true}),true);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_link_off",id:"g1",link:"existing",off:false}),false);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_lead",id:"g1",item:null}),true);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_lead",id:"g1",item:"study:two"}),false);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_group_archived",id:"f1",on:true}),false);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_group_archived",id:"f2",on:false}),true);
+  assert.equal(eligibleAncillaryChange(row,{kind:"set_group_archived",id:"f2",on:true}),false);
+  for(const bad of [{...addLink,cid:"foreign"},{kind:"set_lead",id:"g1"},{kind:"set_lead",id:"g1",item:"app:cost-requests"},
+    {kind:"set_group_archived",id:"f1",on:"true"},{kind:"set_link_off",id:"g1",link:"existing",off:1}])
+    assert.equal(validAncillaryChange(bad),false);
+  const malformedLinks=validateAncillaryRows([{...record,payload:{...record.payload,goalDetails:[{id:"g1",links:null},{id:"g2",links:[]}]}}],scope);
+  assert.equal(eligibleAncillaryChange(malformedLinks,addLink),false);
+  assert.equal(eligibleAncillaryChange(malformedLinks,rename),true);
   for(const rows of [[],[record,record],[{...record,owner_id:OTHER}],[{...record,epoch:OTHER}],
     [{...record,board_id:"another"}],[{...record,revision:0}],
     [{...record,payload:{...record.payload,goals:[record.payload.goals[0],record.payload.goals[0]]}}],
     [{...record,payload:{...record.payload,groups:[{id:"f1",name:"Group",note:"unqualified"}]}}],
     [{...record,payload:{...record.payload,liveGroups:["missing"]}}],
+    [{...record,payload:{...record.payload,archiveReady:["f2"]}}],
+    [{...record,payload:{...record.payload,restoreReady:["f1"]}}],
+    [{...record,payload:{...record.payload,leads:[]}}],
+    [{...record,payload:{...record.payload,goalDetails:[{id:"missing",links:[]}]} }],
     [{...record,payload:{...record.payload,assignments:[record.payload.assignments[0],record.payload.assignments[0]]}}],
     [{...record,payload:{...record.payload,assignments:[{item:"app:one",goals:["g1","g1"],groups:[],leadGoals:[]}]}}]])
     assert.throws(()=>validateAncillaryRows(rows,scope),/Ancillary projection needs review/);
