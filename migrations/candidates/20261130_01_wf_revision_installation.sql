@@ -340,6 +340,10 @@ BEGIN
          RAISE EXCEPTION 'Goal identity, order and other fields must remain unchanged' USING ERRCODE='42501';
        END IF;
        END IF;
+     ELSIF TG_OP='UPDATE' AND OLD.item_key=NEW.item_key AND OLD.item_key ~ '^(__v|__c):.+$' THEN
+       IF OLD.removed OR NEW.removed OR NOT wf_revision_private.record_change_ok(OLD.item_key,OLD.payload,NEW.payload) THEN
+         RAISE EXCEPTION 'Only typed retained record restore or chat star change is admitted' USING ERRCODE='42501';
+       END IF;
      ELSIF NEW.item_key !~ '^(app|study|office):.+' OR (TG_OP='UPDATE' AND OLD.item_key IS DISTINCT FROM NEW.item_key) THEN
        RAISE EXCEPTION 'Protected item identity cannot change' USING ERRCODE='42501';
      END IF;
@@ -1332,6 +1336,109 @@ GRANT EXECUTE ON FUNCTION wf_revision_private.safe_goal_url(text),wf_revision_pr
  wf_revision_private.goal_leads(jsonb),wf_revision_private.goal_aux_change_ok(jsonb,jsonb),
  wf_revision_private.group_transition_ready(uuid,text,text,boolean) TO wf_revision_writer;
 
+-- A2C: existing separated Vault/Chats rows only. Never migrate a legacy
+-- inline record, replace a record, expose a secret field, or purge trash.
+CREATE FUNCTION wf_revision_private.record_ready(p_key text,p_payload jsonb,p_board jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE r jsonb; inline_rows jsonb; field text;
+BEGIN
+ IF p_key IS NULL OR p_key !~ '^(__v|__c):[^[:cntrl:]]+$' OR length(p_key)>256
+    OR jsonb_typeof(p_payload) IS DISTINCT FROM 'object' THEN RETURN false; END IF;
+ r:=p_payload->'r';
+ IF jsonb_typeof(r) IS DISTINCT FROM 'object' OR jsonb_typeof(r->'id') IS DISTINCT FROM 'string'
+    OR r->>'id' IS DISTINCT FROM substr(p_key,5)
+    OR jsonb_typeof(p_payload->'u') IS DISTINCT FROM 'number'
+    OR p_payload->>'u' !~ '^[0-9]{1,16}$'
+    OR p_payload->'u'>='9007199254740991'::jsonb THEN RETURN false; END IF;
+ IF p_payload->'del' IS NOT NULL AND p_payload->'del' NOT IN ('null'::jsonb,'false'::jsonb,'true'::jsonb) THEN
+   IF jsonb_typeof(p_payload->'del') IS DISTINCT FROM 'number' OR
+      p_payload->>'del' !~ '^[1-9][0-9]{0,15}$' OR p_payload->'del'>'9007199254740991'::jsonb THEN RETURN false; END IF;
+ END IF;
+ IF left(p_key,4)='__v:' THEN
+   IF jsonb_typeof(r->'cat') IS DISTINCT FROM 'string' OR nullif(btrim(r->>'cat'),'') IS NULL OR
+      jsonb_typeof(r->'f') IS DISTINCT FROM 'object' THEN RETURN false; END IF;
+   field:='cvault';
+ ELSE
+   IF r ? 'star' AND jsonb_typeof(r->'star') IS DISTINCT FROM 'boolean' THEN RETURN false; END IF;
+   field:='cchats';
+ END IF;
+ IF p_board IS NOT NULL THEN
+   IF jsonb_typeof(p_board) IS DISTINCT FROM 'object' OR jsonb_typeof(p_board->'meta') IS DISTINCT FROM 'object' THEN RETURN false; END IF;
+   inline_rows:=coalesce(p_board#>ARRAY['meta',field],'[]'::jsonb);
+   IF jsonb_typeof(inline_rows) IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+   IF EXISTS(SELECT FROM jsonb_array_elements(inline_rows) x WHERE jsonb_typeof(x) IS DISTINCT FROM 'object'
+     OR nullif(btrim(x->>'id'),'') IS NULL OR x->>'id'=r->>'id') THEN RETURN false; END IF;
+ END IF;
+ RETURN true;
+END $$;
+CREATE FUNCTION wf_revision_private.record_trashed(p jsonb) RETURNS boolean
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(p->'del' NOT IN ('null'::jsonb,'false'::jsonb),false)
+$$;
+CREATE FUNCTION wf_revision_private.record_change_ok(p_key text,p_old jsonb,p_new jsonb) RETURNS boolean
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF NOT wf_revision_private.record_ready(p_key,p_old,NULL) OR NOT wf_revision_private.record_ready(p_key,p_new,NULL)
+    OR p_new->'u'<=p_old->'u' THEN RETURN false; END IF;
+ IF wf_revision_private.record_trashed(p_old) THEN
+   RETURN NOT (p_new ? 'del') AND (p_new-'u')=(p_old-ARRAY['u','del']);
+ END IF;
+ IF left(p_key,4)<>'__c:' OR wf_revision_private.record_trashed(p_new) THEN RETURN false; END IF;
+ RETURN coalesce(jsonb_typeof(p_new#>'{r,star}')='boolean' AND
+   coalesce(p_old#>'{r,star}','false'::jsonb) IS DISTINCT FROM p_new#>'{r,star}' AND
+   ((p_old-'u') #- '{r,star}')=((p_new-'u') #- '{r,star}'),false);
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.record_ready(text,jsonb,jsonb),wf_revision_private.record_trashed(jsonb),
+ wf_revision_private.record_change_ok(text,jsonb,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.record_ready(text,jsonb,jsonb),wf_revision_private.record_trashed(jsonb),
+ wf_revision_private.record_change_ok(text,jsonb,jsonb) TO wf_revision_writer;
+
+-- The shared durable projection contains ONLY record identity, revision,
+-- and two non-content flags. Labels are fetched separately, on demand.
+CREATE FUNCTION wf_revision_private.read_record_states(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,i.revision,jsonb_build_object(
+  'records',coalesce((SELECT jsonb_agg(jsonb_build_object('id',e.item_key,'revision',e.revision,
+    'trashed',wf_revision_private.record_trashed(e.payload),
+    'starred',CASE WHEN left(e.item_key,4)='__c:' THEN coalesce(e.payload#>'{r,star}','false'::jsonb) ELSE 'null'::jsonb END)
+    ORDER BY e.item_key) FROM public.weekly_focus_entries e
+   WHERE e.user_id=s.owner_id AND e.board_id=s.board_id AND NOT e.removed
+    AND wf_revision_private.record_ready(e.item_key,e.payload,board.payload)),'[]'::jsonb),
+  'held',(SELECT count(*) FROM public.weekly_focus_entries e
+    WHERE e.user_id=s.owner_id AND e.board_id=s.board_id AND e.item_key ~ '^(__v|__c):'
+    AND (e.removed OR NOT wf_revision_private.record_ready(e.item_key,e.payload,board.payload))))
+ FROM wf_revision_private.read_scope(p_board) s JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
+ LEFT JOIN public.weekly_focus_entries board ON board.user_id=s.owner_id AND board.board_id=s.board_id AND board.item_key='__board' AND NOT board.removed
+ WHERE s.mode='mixed'
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.read_record_states(text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.read_record_states(text) TO wf_revision_writer;
+
+CREATE FUNCTION wf_revision_private.read_record_labels(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,s.revision,coalesce((SELECT jsonb_agg(jsonb_build_object(
+    'id',e.item_key,'label',left(coalesce(nullif(btrim(CASE
+      WHEN left(e.item_key,4)='__v:' AND jsonb_typeof(e.payload#>'{r,f,t}')='string' THEN e.payload#>>'{r,f,t}'
+      WHEN left(e.item_key,4)='__c:' AND jsonb_typeof(e.payload#>'{r,t}')='string' THEN e.payload#>>'{r,t}'
+      ELSE '' END),''),'Untitled'),120)) ORDER BY e.item_key)
+  FROM jsonb_array_elements(s.payload->'records') a
+  JOIN public.weekly_focus_entries e ON e.user_id=s.owner_id AND e.board_id=s.board_id AND e.item_key=a->>'id'),'[]'::jsonb)
+ FROM wf_revision_private.read_record_states(p_board) s
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.read_record_labels(text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.read_record_labels(text) TO wf_revision_writer;
+
+CREATE FUNCTION public.wf_rev_read_record_labels(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.read_record_labels(p_board)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_record_labels(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_record_labels(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_record_labels(text) TO authenticated;
+
 CREATE FUNCTION wf_revision_private.read_ancillary(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
@@ -1342,6 +1449,7 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
       FROM public.weekly_focus_groups g WHERE g.user_id=s.owner_id AND g.board_id=s.board_id),'[]'::jsonb),
    'liveGroups',coalesce((SELECT jsonb_agg(g.id ORDER BY g.id) FROM public.weekly_focus_groups g
       WHERE g.user_id=s.owner_id AND g.board_id=s.board_id AND g.archived_at IS NULL),'[]'::jsonb),
+   'recordState',(SELECT rs.payload FROM wf_revision_private.read_record_states(p_board) rs),
    'goalDetails',coalesce((SELECT jsonb_agg(jsonb_build_object('id',g->>'id','links',wf_revision_private.goal_links(g->'links')) ORDER BY ord)
       FROM jsonb_array_elements(CASE WHEN wf_revision_private.goal_names(board.payload) IS NOT NULL
          THEN coalesce(board.payload#>'{meta,goals}','[]'::jsonb) ELSE '[]'::jsonb END) WITH ORDINALITY rows(g,ord)),'[]'::jsonb),
@@ -1380,7 +1488,7 @@ BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','set_chat_star')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
@@ -1405,6 +1513,11 @@ BEGIN
        OR jsonb_typeof(p_change->'link') IS DISTINCT FROM 'string' OR nullif(btrim(link_id),'') IS NULL
        OR jsonb_typeof(p_change->'off') IS DISTINCT FROM 'boolean'))
     OR (kind='set_group_archived' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb
+       OR jsonb_typeof(p_change->'on') IS DISTINCT FROM 'boolean'))
+    OR (kind='restore_record' AND ((p_change-ARRAY['kind','id'])<>'{}'::jsonb
+       OR target_id !~ '^(__v|__c):[^[:cntrl:]]+$' OR length(target_id)>256))
+    OR (kind='set_chat_star' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb
+       OR target_id !~ '^__c:[^[:cntrl:]]+$' OR length(target_id)>256
        OR jsonb_typeof(p_change->'on') IS DISTINCT FROM 'boolean')) THEN
    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
  END IF;
@@ -1426,7 +1539,33 @@ BEGIN
  IF b.closed OR NOT EXISTS(SELECT FROM wf_revision_private.read_scope(p_board) sc WHERE sc.mode='mixed' AND sc.epoch=p_epoch) THEN
    RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
  END IF;
- IF kind IN ('set_lead','add_goal_link','set_link_off') THEN
+ IF kind IN ('restore_record','set_chat_star') THEN
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND x.item_key=target_id AND NOT x.removed FOR UPDATE;
+   IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   SELECT x.payload INTO board_payload FROM public.weekly_focus_entries x
+     WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' AND NOT x.removed;
+   IF NOT wf_revision_private.record_ready(target_id,e.payload,board_payload) THEN
+     RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+   END IF;
+   IF kind='restore_record' THEN
+     IF NOT wf_revision_private.record_trashed(e.payload) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     retained:=jsonb_build_object('id',target_id,'del',e.payload->'del','u',e.payload->'u');
+     changed:=e.payload-'del';
+   ELSE
+     IF wf_revision_private.record_trashed(e.payload) OR coalesce(e.payload#>'{r,star}','false'::jsonb)=p_change->'on' THEN
+       RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+     END IF;
+     retained:=jsonb_build_object('id',target_id,'star',e.payload#>'{r,star}','u',e.payload->'u');
+     changed:=jsonb_set(e.payload,'{r,star}',p_change->'on',true);
+   END IF;
+   changed:=jsonb_set(changed,'{u}',to_jsonb(greatest((e.payload->>'u')::bigint+1,
+      floor(extract(epoch FROM statement_timestamp())*1000)::bigint)),true);
+   IF NOT wf_revision_private.record_change_ok(target_id,e.payload,changed) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+     WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=target_id RETURNING x.payload,x.revision INTO actual,next_version;
+   IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Record change not confirmed'; END IF;
+ ELSIF kind IN ('set_lead','add_goal_link','set_link_off') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
    IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;

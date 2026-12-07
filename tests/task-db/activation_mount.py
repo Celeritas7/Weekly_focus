@@ -47,6 +47,9 @@ def check_mounted_revision(connect,browser):
                        "groups":[{"id":"g_test","name":"Mixed group"}],
                        "liveGroups":["g_test"],"archiveReady":["g_test"],"restoreReady":[],
                        "leads":{},"goalDetails":[{"id":"go_test","links":[]}],
+                       "recordState":{"held":1,"records":[
+                         {"id":"__c:star","revision":1,"trashed":False,"starred":False},
+                         {"id":"__v:restore","revision":1,"trashed":True,"starred":None}]},
                        "assignments":[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}]}
     ancillary_receipts={}
     ancillary_drop_reply=set()
@@ -196,10 +199,13 @@ def check_mounted_revision(connect,browser):
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
-                if name in ("read_ancillary","change_ancillary"):
+                if name in ("read_ancillary","change_ancillary","read_record_labels"):
                     assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
                     current=v+len(ancillary_receipts)
+                    if name=="read_record_labels":
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
+                          payload=[{"id":"__c:star","label":"SYNTHETIC Chat label"},{"id":"__v:restore","label":"SYNTHETIC Vault label"}])],"error":None}
                     if name=="read_ancillary":
                         live=ancillary_records["liveGroups"]
                         memberships=ancillary_records["assignments"][0]["groups"]
@@ -218,7 +224,16 @@ def check_mounted_revision(connect,browser):
                     c=args["p_change"]
                     category="goals" if c["kind"].endswith("_goal") else "groups"
                     records=ancillary_records[category]
-                    if c["kind"]=="set_lead":
+                    if c["kind"] in ("restore_record","set_chat_star"):
+                        record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==c["id"])
+                        if c["kind"]=="restore_record":
+                            assert set(c)=={"kind","id"} and record["trashed"]
+                            record["trashed"]=False
+                        else:
+                            assert set(c)=={"kind","id","on"} and not record["trashed"] and record["starred"]!=c["on"]
+                            record["starred"]=c["on"]
+                        record["revision"]+=1
+                    elif c["kind"]=="set_lead":
                         assert set(c)=={"id","kind","item"}
                         leads=ancillary_records["leads"]
                         assert c["item"] in (ITEM,None)
@@ -793,7 +808,45 @@ def check_mounted_revision(connect,browser):
         assert len(ancillary_receipts)==15 and len([c for c in calls if c[1]=="change_ancillary"])==18
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         assert saved(board=MIXED)==final and saved()==old_revision
+        # The browser never persists the separately fetched record labels.
+        records_panel=pc.locator("#mixed-records")
+        expect(records_panel.get_by_text("2 verified records · 1 held for review.",exact=False)).to_be_visible()
+        assert not any(c[1]=="read_record_labels" for c in calls)
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(records_panel.get_by_role("button",name="Restore record: SYNTHETIC Vault label",exact=True)).to_be_enabled()
+        assert "SYNTHETIC Vault label" not in pc.evaluate("JSON.stringify(localStorage)")
+        assert "SYNTHETIC Chat label" not in pc.evaluate("JSON.stringify(localStorage)")
+        ancillary_drop_reply.add("restore_record")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Restore record: SYNTHETIC Vault label")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending_record=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending_record)==1 and pending_record[0]["intent"]==dict(field="ancillary",change=dict(kind="restore_record",id="__v:restore"))
+        original_record=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_record
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(records_panel.get_by_role("button",name="Restore record: SYNTHETIC Vault label",exact=True)).to_have_count(0)
+        click(pc,"Star chat: SYNTHETIC Chat label")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Unstar chat: SYNTHETIC Chat label")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert len(ancillary_receipts)==18 and len([c for c in calls if c[1]=="change_ancillary"])==22
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert saved(board=MIXED)==final and saved()==old_revision
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(records_panel.get_by_role("button",name="Star chat: SYNTHETIC Chat label",exact=True)).to_be_enabled()
         desktop.set_offline(True)
+        expect(records_panel.get_by_text("SYNTHETIC Vault label",exact=False)).to_have_count(0)
+        expect(records_panel.get_by_role("button",name="Load record labels",exact=True)).to_be_disabled()
+        assert "SYNTHETIC Vault label" not in pc.evaluate("JSON.stringify(localStorage)")
+        assert "SYNTHETIC Chat label" not in pc.evaluate("JSON.stringify(localStorage)")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Offline")
         expect(metadata.get_by_role("button",name="Rename goal: Renamed mixed goal",exact=True)).to_be_disabled()
         desktop.set_offline(False)

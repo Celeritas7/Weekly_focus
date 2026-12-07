@@ -127,7 +127,8 @@ def check_hosted_candidate(admin,connect,pwd):
                           (owner,board,key,json.dumps(original)))
     goal={"id":"go_first","name":"Original goal","ord":3,"links":[{"id":"keep-link","url":"https://example.invalid/goal"}],"extension":{"keep":True}}
     second_goal={"id":"go_second","name":"Other goal","ord":5}
-    original_meta={"targetOrder":[ITEM,OTHER],"meta":{"goals":[goal,second_goal],"fgLead":{"go_first":ITEM},"wish":[{"id":"keep","done":False}]},"u":7,"b":"fixture"}
+    inline_vault={"id":"inline","cat":"note","f":{"t":"Inline title","body":"SYNTHETIC_INLINE_ONLY"}}
+    original_meta={"targetOrder":[ITEM,OTHER],"meta":{"goals":[goal,second_goal],"fgLead":{"go_first":ITEM},"wish":[{"id":"keep","done":False}],"cvault":[inline_vault]},"u":7,"b":"fixture"}
     admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported','__board',%s::jsonb)",(FIRST,json.dumps(original_meta)))
     admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,note,hue,ord,focus) values(%s,'unsupported','g','Original group','Retain note',90,2,true),(%s,'unsupported','g2','Other group','Keep other',30,4,false)",(FIRST,FIRST))
     admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,ord,archived_at) values(%s,'unsupported','g3','Archived group',7,now())",(FIRST,))
@@ -135,6 +136,16 @@ def check_hosted_candidate(admin,connect,pwd):
     for key in ("__timeline","__inbox","__v:one","__c:one","__week_review:2026-12-07"):
         admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported',%s,%s::jsonb)",
                       (FIRST,key,json.dumps({"retain":key})))
+    vault_trash={"r":{"id":"restore","cat":"note","f":{"t":"Vault recovery","body":"SYNTHETIC_VAULT_PRIVATE","x":[{"l":"extra","v":"SYNTHETIC_EXTRA","s":1}]},"src":{"app":"tapal","id":"source"},"extension":{"keep":True}},"del":14,"u":15,"extension":{"retain":True}}
+    chat_trash={"r":{"id":"restore","t":"Chat recovery","url":"https://example.invalid/private-chat","fold":"Keep","u":10,"extension":{"keep":True}},"del":True,"u":15}
+    chat_star={"r":{"id":"star","t":"Chat favourite","url":"https://example.invalid/private-star","star":False,"u":11,"fold":"Keep","extension":{"keep":True}},"u":16}
+    for key,value in (("__v:restore",vault_trash),("__c:restore",chat_trash),("__c:star",chat_star),
+                      ("__v:inline",{"r":inline_vault,"u":17,"del":True})):
+        admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported',%s,%s::jsonb)",(FIRST,key,json.dumps(value)))
+    initial_record_state={"records":[
+        {"id":"__c:restore","revision":1,"trashed":True,"starred":False},
+        {"id":"__c:star","revision":1,"trashed":False,"starred":False},
+        {"id":"__v:restore","revision":1,"trashed":True,"starred":None}],"held":3}
     cost_card={"id":"app:cost-requests","name":"Cost requests","group":"Cost"}
     admin.execute("update public.weekly_focus_inventory set apps=%s::jsonb where user_id=%s and board_id='unsupported'",
                   (json.dumps([card,cost_card]),FIRST))
@@ -278,7 +289,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==15
+    assert len(endpoints)==16
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -514,7 +525,7 @@ def check_hosted_candidate(admin,connect,pwd):
                                   (board,epoch,UUID(int=n),base,json.dumps(change))).fetchone()
             before_names={"goals":[{"id":"go_first","name":"Original goal"},{"id":"go_second","name":"Other goal"}],
                           "groups":[{"id":"g","name":"Original group"},{"id":"g2","name":"Other group"},{"id":"g3","name":"Archived group"}],
-                          "liveGroups":["g","g2"],"archiveReady":["g"],"restoreReady":["g3"],
+                          "liveGroups":["g","g2"],"archiveReady":["g"],"restoreReady":["g3"],"recordState":initial_record_state,
                           "leads":{"go_first":ITEM},"goalDetails":[
                             {"id":"go_first","links":[{"id":"keep-link","url":"https://example.invalid/goal","title":"https://example.invalid/goal","kind":"web","off":False,"linked":False}]},
                             {"id":"go_second","links":[]}],"assignments":[
@@ -655,6 +666,53 @@ def check_hosted_candidate(admin,connect,pwd):
             restored_group=db.execute("select to_jsonb(g) from public.weekly_focus_groups g where board_id='unsupported' and id='g'").fetchone()[0]
             assert {k:v for k,v in restored_group.items() if k!="updated_at"}=={k:v for k,v in after_groups[0][0].items() if k!="updated_at"}
             print("PASS A2C goal links, lead clear/set and reversible archive: exact scope, no visibility loss, history and memberships retained")
+            # Existing separated Vault/Chats records only. Labels are a
+            # distinct on-demand endpoint; no contents in the queue projection.
+            assert ancillary()[4]["recordState"]==initial_record_state
+            assert "SYNTHETIC_VAULT_PRIVATE" not in json.dumps(ancillary()[4])
+            assert "Vault recovery" not in json.dumps(ancillary()[4])
+            assert "private-chat" not in json.dumps(ancillary()[4])
+            def labels():
+                return db.execute("select * from public.wf_rev_read_record_labels('unsupported')").fetchone()
+            assert labels()==(UUID(FIRST),"unsupported",EPOCH,35,[
+                {"id":"__c:restore","label":"Chat recovery"},
+                {"id":"__c:star","label":"Chat favourite"},
+                {"id":"__v:restore","label":"Vault recovery"}])
+            assert db.execute("select * from public.wf_rev_read_record_labels('legacy')").fetchall()==[]
+            denied(db,"select * from wf_revision_private.read_record_labels('unsupported')")
+            denied(db,"update public.weekly_focus_entries set payload='{}' where board_id='unsupported' and item_key='__v:restore'")
+            restore={"kind":"restore_record","id":"__v:restore"}
+            assert rename_meta(155,35,{**restore,"id":"__v:inline"})==("blocked",35)
+            assert rename_meta(156,35,{**restore,"id":"__v:one"})==("blocked",35)
+            assert rename_meta(157,35,{**restore,"id":"__c:star"})==("blocked",35)
+            assert rename_meta(158,35,{"kind":"set_chat_star","id":"__v:restore","on":True})==("refused",None)
+            assert rename_meta(159,35,{**restore,"payload":{}})==("refused",None)
+            assert rename_meta(160,35,restore)==("applied",36)
+            assert rename_meta(160,35,restore)==("replayed",36)
+            assert rename_meta(161,35,{"kind":"restore_record","id":"__c:restore"})==("conflict",36)
+            assert rename_meta(162,36,{"kind":"restore_record","id":"__c:restore"})==("applied",37)
+            star={"kind":"set_chat_star","id":"__c:star","on":True}
+            assert rename_meta(163,37,star)==("applied",38)
+            assert rename_meta(163,37,star)==("replayed",38)
+            assert rename_meta(164,38,{**star,"on":False})==("applied",39)
+            def saved_record(key):
+                return db.execute("select revision,payload from public.weekly_focus_entries where board_id='unsupported' and item_key=%s",(key,)).fetchone()
+            for key,original_record,revision in (("__v:restore",vault_trash,2),("__c:restore",chat_trash,2)):
+                rev,payload=saved_record(key)
+                assert rev==revision and payload["u"]>original_record["u"]
+                assert {k:v for k,v in payload.items() if k!="u"}=={k:v for k,v in original_record.items() if k not in ("u","del")}
+            rev,payload=saved_record("__c:star")
+            assert rev==3 and payload["u"]>chat_star["u"] and {k:v for k,v in payload.items() if k!="u"}=={k:v for k,v in chat_star.items() if k!="u"}
+            assert saved_record("__v:inline")== (1,{"r":inline_vault,"u":17,"del":True})
+            assert db.execute("select payload from public.weekly_focus_entries where board_id='unsupported' and item_key='__board'").fetchone()==(expected_meta,)
+            assert db.execute("select * from public.weekly_focus_inventory where board_id='unsupported'").fetchall()==old_inventory
+            assert db.execute("select * from public.weekly_focus_group_apps where board_id='unsupported' order by item_key,group_id").fetchall()==old_members
+            final_record_state={"records":[{"id":"__c:restore","revision":2,"trashed":False,"starred":False},
+                {"id":"__c:star","revision":3,"trashed":False,"starred":False},
+                {"id":"__v:restore","revision":2,"trashed":False,"starred":None}],"held":3}
+            assert ancillary()[3]==39 and ancillary()[4]["recordState"]==final_record_state
+            assert labels()[3]==39
+            print("PASS A2C Vault/Chats: retained tombstone recovery, exact star changes, no content projection, inline duplicate and malformed row holds")
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -679,6 +737,9 @@ def check_hosted_candidate(admin,connect,pwd):
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
+            assert not db.execute("select * from public.wf_rev_read_record_labels('unsupported')").fetchall()
+            assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,39,%s::jsonb)",
+                              (EPOCH,UUID(int=165),json.dumps({"kind":"restore_record","id":"__v:restore"}))).fetchone()==("refused",None)
             assert not db.execute("select * from public.wf_rev_read_ancillary('unsupported')").fetchall()
             assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,21,%s::jsonb)",
                               (EPOCH,UUID(int=115),json.dumps({"kind":"rename_group","id":"g","name":"Foreign"}))).fetchone()==("refused",None)
@@ -702,7 +763,9 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(40,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(44,)
+    assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=160),)).fetchone()==({"id":"__v:restore","del":14,"u":15},)
+    assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=163),)).fetchone()==({"id":"__c:star","star":False,"u":16},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=124),)).fetchone()==({"item":OTHER,"goals":[goal_id]},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=126),)).fetchone()==(member_before,)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=141),)).fetchone()==({"goal":"go_first","previousLead":ITEM},)

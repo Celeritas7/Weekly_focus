@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the fifteen namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the sixteen namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,15);assert.equal(client.from,undefined);
+  assert.equal(calls.length,16);assert.equal(client.from,undefined);
 });
 
 
@@ -480,7 +480,7 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
   const record={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:5,payload:{
     goals:[{id:"g1",name:"Goal one"},{id:"g2",name:"Goal two"}],
     groups:[{id:"f1",name:"Focus one"},{id:"f2",name:"Archived group"}],liveGroups:["f1"],
-    archiveReady:[],restoreReady:["f2"],leads:{g1:"app:one"},goalDetails:[
+    archiveReady:[],restoreReady:["f2"],leads:{g1:"app:one"},recordState:{held:0,records:[]},goalDetails:[
       {id:"g1",links:[{id:"existing",title:"Original link",url:"https://example.invalid/old",kind:"chat",off:false,linked:true}]},
       {id:"g2",links:[]}],
     assignments:[{item:"app:one",goals:["g1"],groups:["f1","f2"],leadGoals:["g1"]},
@@ -549,4 +549,48 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
     [{...record,payload:{...record.payload,assignments:[record.payload.assignments[0],record.payload.assignments[0]]}}],
     [{...record,payload:{...record.payload,assignments:[{item:"app:one",goals:["g1","g1"],groups:[],leadGoals:[]}]}}]])
     assert.throws(()=>validateAncillaryRows(rows,scope),/Ancillary projection needs review/);
+});
+
+
+test("record recovery projects only identities and state; private labels require exact scope and revision",async()=>{
+  const {validRecordState,validateRecordLabels,validateAncillaryRows,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const state={held:2,records:[
+    {id:"__v:old",revision:3,trashed:true,starred:null},
+    {id:"__c:saved",revision:2,trashed:false,starred:false},
+    {id:"__c:old",revision:1,trashed:true,starred:true}
+  ]};
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{
+    goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],recordState:state}};
+  const observed=validateAncillaryRows([row],scope);
+  assert.equal(validRecordState(state),true);
+  for(const bad of [
+    {...state,records:[...state.records,state.records[0]]},
+    {...state,records:[{...state.records[0],label:"Private label"}]},
+    {...state,records:[{...state.records[0],starred:false}]},
+    {...state,records:[{...state.records[1],revision:0}]},
+    {...state,held:-1},
+    {...state,records:[{...state.records[0],id:"app:unrelated"}]}
+  ])assert.equal(validRecordState(bad),false);
+  const restore={kind:"restore_record",id:"__v:old"};
+  const star={kind:"set_chat_star",id:"__c:saved",on:true};
+  assert.equal(eligibleAncillaryChange(observed,restore),true);
+  assert.equal(eligibleAncillaryChange(observed,star),true);
+  assert.equal(eligibleAncillaryChange(observed,{...restore,id:"__c:saved"}),false);
+  assert.equal(eligibleAncillaryChange(observed,{...restore,id:"__v:missing"}),false);
+  assert.equal(eligibleAncillaryChange(observed,{...star,id:"__c:old",on:false}),false);
+  assert.equal(eligibleAncillaryChange(observed,{...star,on:false}),false);
+  for(const bad of [{...restore,label:"Private label"},{...restore,payload:{}},{...restore,id:"app:unrelated"},{...star,id:"__v:old"},{...star,on:"true"}])
+    assert.equal(validAncillaryChange(bad),false);
+  const labels={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:[
+    {id:"__v:old",label:"Private label"},
+    {id:"__c:saved",label:"Saved chat"},
+    {id:"__c:old",label:"Deleted chat"}
+  ]};
+  assert.equal(validateRecordLabels([labels],scope,observed).get("__v:old"),"Private label");
+  for(const bad of [{...labels,owner_id:OTHER},{...labels,epoch:OTHER},{...labels,board_id:"other"},{...labels,revision:8},
+    {...labels,payload:labels.payload.slice(1)},{...labels,payload:[...labels.payload,labels.payload[0]]},
+    {...labels,payload:[{...labels.payload[0],secret:"private"},...labels.payload.slice(1)]}])
+    assert.throws(()=>validateRecordLabels([bad],scope,observed),/Record labels could not be verified/);
+  assert(!JSON.stringify(observed).includes("Private label"));
 });

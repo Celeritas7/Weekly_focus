@@ -395,3 +395,43 @@ acceptance are not established.
 The release switch remains false and both installation guards remain
 UNQUALIFIED. No hosted installation, enrollment, permission changes,
 activation or record modifications are authorized.
+
+
+## A2C — Existing Vault/Chats record recovery and chat favourites
+
+The mixed-board candidate now admits two additional typed ancillary
+commands: restore an existing retained Vault/Chats tombstone, and set
+or clear the star flag of an active Chat. Both require an independently
+verified mixed board, its exact current board revision and a valid
+separate record row whose embedded ID matches the row identity. A
+malformed row, ambiguous legacy inline copy, foreign scope or stale
+operation is held. No new record is fabricated or migrated.
+
+Restoration removes only the trash marker and advances the outer row
+clock; the embedded record, private fields, extensions, original source
+links, folder and ordering fields remain unchanged. Chat favourites
+change only the star flag and outer row clock. The row fence enforces
+these exact transitions. Original deletion/star markers are retained in
+private receipts. The existing history trigger remains unchanged.
+There is no automatic purge or new deletion command.
+
+The durable ancillary projection includes only record IDs, revisions,
+trash/star flags and a held-row count. The separate label endpoint is
+called only when the user requests labels online, with the exact verified
+owner, board, epoch and board revision. The UI keeps labels in memory,
+clears them on refresh, offline transition or scope disposal, and never
+adds them or record bodies to the new durable snapshots or operation
+intents. The full original Vault record is never returned by this
+projection. Existing legacy recovery evidence remains untouched.
+
+Disposable PostgreSQL assertions exercise exact candidate restoration,
+favourite transitions, original receipts, inline-copy holds and
+projection privacy. Mounted Chromium uses synthetic record labels and
+state, verifies no label is written to localStorage and exercises
+lost-reply recovery. This is not hosted or physical-device acceptance.
+
+Full Vault/Chats content editing, creation, folder/link management,
+deletion, migration of inline records and Tapal import compatibility
+remain pending, alongside Timeline and Inbox writers. No hosted
+installation, permissions, enrollment or production data are changed.
+Both UNQUALIFIED guards and the false production release switch remain.
