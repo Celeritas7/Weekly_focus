@@ -208,6 +208,85 @@ export async function changeOrdinaryBoard(context,{board,kind,operation},online=
   }catch{return "unconfirmed";}
 }
 
+// A2C ancillary scope boundary: the Code store is account-owned, with
+// a fixed reserved board. Never borrow the currently selected WF board.
+// Every dispatch rechecks the exact server disposition and pins the token.
+// No general query builder, arbitrary table, share or delete authority.
+export function openScopedCodeTransport({client,owner,token,current,signal},online=()=>navigator.onLine,storage=localStorage){
+  if(!client||!uuid(owner)||!text(token)||typeof current!=="function")throw Error("Verified Code account required");
+  const board="wf-code",scope={client:hostedRevisionClient(client),owner,board,token,current};
+  const guard=()=>{if(!current()||!online()||signal?.aborted)throw Error("Code account or connection changed; saved work retained");};
+  const keyOk=k=>typeof k==="string"&&/^(code|fold):[^\u0000-\u001f\u007f]+$/.test(k);
+  const keyGuard=k=>{if(!keyOk(k))throw Error("Invalid Code record key");};
+  const address=(q,key)=>q.eq("user_id",owner).eq("board_id",board).eq("item_key",key);
+  const rowValues=(key,values)=>{
+    keyGuard(key);
+    if(!object(values)||Object.keys(values).sort().join(",")!=="payload,updated_at"||
+       !object(values.payload)||values.payload.kind!==(key.startsWith("fold:")?"folder":"file")||
+       !/^[a-f0-9]{32}$/.test(values.payload.codeRevision||"")||
+       typeof values.updated_at!=="string"||!Number.isFinite(Date.parse(values.updated_at)))
+      throw Error("Invalid Code record mutation");
+    return copy(values);
+  };
+  async function send(build){
+    guard();
+    const access=await resolveBoardAccess(scope,online,storage);
+    guard();
+    if(access.mode!=="legacy")throw Error("Code cloud scope held; device files retained");
+    let q=build(client.from("weekly_focus_entries")).setHeader("Authorization","Bearer "+token);
+    if(signal&&typeof q.abortSignal==="function")q=q.abortSignal(signal);
+    const result=await q;
+    guard();
+    if(!result||!Object.hasOwn(result,"data"))throw Error("Code response not confirmed");
+    return result;
+  }
+  return Object.freeze({
+    async list(after=""){
+      if(after!==""&&!keyOk(after))throw Error("Invalid Code page cursor");
+      const result=await send(t=>{
+        let q=t.select("item_key,updated_at,code_revision:payload->>codeRevision")
+          .eq("user_id",owner).eq("board_id",board).order("item_key").limit(100);
+        // Retain existing pagination, but exclude unrelated row kinds.
+        q=q.or("item_key.like.code:%,item_key.like.fold:%");
+        return after?q.gt("item_key",after):q;
+      });
+      if(!result.error&&(!Array.isArray(result.data)||result.data.some(row=>!keyOk(row?.item_key))))
+        throw Error("Invalid Code page");
+      return result;
+    },
+    async read(key){keyGuard(key);return send(t=>address(t.select("payload,updated_at"),key).maybeSingle());},
+    async insert(key,values){
+      const v=rowValues(key,values);
+      return send(t=>t.upsert({...v,user_id:owner,board_id:board,item_key:key},
+        {onConflict:"user_id,board_id,item_key",ignoreDuplicates:true}).select("payload,updated_at").maybeSingle());
+    },
+    async replace(key,values,{stamp,revision,legacyPayload}={}){
+      const v=rowValues(key,values);
+      if(typeof stamp!=="string"||!Number.isFinite(Date.parse(stamp)))throw Error("Missing Code base timestamp");
+      if(revision!==null&&!/^[a-f0-9]{32}$/.test(revision||""))throw Error("Invalid Code base revision");
+      if(revision===null&&(typeof legacyPayload!=="string"||new TextEncoder().encode(legacyPayload).length>2048||
+         !object(JSON.parse(legacyPayload))||JSON.parse(legacyPayload).codeRevision!=null))
+        throw Error("Missing exact legacy Code base");
+      return send(t=>{
+        let q=address(t.update(v),key).eq("updated_at",stamp);
+        q=revision!==null?q.eq("payload->>codeRevision",revision):
+          q.is("payload->>codeRevision",null).eq("payload",legacyPayload);
+        return q.select("payload,updated_at").maybeSingle();
+      });
+    }
+  });
+}
+
+// Command Centre settings and alert identities are not owner-scoped by
+// this board protocol. Classify the configured board independently, but
+// never grant the browser an enrolled/service writer or shared-table access.
+export async function reviewCommandCentreScope(context,online=()=>navigator.onLine,storage=localStorage){
+  const result=await resolveBoardAccess({...context,client:hostedRevisionClient(context.client)},online,storage);
+  return Object.freeze({status:"review",board:context.board,scopeMode:result.mode,
+    reason:result.mode==="held"?(result.reason||"scope-held"):
+      result.mode==="revision"?"trusted-revision-reflector-required":"shared-cc-authority-unqualified"});
+}
+
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,
     online=()=>navigator.onLine,trustedCC}) {
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine)throw Error("Verified mount context required");

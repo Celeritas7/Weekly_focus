@@ -113,6 +113,40 @@
         !(reminderLogoutFence&&reminderLogoutFence.client===client);
     }};
   }
+  // Ancillary scopes use the current account/token, NOT the selected
+  // board permit. Only a typed Code transport and a read-only CC review
+  // escape this closure; the general client stays Auth-only in the window.
+  function ancillaryContext(board,owner,token) {
+    if(!REVISION_MOUNT_ENABLED||!sb||!session||!session.user||session.user.is_anonymous===true||
+       session.user.id!==owner||session.access_token!==token||!token||scopeSignedOut||reminderLogoutFence)return null;
+    var client=sb,revision=reminderAuthRevision;
+    return {client:client,owner:owner,board:board,token:token,current:function(){
+      return sb===client&&session&&session.user&&session.user.is_anonymous!==true&&
+        session.user.id===owner&&session.access_token===token&&reminderAuthRevision===revision&&
+        !scopeSignedOut&&!reminderLogoutFence;
+    }};
+  }
+  if(REVISION_MOUNT_ENABLED)Object.defineProperty(window,"__wfAncillary",{value:Object.freeze({
+    async openCode(owner,token,signal){
+      var ctx=ancillaryContext("wf-code",owner,token);
+      if(!ctx||!ctx.current()||!navigator.onLine)return null;
+      var module=await import("./wf-revision-mount.mjs");
+      if(!ctx.current()||!navigator.onLine)return null;
+      return module.openScopedCodeTransport(Object.assign({},ctx,{signal:signal}));
+    },
+    async reviewCC(){
+      var board=(window.WF_CONFIG&&WF_CONFIG.board)||"my_week";
+      var ctx=ancillaryContext(board,session&&session.user&&session.user.id,session&&session.access_token);
+      if(!ctx||!ctx.current()||!navigator.onLine)return {status:"review",board:board,scopeMode:"held",reason:"scope-unverified"};
+      try{
+        var module=await import("./wf-revision-mount.mjs");
+        if(!ctx.current())throw Error("Scope changed");
+        var result=await module.reviewCommandCentreScope(ctx);
+        if(!ctx.current())throw Error("Scope changed");
+        return result;
+      }catch(e){return {status:"review",board:board,scopeMode:"held",reason:"scope-unavailable"};}
+    }
+  })});
   // A local-only permit belongs to the same saved owner and board generation.
   // It cannot become a network permit when connectivity or Auth changes.
   function ordinaryDraftContext() {
