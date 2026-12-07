@@ -349,9 +349,44 @@ export function validPrivateValue(slot,value){
   return n<=(privateMultiline(slot)?32768:slot==="cred_pw"?4096:400)&&
     !(privateMultiline(slot)?/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/:/[\u0000-\u001f\u007f-\u009f]/).test(value);
 }
+const privateCreateSlots=["create:login","create:keys","create:bank"];
+const privateCreateNames=Object.freeze({"create:login":"Login","create:keys":"Key / integration","create:bank":"Bank account"});
+const privateKeyKinds=["API key","API / integration (multi‑field)","License / product key","Recovery codes","SSH key","Wi‑Fi password","Access token","Other"];
+const privateBankTypes=["","普通 Futsu (ordinary)","当座 Toza (checking)","貯蓄 Chochiku (savings)"];
+const privateOperationSlotOk=s=>privateSlotOk(s)||privateCreateSlots.includes(s)||s==="custom:add"||
+  typeof s==="string"&&/^custom:(0|[1-9][0-9]?):(remove|protect)$/.test(s);
+function privateTemplateKeys(slot,fields){
+  if(!object(fields))return null;
+  if(slot==="create:login")return ["user","pw","url","note"];
+  if(slot==="create:keys"&&privateKeyKinds.includes(fields.kind))return fields.kind===privateKeyKinds[1]?
+    ["kind","url","appid","akey","affid","acct","exp","note"]:["kind","val","acct","exp","note"];
+  if(slot==="create:bank"&&fields.ctry==="JP")return ["ctry","bank","bcode","branch","brcode","type","acc","holder","note"];
+  if(slot==="create:bank"&&fields.ctry==="IN")return ["ctry","holder","acc","ifsc","branch","note"];
+  return null;
+}
+export function validPrivateCreation(slot,p){
+  if(!privateCreateSlots.includes(slot)||!object(p)||Object.keys(p).sort().join(",")!=="fields,folder,title"||
+    !recordValueOk("title",p.title)||!recordValueOk("folder",p.folder))return false;
+  const keys=privateTemplateKeys(slot,p.fields);
+  return !!keys&&Object.keys(p.fields).sort().join(",")===keys.slice().sort().join(",")&&
+    keys.every(k=>["kind","ctry"].includes(k)||validPrivateValue("cred_"+k,p.fields[k]));
+}
+export function validPrivateOperationValue(slot,value){
+  if(!privateOperationSlotOk(slot)||typeof value!=="string"||value.length>200000)return false;
+  if(privateCreateSlots.includes(slot)||slot==="custom:add"){
+    let p;try{p=JSON.parse(value);}catch{return false;}
+    if(privateCreateSlots.includes(slot))return validPrivateCreation(slot,p);
+    return object(p)&&Object.keys(p).sort().join(",")==="l,s,v"&&[0,1].includes(p.s)&&
+      validPrivateValue("custom:0:label",p.l)&&validPrivateValue("custom:0:value",p.v);
+  }
+  if(slot.endsWith(":remove"))return value==="remove";
+  if(slot.endsWith(":protect"))return value==="protect";
+  return validPrivateValue(slot,value);
+}
 export function validPrivateMarker(intent){
   return object(intent)&&Object.keys(intent).sort().join(",")==="field,record,slot"&&intent.field==="private_receipt"&&
-    recordKey(intent.record)&&intent.record.startsWith("__v:")&&privateSlotOk(intent.slot);
+    recordKey(intent.record)&&intent.record.startsWith("__v:")&&privateOperationSlotOk(intent.slot)&&
+    (!privateCreateSlots.includes(intent.slot)||uuid(intent.record.slice(4)));
 }
 const recordFields=id=>id.startsWith("__c:")?["title","folder","url","tag","hue"]:["title","folder","url","note","body",...Object.keys(addressNames)];
 // Same half-width, kana and postal-code conventions as the original
@@ -513,11 +548,18 @@ export function validatePrivateFields(rows,{owner,board,epoch},ancillary,id){
   const record=ancillary?.payload?.recordState?.records.find(r=>r.id===id);
   if(!recordKey(id)||!id.startsWith("__v:")||!record||record.trashed||record.revision>=Number.MAX_SAFE_INTEGER||
     !object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||row.revision!==ancillary.revision||
-    !object(p)||Object.keys(p).sort().join(",")!=="id,revision,slots"||p.id!==id||p.revision!==record.revision||
+    !object(p)||Object.keys(p).sort().join(",")!=="custom,id,revision,slots"||p.id!==id||p.revision!==record.revision||
     !Array.isArray(p.slots)||p.slots.length>218||new Set(p.slots.map(x=>x?.slot)).size!==p.slots.length||
     p.slots.some(x=>!object(x)||Object.keys(x).sort().join(",")!=="filled,label,slot"||!privateSlotOk(x.slot)||
       typeof x.filled!=="boolean"||(x.slot.startsWith("custom:")?
       typeof x.label!=="string"||Array.from(x.label).length>120:x.label!==null)))
+    throw Error("Private field references could not be verified");
+  const c=p.custom;
+  if(!object(c)||Object.keys(c).sort().join(",")!=="add,protect,remove"||typeof c.add!=="boolean"||
+    !["remove","protect"].every(k=>Array.isArray(c[k])&&new Set(c[k]).size===c[k].length&&
+      c[k].every(i=>Number.isInteger(i)&&i>=0&&i<100&&p.slots.some(x=>x.slot==="custom:"+i+":label")&&
+        p.slots.some(x=>x.slot==="custom:"+i+":value")))||
+    c.protect.some(i=>!c.remove.includes(i)))
     throw Error("Private field references could not be verified");
   return copy(p);
 }
@@ -744,7 +786,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     guard();
     if(!object(result))throw Error("Private operation receipt unavailable");
     if(result.status==="replayed"){
-      if(result.version!==op.base+1||(await pullAncillary()).revision<result.version)throw Error("Private operation not confirmed");
+      if(result.version!==op.base+1)throw Error("Private operation not confirmed");
+      const confirmed=await pullAncillary();
+      if(confirmed.revision<result.version||privateCreateSlots.includes(op.intent.slot)&&
+        !confirmed.payload.recordState.records.some(r=>r.id===op.intent.record))
+        throw Error("Private operation not confirmed");
     }else if(result.status!=="blocked"||!version(result.version))throw Error("Private operation receipt requires review");
     return result;
   },epoch,{single:true});
@@ -873,9 +919,18 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       guard();privateEditor={revision:ancillary.revision,details};
     });
   }
-  async function submitPrivate(observed,details,slot,value){
-    if(!ready()||observed.revision!==ancillary.revision||!details.slots.some(x=>x.slot===slot)||!validPrivateValue(slot,value))return;
-    const operation=crypto.randomUUID(),intent={field:"private_receipt",record:details.id,slot};
+  function submitPrivate(observed,details,slot,value){
+    const i=Number(slot.split(":")[1]);
+    if(!(details.slots.some(x=>x.slot===slot)||slot==="custom:add"&&details.custom.add||
+      slot.endsWith(":remove")&&details.custom.remove.includes(i)||slot.endsWith(":protect")&&details.custom.protect.includes(i)))return;
+    return submitPrivateOperation(observed,details.id,slot,value);
+  }
+  async function submitPrivateOperation(observed,id,slot,value){
+    const intent={field:"private_receipt",record:id,slot};
+    if(!ready()||observed.revision!==ancillary.revision||!validPrivateMarker(intent)||!validPrivateOperationValue(slot,value))return;
+    if(privateCreateSlots.includes(slot)&&(!observed.payload.recordCreate.vault||
+      observed.payload.recordState.records.some(r=>r.id===id)))return;
+    const operation=crypto.randomUUID();
     busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;paint();
     status.textContent="Submitting private replacement online…";
     let failed=false;
@@ -887,7 +942,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
         await privateQueue.enqueue(ANCILLARY,observed.revision,intent,operation);
         guard();await admitMixed();handoff.assertClear();guard();
         const result=(await scopedRead(scope,"private_record",{p_board:board,p_epoch:epoch,p_operation:operation,
-          p_base:observed.revision,p_record:details.id,p_slot:slot,p_value:value}))[0];
+          p_base:observed.revision,p_record:id,p_slot:slot,p_value:value}))[0];
         if(!object(result)||!["applied","conflict","blocked","refused","id-reused"].includes(result.status)||
            result.status==="applied"&&result.version!==observed.revision+1)throw Error("Private replacement not confirmed");
       });
@@ -968,6 +1023,57 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       return;
     }finally{busy=false;}
     if(inScope())run();
+  }
+  function openPrivateCreation(parent,observed){
+    if(!ready()||!observed.payload.recordCreate.vault)return;
+    parent.replaceChildren();
+    const h=document.createElement("strong");h.textContent="New private Vault record";parent.append(h);
+    const note=document.createElement("p");note.textContent="Online only. Enter private data on a trusted device. Multiline inputs are visible while typing. Switching template clears the unsaved template fields. No credential values are saved in the local recovery queue. Existing database storage and history are unchanged.";parent.append(note);
+    function control(host,name,choices=null,multiline=false,masked=false){
+      const label=document.createElement("label"),input=document.createElement(choices?"select":multiline?"textarea":"input");
+      label.textContent=name+" ";label.style.display="block";input.setAttribute("aria-label",name);
+      input.setAttribute("autocomplete","off");input.spellcheck=false;
+      if(choices)for(const [value,title] of choices){const option=document.createElement("option");option.value=value;option.textContent=title;input.append(option);}
+      else if(multiline)input.rows=3;
+      else if(masked)input.type="password";
+      label.append(input);host.append(label);return input;
+    }
+    const template=control(parent,"Private record template",privateCreateSlots.map(k=>[k,privateCreateNames[k]]));
+    const title=control(parent,"Private record title"),folder=control(parent,"Private record folder");
+    const shapePanel=document.createElement("div"),fieldPanel=document.createElement("div");parent.append(shapePanel,fieldPanel);
+    let shape=null,inputs={};
+    function renderFields(){
+      fieldPanel.replaceChildren();inputs={};
+      const slot=template.value,seed=slot==="create:keys"?{kind:shape.value}:slot==="create:bank"?{ctry:shape.value}:{};
+      for(const key of privateTemplateKeys(slot,seed)||[]){
+        if(["kind","ctry"].includes(key))continue;
+        const field="cred_"+key;
+        inputs[key]=control(fieldPanel,"Private new "+privateFieldNames[field],key==="type"?privateBankTypes.map(v=>[v,v||"Choose or leave blank"]):null,
+          privateMultiline(field),true);
+      }
+    }
+    function renderTemplate(){
+      shapePanel.replaceChildren();shape=null;
+      if(template.value==="create:keys")shape=control(shapePanel,"Private key type",[["","Choose type"],...privateKeyKinds.map(v=>[v,v])]);
+      if(template.value==="create:bank")shape=control(shapePanel,"Private bank country",[["","Choose country"],["JP","Japan"],["IN","India"]]);
+      if(shape)shape.onchange=renderFields;
+      renderFields();
+    }
+    template.onchange=renderTemplate;renderTemplate();
+    const message=document.createElement("p");message.setAttribute("role","status");parent.append(message);
+    taskControl(parent,"Create private record",true,()=>{
+      const slot=template.value,fields=Object.fromEntries(Object.entries(inputs).map(([k,input])=>[k,input.value]));
+      if(slot==="create:keys")fields.kind=shape.value;
+      if(slot==="create:bank")fields.ctry=shape.value;
+      const payload={title:title.value.trim(),folder:folder.value.trim(),fields};
+      if(!validPrivateCreation(slot,payload)){message.textContent="Choose a supported template and enter valid field values and a title.";return;}
+      if(!confirm("Create this private Vault record online? Private values will not be retained in the local queue."))return;
+      const value=JSON.stringify(payload);
+      title.value="";folder.value="";for(const input of Object.values(inputs))input.value="";
+      submitPrivateOperation(observed,"__v:"+crypto.randomUUID(),slot,value);
+    });
+    taskControl(parent,"Cancel private creation",true,()=>parent.replaceChildren());
+    title.focus();
   }
   function openNewRecord(parent,observed,kind){
     if(!ready())return;
@@ -1095,6 +1201,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       const createForm=document.createElement("div"),observed=ancillary;
       taskControl(creation,"New Chat",ready()&&ancillary.payload.recordCreate.chat,()=>openNewRecord(createForm,observed,"create_chat"));
       taskControl(creation,"New Vault record",ready()&&ancillary.payload.recordCreate.vault,()=>openNewRecord(createForm,observed,"create_vault"));
+      taskControl(creation,"New private Vault record",ready()&&ancillary.payload.recordCreate.vault,()=>openPrivateCreation(createForm,observed));
       if(!ancillary.payload.recordCreate.chat||!ancillary.payload.recordCreate.vault){
         const held=document.createElement("p");held.textContent="New "+[!ancillary.payload.recordCreate.chat?"Chats":"",!ancillary.payload.recordCreate.vault?"Vault records":""].filter(Boolean).join(" and ")+" held until the existing order and records are verified.";creation.append(held);
       }
@@ -1209,6 +1316,39 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
               if(confirm("Clear only this saved field? Existing recovery history remains unchanged.")){input.value="";submitPrivate(observed,details,slot,"");}
             });
             panel.append(row);
+          }
+          const custom=details.custom;
+          if(custom.add){
+            const box=document.createElement("div"),h=document.createElement("strong");h.textContent="Add custom field";box.append(h);
+            function input(labelText,type){
+              const label=document.createElement("label"),el=document.createElement(type==="textarea"?"textarea":"input");
+              label.textContent=labelText+" ";el.setAttribute("aria-label",labelText);el.setAttribute("autocomplete","off");
+              el.spellcheck=false;if(type==="textarea")el.rows=3;else el.type=type;
+              label.append(el);box.append(label);return el;
+            }
+            const label=input("Custom field label","text"),value=input("Custom field value","textarea"),secret=input("Custom field is secret","checkbox");
+            secret.checked=true;
+            const message=document.createElement("p");message.setAttribute("role","status");box.append(message);
+            taskControl(box,"Add private custom field",ready(),()=>{
+              const payload={l:label.value.trim(),v:value.value,s:secret.checked?1:0},encoded=JSON.stringify(payload);
+              if(!validPrivateOperationValue("custom:add",encoded)){message.textContent="Enter a valid custom field label and value.";return;}
+              if(!confirm("Add this custom field online? Its value is not retained in the local queue."))return;
+              label.value="";value.value="";submitPrivate(observed,details,"custom:add",encoded);
+            });
+            panel.append(box);
+          }
+          for(const i of custom.remove){
+            const field=details.slots.find(x=>x.slot==="custom:"+i+":label");
+            const name="Custom "+(i+1)+(field.label?" ("+field.label+")":""),line=document.createElement("div");
+            if(custom.protect.includes(i))taskControl(line,"Mark secret: "+name,ready(),()=>{
+              if(confirm("Mark this existing custom field secret? Its value and label are unchanged."))
+                submitPrivate(observed,details,"custom:"+i+":protect","protect");
+            });
+            taskControl(line,"Remove "+name,ready(),()=>{
+              if(confirm("Remove only this custom field? The original record remains in existing database history."))
+                submitPrivate(observed,details,"custom:"+i+":remove","remove");
+            });
+            panel.append(line);
           }
           taskControl(panel,"Close private fields",ready(),()=>{privateEditor=null;paint();});
           recordsPanel.append(panel);

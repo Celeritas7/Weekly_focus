@@ -69,6 +69,7 @@ def check_mounted_revision(connect,browser):
     # no values in the ordinary editor or ancillary read response.
     private_values={"__v:credential":{"cred_pw":"SYNTHETIC_ORIGINAL_PASSWORD","custom:0:value":"SYNTHETIC_ORIGINAL_CUSTOM",
                                     "custom:0:label":"Synthetic extra"}}
+    custom_flags={"__v:credential":[1]}
     private_receipts={}
     private_drop_before=set()
     private_drop_after=set()
@@ -231,9 +232,12 @@ def check_mounted_revision(connect,browser):
                         record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==key)
                         assert not record["trashed"]
                         values=private_values.get(key,{})
-                        slots=[dict(slot=k,label=values.get("custom:0:label") if k.startswith("custom:") else None,filled=bool(value)) for k,value in values.items()]
+                        slots=[dict(slot=k,label=values.get("custom:"+k.split(":")[1]+":label") if k.startswith("custom:") else None,filled=bool(value)) for k,value in values.items()]
+                        flags=custom_flags.get(key,[])
+                        custom=dict(add=key in private_values and len(flags)<100,remove=list(range(len(flags))),
+                            protect=[i for i,v in enumerate(flags) if v==0])
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
-                          payload=dict(id=key,revision=record["revision"],slots=slots))],"error":None}
+                          payload=dict(id=key,revision=record["revision"],slots=slots,custom=custom))],"error":None}
                     if name=="private_record":
                         assert args["p_epoch"]==str(e)
                         op=args["p_operation"]
@@ -250,10 +254,44 @@ def check_mounted_revision(connect,browser):
                         if args["p_slot"] in private_drop_before:
                             private_drop_before.remove(args["p_slot"])
                             return {"data":None,"error":{"message":"Synthetic uncommitted private request"}}
-                        assert args["p_base"]==current and args["p_slot"] in private_values[args["p_record"]]
-                        private_values[args["p_record"]][args["p_slot"]]=value
-                        record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==args["p_record"])
-                        record["revision"]+=1
+                        assert args["p_base"]==current
+                        key,slot=args["p_record"],args["p_slot"]
+                        if slot.startswith("create:"):
+                            assert key not in record_editors and key[4:] not in record_order["vault"]
+                            entry=json.loads(value)
+                            record_editors[key]={"title":entry["title"],"folder":entry["folder"]}
+                            private_values[key]={"cred_"+k:v for k,v in entry["fields"].items() if k not in ("kind","ctry")}
+                            custom_flags[key]=[]
+                            record_order["vault"].append(key[4:])
+                            ancillary_records["recordState"]["records"].append(dict(id=key,revision=1,trashed=False,starred=None))
+                            ancillary_records["recordState"]["records"].sort(key=lambda r:r["id"])
+                        else:
+                            values=private_values[key]
+                            flags=custom_flags[key]
+                            if slot=="custom:add":
+                                entry=json.loads(value)
+                                i=len(flags)
+                                values[f"custom:{i}:label"]=entry["l"]
+                                values[f"custom:{i}:value"]=entry["v"]
+                                flags.append(entry["s"])
+                            elif slot.endswith(":protect"):
+                                i=int(slot.split(":")[1])
+                                assert value=="protect" and flags[i]==0
+                                flags[i]=1
+                            elif slot.endswith(":remove"):
+                                i=int(slot.split(":")[1])
+                                assert value=="remove"
+                                fields=[(values.pop(f"custom:{k}:label"),values.pop(f"custom:{k}:value")) for k in range(len(flags))]
+                                fields.pop(i)
+                                flags.pop(i)
+                                for k,(label,content) in enumerate(fields):
+                                    values[f"custom:{k}:label"]=label
+                                    values[f"custom:{k}:value"]=content
+                            else:
+                                assert slot in values
+                                values[slot]=value
+                            record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==key)
+                            record["revision"]+=1
                         private_receipts[op]=dict(binding=binding,applied=True,version=current+1)
                         if args["p_slot"] in private_drop_after:
                             private_drop_after.remove(args["p_slot"])
@@ -1405,6 +1443,64 @@ def check_mounted_revision(connect,browser):
         assert "SYNTHETIC_UNSUBMITTED" not in pc.evaluate("JSON.stringify(localStorage)")
         desktop.set_offline(False)
         status(pc,"Mixed checklist ready · other records retained")
+        # Create a private record through the actual mounted controls,
+        # then recover the lost acknowledgement without resending values.
+        before_order=record_order["vault"][:]
+        click(pc,"New private Vault record")
+        pc.get_by_label("Private record title",exact=True).fill("SYNTHETIC New login")
+        pc.get_by_label("Private new Username / email",exact=True).fill("SYNTHETIC_CREATED_USER")
+        pc.get_by_label("Private new Password",exact=True).fill("SYNTHETIC_CREATED_PASSWORD")
+        private_drop_after.add("create:login")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Create private record")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Private replacement not confirmed")
+        marker=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(marker)==1 and marker[0]["intent"]["slot"]=="create:login"
+        key=marker[0]["intent"]["record"]
+        assert marker[0]["intent"]==dict(field="private_receipt",record=key,slot="create:login")
+        assert "SYNTHETIC_CREATED_PASSWORD" not in pc.evaluate("JSON.stringify(localStorage)")
+        assert "SYNTHETIC_CREATED_USER" not in pc.evaluate("JSON.stringify(localStorage)")
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        resolved=[c for c in calls if c[1]=="private_record"][-1][2]
+        assert resolved["p_operation"]==marker[0]["id"] and resolved["p_value"] is None
+        assert record_order["vault"]==before_order+[key[4:]]
+        assert private_values[key]["cred_pw"]=="SYNTHETIC_CREATED_PASSWORD"
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Replace private fields: SYNTHETIC New login")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(pc.get_by_label("New Password",exact=True)).to_have_value("")
+        pc.get_by_label("Custom field label",exact=True).fill("New extra")
+        pc.get_by_label("Custom field value",exact=True).fill("SYNTHETIC_ADDED_CUSTOM")
+        expect(pc.get_by_label("Custom field is secret",exact=True)).to_be_checked()
+        pc.get_by_label("Custom field is secret",exact=True).uncheck()
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Add private custom field")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert private_values[key]["custom:0:value"]=="SYNTHETIC_ADDED_CUSTOM" and custom_flags[key]==[0]
+        assert "SYNTHETIC_ADDED_CUSTOM" not in pc.evaluate("JSON.stringify(localStorage)")
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Replace private fields: SYNTHETIC New login")
+        status(pc,"Mixed checklist ready · other records retained")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Mark secret: Custom 1 (New extra)")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert custom_flags[key]==[1] and private_values[key]["custom:0:value"]=="SYNTHETIC_ADDED_CUSTOM"
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Replace private fields: SYNTHETIC New login")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(pc.get_by_role("button",name="Mark secret: Custom 1 (New extra)",exact=True)).to_have_count(0)
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Remove Custom 1 (New extra)")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert custom_flags[key]==[] and "custom:0:value" not in private_values[key]
+        assert private_values[key]["cred_pw"]=="SYNTHETIC_CREATED_PASSWORD"
+        assert record_order["vault"]==before_order+[key[4:]]
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
