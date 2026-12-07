@@ -159,6 +159,9 @@
   }
   async function mountRevisionBoard() {
     if(!REVISION_MOUNT_ENABLED)return;
+    // A retirement in flight must not be bypassed by a periodic sync,
+    // manual pull or connectivity event that restarts the old writer.
+    if(ordinaryLifecycleFlight&&ordinaryLifecycleFlight.kind==="retire"&&ordinaryLifecycleFlight.ctx.current())return;
     var ctx=revisionContext(),draftCtx=navigator.onLine?null:ordinaryDraftContext(),opening=ctx||draftCtx;
     if(!opening||!opening.current())return;
     if(revisionMount&&revisionMount.ctx.current()){return revisionMount.view.refresh();}
@@ -6570,7 +6573,7 @@
       suspendLegacyRoute();paintScopeHold(true);
     }
     closeBoardMenu();
-    var flight={ctx:ctx};ordinaryLifecycleFlight=flight;
+    var flight={ctx:ctx,kind:kind};ordinaryLifecycleFlight=flight;
     var status="unconfirmed";
     try {
       var module=await import("./wf-revision-mount.mjs");
