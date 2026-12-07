@@ -72,6 +72,7 @@ def check_mounted_revision(connect,browser):
           };
           window.fixtureLegacyCalls=0;
           window.fixtureLegacyWrites=0;
+          window.fixtureCodeReads=0;
           // Synthetic ordinary board served through the existing PostgREST
           // query interface; revision RPCs still use disposable PostgreSQL.
           function legacyQuery(table){
@@ -85,6 +86,13 @@ def check_mounted_revision(connect,browser):
               then(resolve,reject){return Promise.resolve().then(()=>{
                 if(table==="weekly_focus_inventory"&&fields==="board_id")
                   throw Error("Raw board listing bypassed lifecycle discovery");
+                if(filters.board_id==="wf-code"){
+                  if(table!=="weekly_focus_entries"||auth!=="Bearer "+session()?.access_token||
+                     filters.user_id!==owner||method!=="select"||filters.item_key!=="code:fixture")
+                    throw Error("Unexpected Code fixture access");
+                  window.fixtureCodeReads++;
+                  return {data:{payload:{kind:"file",code:"owner-local"},updated_at:"2026-12-07T00:00:00Z"},error:null};
+                }
                 window.fixtureLegacyCalls++;
                 if(method!=="select"){window.fixtureLegacyWrites++;return {data:null,error:{message:"Synthetic legacy write held"}};}
                 if(table==="akatsuki_vocab")return {data:[],count:0,error:null};
@@ -158,6 +166,9 @@ def check_mounted_revision(connect,browser):
                     return {"data":[{"board_id":x[0]} for x in db.execute("select * from wf_activation.list_mount_boards()")],"error":None}
                 board=args["p_board"]
                 if name=="read_scope":
+                    if board=="wf-code":
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=None,protocol=1,
+                                             mode="held" if (owner,board) in held_scopes else "legacy")],"error":None}
                     if owner==FIRST and board in ("ordinary-board","ordinary-new"):
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=None,protocol=1,
                                              mode="held" if (owner,board) in held_scopes or (owner,board) in ordinary_retired else "legacy")],"error":None}
@@ -435,8 +446,28 @@ def check_mounted_revision(connect,browser):
         expect(pc.locator("#revisionMountHost")).to_contain_text("held")
         select_board(pc,BOARD);status(pc,"Synced · board revision 10")
         assert read_key(pc,legacy_key)==changed and read_key(pc,prior_key)==prior
+        # Actual Auth facade and independent ancillary scope binding.
+        before_cc=len(calls)
+        cc=pc.evaluate("WF_CC_SYNC.reviewScope()")
+        assert cc==dict(status="review",board=BOARD,scopeMode="revision",reason="trusted-revision-reflector-required")
+        assert any(c[1]=="read_scope" and c[2].get("p_board")==BOARD for c in calls[before_cc:])
+        assert pc.evaluate("""async owner=>{
+          const {data:{session}}=await window.__wfSb.auth.getSession();
+          if(await window.__wfAncillary.openCode("00000000-0000-4000-8000-000000000099",session.access_token))return false;
+          const t=await window.__wfAncillary.openCode(owner,session.access_token);
+          window.fixtureOldCode=t;
+          return (await t.read("code:fixture")).data.payload.code==="owner-local"&&
+            typeof t.from==="undefined"&&typeof window.__wfSb.from==="undefined";
+        }""",FIRST)
+        assert pc.evaluate("window.fixtureCodeReads")==1
+        held_scopes.add((FIRST,"wf-code"))
+        assert pc.evaluate("""async()=>{try{await window.fixtureOldCode.read("code:fixture");return false;}catch(e){return true;}}""")
+        assert pc.evaluate("window.fixtureCodeReads")==1
+        held_scopes.discard((FIRST,"wf-code"))
         pc.evaluate("fixtureAuth(null,'SIGNED_OUT')")
         expect(pc.locator("#revisionMountHost")).to_have_count(0)
+        assert pc.evaluate("""async()=>{try{await window.fixtureOldCode.read("code:fixture");return false;}catch(e){return true;}}""")
+        assert pc.evaluate("window.fixtureCodeReads")==1
         assert read_key(pc,legacy_key)==changed and read_key(pc,prior_key)==prior
         assert read_key(pc,other_key)=='{"private":"Owner B evidence"}'
         print("PASS actual mounted Auth: protected/ordinary scope routing, ordinary cold offline reload/expired-session draft retention, flat/nested/lifecycle/run and hub dispatch, offline conflict/reload, board switch, token/account retirement, held reconnect, disabled browser CC")
