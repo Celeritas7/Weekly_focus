@@ -324,7 +324,16 @@ def check_hosted_candidate(admin,connect,pwd):
                 mapped={ITEM:card if board!="mismatch" else {**card,"name":"Different mapping"}}
                 admin.execute("insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects) values(%s,%s,1,true,%s::jsonb)",
                               (FIRST,board,json.dumps(mapped)))
-            for board in (BOARD,"unsupported"):
+            # A separately seeded due recurring mixed checklist exercises the
+            # real clock predicate without changing any enrolled fixture row.
+            due_history=[{"id":"previous-run","extension":{"retain":True}}]
+            due_payload={**original,"subtasks":[{**original["subtasks"][0],"done":True}],
+                         "repeatChecklist":True,"nextWeeklyRun":1,"checklistRuns":due_history}
+            admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps) values(%s,'mixed-due',%s::jsonb)",(FIRST,json.dumps([card])))
+            for key,value in ((ITEM,due_payload),("__board",{"meta":{"retain":"due"}})):
+                admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'mixed-due',%s,%s::jsonb)",
+                              (FIRST,key,json.dumps(value)))
+            for board in (BOARD,"unsupported","mixed-due"):
                 admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(FIRST,board,EPOCH))
                 admin.execute("""insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects)
                    select i.user_id,i.board_id,1,true,(select jsonb_object_agg(n->>'id',n)
@@ -352,7 +361,7 @@ def check_hosted_candidate(admin,connect,pwd):
             for board in ("retired-evidence","pending-inbox"):
                 assert db.execute("select * from public.wf_rev_read_scope(%s)",(board,)).fetchone()==(UUID(FIRST),board,None,1,"held")
             denied(db,"select * from wf_revision_private.read_scope(%s)",(BOARD,))
-            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported","unknown","mismatch","no-inventory","project-no-inventory","shared"}
+            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported","unknown","mismatch","no-inventory","project-no-inventory","shared","mixed-due"}
             # The mixed projection does not include Cost, unmatched cards,
             # group membership or board metadata. Full lifecycle stays held.
             assert db.execute("select payload->'unsupported' from public.wf_rev_read_lifecycle('unsupported')").fetchone()==(True,)
@@ -383,12 +392,14 @@ def check_hosted_candidate(admin,connect,pwd):
                                   (board,ITEM,EPOCH,UUID(int=n))).fetchone()==("blocked",1),board
                 assert db.execute("select * from public.wf_rev_edit_task(%s,%s,%s,%s,1,'leaf',%s::jsonb)",
                                   (board,ITEM,EPOCH,UUID(int=1000+n),json.dumps({"kind":"edit","fields":{"t":"held"}}))).fetchone()==("blocked",1),board
+                assert db.execute("select * from public.wf_rev_edit_advanced(%s,%s,%s,%s,1,'leaf',%s::jsonb)",
+                                  (board,ITEM,EPOCH,UUID(int=1100+n),json.dumps({"kind":"archive"}))).fetchone()==("blocked",1),board
                 assert db.execute("select revision from public.wf_rev_read_lifecycle(%s)",(board,)).fetchone()==(1,)
             assert db.execute("select * from public.wf_rev_change_lifecycle('project-no-inventory',%s,%s,1,%s::jsonb)",
                               (EPOCH,UUID(int=40),json.dumps({"kind":"close_board"}))).fetchone()==("blocked",1)
             assert retained()==mixed_before
             # All flat edits keep the same exact mapping/epoch and only
-            # replace the target's subtasks. No lifecycle or advanced grant.
+            # replace the target's subtasks. Full lifecycle stays held.
             def mixed_edit(n,base,sub,command):
                 return db.execute("select * from public.wf_rev_edit_task('unsupported',%s,%s,%s,%s,%s,%s::jsonb)",
                                   (ITEM,EPOCH,UUID(int=n),base,sub,json.dumps(command))).fetchone()
@@ -417,13 +428,75 @@ def check_hosted_candidate(admin,connect,pwd):
                 (UUID(FIRST),"unsupported",EPOCH,ITEM,card["name"],8,updated),unchanged_second]
             assert db.execute("select revision from public.wf_rev_read_lifecycle('unsupported')").fetchone()==(8,)
             assert db.execute("select * from public.wf_rev_edit_advanced('unsupported',%s,%s,%s,8,'leaf',%s::jsonb)",
-                              (ITEM,EPOCH,UUID(int=58),json.dumps({"kind":"archive"}))).fetchone()==("blocked",8)
+                              (ITEM,EPOCH,UUID(int=58),json.dumps({"kind":"reparent","parentId":"leaf"}))).fetchone()==("blocked",8)
             assert db.execute("select * from public.wf_rev_change_lifecycle('unsupported',%s,%s,8,%s::jsonb)",
                               (EPOCH,UUID(int=59),json.dumps({"kind":"close_board"}))).fetchone()==("blocked",8)
             assert db.execute("select * from public.wf_rev_edit_task('unsupported','app:cost-requests',%s,%s,1,'leaf',%s::jsonb)",
                               (EPOCH,UUID(int=60),json.dumps(rename))).fetchone()==("refused",None)
             assert retained()==mixed_before
-            print("PASS A2C mixed-board flat edits and receipt replay: metadata, Vault/Code, Cost, groups, membership, sibling rows and inventory unchanged; advanced and lifecycle holds")
+            print("PASS A2C mixed-board flat edits and receipt replay: metadata, Vault/Code, Cost, groups, membership, sibling rows and inventory unchanged; lifecycle holds")
+            # Reuse the existing nested/recurrence transaction under the
+            # same mixed mapping and actor checks. No whole-board rewrite.
+            def advanced(n,base,sub,command,board="unsupported",epoch=EPOCH):
+                return db.execute("select * from public.wf_rev_edit_advanced(%s,%s,%s,%s,%s,%s,%s::jsonb)",
+                                  (board,ITEM,epoch,UUID(int=n),base,sub,json.dumps(command))).fetchone()
+            def mixed_payload(board="unsupported"):
+                return db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(board,ITEM)).fetchone()
+            child={"kind":"addChild","title":"Nested work","parentId":"leaf"}
+            assert advanced(70,8,"child",child)==("applied",9)
+            assert advanced(70,8,"child",child)==("replayed",9)
+            rev,p=mixed_payload()
+            assert rev==9 and p["subtasks"][1]["done"] is False and p["subtasks"][2]["parentId"]=="leaf"
+            assert advanced(81,9,"leaf",{"kind":"done","value":True})==("blocked",9)
+            assert advanced(71,9,"child",{"kind":"reparent","parentId":None})==("applied",10)
+            assert advanced(72,10,"child",{"kind":"reparent","parentId":"leaf"})==("applied",11)
+            assert advanced(82,11,"leaf",{"kind":"reparent","parentId":"child"})==("blocked",11)
+            assert advanced(73,11,"child",{"kind":"archive"})==("applied",12)
+            assert mixed_payload()[1]["subtasks"][2]["archived"] is True
+            assert advanced(74,12,"child",{"kind":"restore"})==("applied",13)
+            assert mixed_payload()[1]["subtasks"][2]["archived"] is False
+            assert advanced(75,13,"child",{"kind":"done","value":True})==("applied",14)
+            assert advanced(76,14,"leaf",{"kind":"done","value":True})==("applied",15)
+            assert advanced(77,15,None,{"kind":"repeat","value":True})==("applied",16)
+            assert advanced(78,16,None,{"kind":"weeklySchedule","value":True})==("applied",17)
+            assert advanced(83,17,None,{"kind":"scheduledRun"})==("blocked",17)
+            assert advanced(84,17,None,{"kind":"nextRun"},epoch=UUID(int=999))==("refused",None)
+            assert advanced(79,17,None,{"kind":"nextRun"})==("applied",18)
+            assert advanced(79,17,None,{"kind":"nextRun"})==("replayed",18)
+            assert advanced(85,17,None,{"kind":"nextRun"})==("conflict",18)
+            rev,repeated=mixed_payload()
+            assert rev==18 and repeated["subtasks"][0]==new
+            assert all(not t["done"] for t in repeated["subtasks"][1:])
+            assert repeated["checklistRuns"][0]["completedTasks"]==[{"id":"child","text":"Nested work"}]
+            assert repeated["checklistRuns"][0]["revision"]==17
+            assert repeated["notes"]=="keep" and repeated["extension"]==original["extension"]
+            assert advanced(80,18,None,{"kind":"repeat","value":False})==("applied",19)
+            rev,final=mixed_payload()
+            assert rev==19 and "nextWeeklyRun" not in final and final["repeatChecklist"] is False
+            assert final["checklistRuns"]==repeated["checklistRuns"]
+            assert final["subtasks"]==repeated["subtasks"]
+            assert db.execute("select * from public.wf_rev_read_mixed('unsupported')").fetchall()==[
+                (UUID(FIRST),"unsupported",EPOCH,ITEM,card["name"],19,final),unchanged_second]
+            assert db.execute("select revision from public.wf_rev_read_lifecycle('unsupported')").fetchone()==(19,)
+            assert db.execute("select * from public.wf_rev_change_lifecycle('unsupported',%s,%s,19,%s::jsonb)",
+                              (EPOCH,UUID(int=86),json.dumps({"kind":"close_board"}))).fetchone()==("blocked",19)
+            assert retained()==mixed_before
+            # Due weekly run: exact original scheduled identity, history
+            # retained, next JST boundary advanced, no repeated rollover.
+            assert db.execute("select * from public.wf_rev_read_scope('mixed-due')").fetchone()==(UUID(FIRST),"mixed-due",EPOCH,1,"mixed")
+            due_inv=db.execute("select * from public.weekly_focus_inventory where board_id='mixed-due'").fetchall()
+            due_meta=db.execute("select * from public.weekly_focus_entries where board_id='mixed-due' and item_key='__board'").fetchall()
+            assert advanced(90,1,None,{"kind":"scheduledRun"},board="mixed-due")==("applied",2)
+            assert advanced(90,1,None,{"kind":"scheduledRun"},board="mixed-due")==("replayed",2)
+            assert advanced(91,1,None,{"kind":"scheduledRun"},board="mixed-due")==("conflict",2)
+            rev,due=mixed_payload("mixed-due")
+            assert rev==2 and due["checklistRuns"][:1]==due_history and len(due["checklistRuns"])==2
+            assert due["checklistRuns"][1]["scheduledFor"]==1 and due["checklistRuns"][1]["completedTasks"]==[{"id":"leaf","text":"Read"}]
+            assert due["nextWeeklyRun"]>due["checklistRuns"][1]["closedAt"]
+            assert due["subtasks"][0]["done"] is False
+            assert db.execute("select * from public.weekly_focus_inventory where board_id='mixed-due'").fetchall()==due_inv
+            assert db.execute("select * from public.weekly_focus_entries where board_id='mixed-due' and item_key='__board'").fetchall()==due_meta
+            print("PASS A2C mixed advanced: nested completion guard, archive/restore, cycle refusal, recurring run history, due weekly replay, unchanged sibling and ancillary rows")
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
             denied(db,"insert into public.weekly_focus_groups values(%s,%s,'new')",(FIRST,BOARD))
@@ -447,6 +520,8 @@ def check_hosted_candidate(admin,connect,pwd):
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
+            assert db.execute("select * from public.wf_rev_edit_advanced('unsupported',%s,%s,%s,19,'leaf',%s::jsonb)",
+                              (ITEM,EPOCH,UUID(int=92),json.dumps({"kind":"archive"}))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_edit_task('unsupported',%s,%s,%s,8,'leaf',%s::jsonb)",
                               (ITEM,EPOCH,UUID(int=61),json.dumps({"kind":"edit","fields":{"t":"foreign"}}))).fetchone()==("refused",None)
             assert not db.execute("select * from public.wf_rev_read_mixed('unsupported')").fetchall()
@@ -465,7 +540,7 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(12,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(24,)
     print("PASS A2C authoritative scope disposition: owner-isolated legacy/revision/held, incomplete enrollment and retained private evidence holds")
     check_ordinary_lifecycle(admin,connect)
     try:
