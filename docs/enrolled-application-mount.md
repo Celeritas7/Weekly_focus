@@ -74,3 +74,36 @@ offline continuation and retirement is still required before any rollout.
 Do not flip the switch. Mixed boards remain held for the full view; the
 narrow completion correction does not change that. No live SQL, production
 activation, new service or permission change is authorized.
+
+
+## A2C — Selected-board application dispatch
+
+The existing release-owned switch still remains false. In the candidate
+branch, actual application startup and board switching use the authenticated
+scope disposition before selecting either editing path. A verified ordinary
+board enters the existing inventory, entry, group and outbox synchronization
+path; an admitted revision board enters the existing mounted writer. Discovery
+of legacy board names is a pinned, read-only inventory query; each chosen
+name is independently classified. The shared external data client remains
+Auth-only while this release candidate is enabled.
+
+Legacy requests and confirmations are bound to the selected owner, board,
+token and route permit. Going offline pauses network operations; an already
+verified ordinary scope can retain its local edits during the same running
+session. Reconnect needs a new explicit disposition. Unknown, unavailable or
+held access does not start a writer. An ordinary view which loses access
+is held without discarding its original local queues, rather than being
+converted automatically into a revision view. Account and board transitions
+invalidate old permits. Ordinary pending storage is retained on candidate
+sign-out. The synthetic browser fixture exercises the real selected-board
+dispatch, with enrolled RPCs backed by disposable PostgreSQL and ordinary
+board reads simulated through the existing query interface.
+
+**Remaining limitations:** cold offline ordinary-board reopening with the
+candidate enabled, separate account-wide Code and fixed-board Command Centre
+transport admission, ordinary board creation/deletion in the enabled
+candidate, full mixed-board ancillary editing, recovery/retirement and hosted
+qualification remain unresolved. The disabled production path is unchanged
+in authorization policy. This is not a reason to enable the release switch,
+enroll any scope or change hosted permissions. No new hosting service or
+live SQL execution is authorized.

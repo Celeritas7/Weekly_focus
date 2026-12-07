@@ -70,12 +70,43 @@ def check_mounted_revision(connect,browser):
             for(const f of [...listeners])f(event,session());
           };
           window.fixtureLegacyCalls=0;
+          window.fixtureLegacyWrites=0;
+          // Synthetic ordinary board served through the existing PostgREST
+          // query interface; revision RPCs still use disposable PostgreSQL.
+          function legacyQuery(table){
+            let fields="",filters={},auth="",method="select",single=false;
+            const q={
+              select(v){fields=v;return q;},eq(k,v){filters[k]=v;return q;},
+              match(v){Object.assign(filters,v);return q;},order(){return q;},range(){return q;},
+              limit(){return q;},maybeSingle(){single=true;return q;},
+              setHeader(k,v){if(k==="Authorization")auth=v;return q;},
+              upsert(){method="write";return q;},update(){method="write";return q;},delete(){method="write";return q;},
+              then(resolve,reject){return Promise.resolve().then(()=>{
+                if(table==="weekly_focus_inventory"&&fields==="board_id"){
+                  if(auth!=="Bearer "+session()?.access_token||filters.user_id!==owner)throw Error("Unpinned board list");
+                  return {data:owner===a?[{board_id:"ordinary-board"},{board_id:board}]:[],error:null};
+                }
+                window.fixtureLegacyCalls++;
+                if(method!=="select"){window.fixtureLegacyWrites++;return {data:null,error:{message:"Synthetic legacy write held"}};}
+                if(table==="akatsuki_vocab")return {data:[],count:0,error:null};
+                if(auth!=="Bearer "+session()?.access_token||filters.user_id!==owner||filters.board_id!=="ordinary-board"||owner!==a)
+                  throw Error("Legacy query outside verified fixture scope");
+                const stamp="2026-11-30T00:00:00Z",key="app:ordinary";
+                let rows=[];
+                if(table==="weekly_focus_inventory")rows=[{apps:[{id:key,name:"Ordinary project",group:"General"}],study:[],office:[],updated_at:stamp}];
+                if(table==="weekly_focus_entries")rows=[{user_id:owner,board_id:"ordinary-board",item_key:key,
+                  payload:{active:true,notes:"Ordinary retained notes",subtasks:[{id:"ordinary-root",t:"Ordinary task",done:false,u:1}]},updated_at:stamp}];
+                if(filters.item_key)rows=rows.filter(x=>x.item_key===filters.item_key);
+                return {data:single?(rows[0]||null):rows,count:rows.length,error:null};
+              }).then(resolve,reject);}
+            };return q;
+          }
           const client={auth:{
             onAuthStateChange(fn){listeners.push(fn);queueMicrotask(()=>fn("INITIAL_SESSION",session()));return {data:{subscription:{unsubscribe(){listeners=listeners.filter(x=>x!==fn);}}}};},
             async getSession(){return {data:{session:session()}};},
             async refreshSession(){return {data:{session:session()}};},
             async signOut(){window.fixtureAuth(null,"SIGNED_OUT");return {error:null};}
-          },from(){window.fixtureLegacyCalls++;throw Error("Legacy table access prohibited");},
+          },from(table){return legacyQuery(table);},
           rpc(name,args){return {setHeader(k,v){if(k!=="Authorization")throw Error("Missing pinned token");
             return window.fixtureMountRpc(name,args,v);}};}};
           window.supabase={createClient:()=>client};
@@ -112,9 +143,9 @@ def check_mounted_revision(connect,browser):
                     return {"data":[{"board_id":x[0]} for x in db.execute("select * from wf_activation.list_mount_boards()")],"error":None}
                 board=args["p_board"]
                 if name=="read_scope":
-                    # Existing mount fixture serves only explicit registered
-                    # bindings. The actual hosted candidate's legacy/held
-                    # branches are exercised in hosted_candidate.py.
+                    if owner==FIRST and board=="ordinary-board":
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=None,protocol=1,
+                                             mode="held" if (owner,board) in held_scopes else "legacy")],"error":None}
                     rows=db.execute("select * from wf_activation.read_mount(%s)",(board,)).fetchall()
                     return {"data":[dict(owner_id=str(o),board_id=b,epoch=str(e),protocol=p,
                                          mode="held" if (str(o),b) in held_scopes else "revision") for o,b,e,p in rows],"error":None}
@@ -268,10 +299,34 @@ def check_mounted_revision(connect,browser):
         assert len(writes())==before and read_key(pc,legacy_key)==changed
         assert pc.evaluate("window.fixtureLegacyCalls")==0
         assert pc.evaluate("typeof window.__wfSb.from")== "undefined"
+        # The board picker combines enrolled and ordinary names. Only an
+        # explicit ordinary-board admission opens the existing legacy view.
+        select_board(pc,"ordinary-board")
+        expect(pc.locator("#revisionMountHost")).to_have_count(0)
+        expect(pc.locator("#appsActive")).to_contain_text("Ordinary project")
+        assert pc.evaluate("window.fixtureLegacyCalls")>0
+        assert pc.evaluate("typeof window.__wfSb.from")=="undefined"
+        # Fresh ordinary admission failed after reconnect: keep the local
+        # view inert and never start the protected writer or flush drafts.
+        desktop.set_offline(True)
+        held_scopes.add((FIRST,"ordinary-board"))
+        before_writes=pc.evaluate("window.fixtureLegacyWrites")
+        before_revision=len(writes())
+        desktop.set_offline(False)
+        expect(pc.locator("#revisionMountHost")).to_contain_text("held")
+        assert pc.evaluate("document.querySelector('main.app').inert")
+        assert pc.evaluate("window.fixtureLegacyWrites")==before_writes and len(writes())==before_revision
+        held_scopes.clear()
+        # A held response leaves protection evidence: no automatic legacy
+        # recovery even if a subsequent response says ordinary again.
+        click(pc,"Retry enrollment")
+        expect(pc.locator("#revisionMountHost")).to_contain_text("held")
+        select_board(pc,BOARD);status(pc,"Synced · board revision 10")
+        assert read_key(pc,legacy_key)==changed and read_key(pc,prior_key)==prior
         pc.evaluate("fixtureAuth(null,'SIGNED_OUT')")
         expect(pc.locator("#revisionMountHost")).to_have_count(0)
         assert read_key(pc,legacy_key)==changed and read_key(pc,prior_key)==prior
         assert read_key(pc,other_key)=='{"private":"Owner B evidence"}'
-        print("PASS actual mounted Auth: legacy evidence retention, scoped admission, combined flat/nested/lifecycle/run and hub dispatch, offline conflict/reload, board switch, token/account retirement, disabled browser CC")
+        print("PASS actual mounted Auth: protected/ordinary scope routing, retained evidence, flat/nested/lifecycle/run and hub dispatch, offline conflict/reload, board switch, token/account retirement, held reconnect, disabled browser CC")
     finally:
         desktop.close();mobile.close()
