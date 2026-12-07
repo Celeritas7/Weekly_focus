@@ -90,7 +90,7 @@
   function paintScopeHold(held) {
     var main=document.querySelector("main.app");
     if(main)main.inert=held;
-    if(held){tpClose();closeBuildSheet();closeAdd();closePicker();closeReminderEditor();
+    if(held){if(typeof tpClose==='function')tpClose();closeBuildSheet();closeAdd();closePicker();closeReminderEditor();
       if(typeof closeTaskDiagram==="function")closeTaskDiagram(false);
       document.querySelectorAll(".modal-bg.open:not(#cloudModal)").forEach(function(el){el.classList.remove("open");});
     }
@@ -4182,9 +4182,8 @@
         if(event==="SIGNED_OUT")scopeSignedOut=true;
         else if(uidNow)scopeSignedOut=false;
       }
-      if(TP && !TP.ctx.current())tpClose();
       session = sess || null;
-      if(TP && !TP.ctx.current())tpClose();
+      if(typeof tpCloseIfStale==='function')tpCloseIfStale();
       if(reminderAccount&&!reminderAccountCurrent(reminderAccount))stopReminderAccount();
       if (event === "SIGNED_OUT" || (uidNow && lastUid && uidNow !== lastUid)) { resetBoardState(); ENTER = true; renderAll(); }   // v100
       if (uidNow) { lastUid = uidNow; try { localStorage.setItem("wf2_last_uid", uidNow); } catch (e) {} }
@@ -4200,7 +4199,7 @@
     return sb;
   }
   function dropClient() {
-    tpClose();
+    if(typeof tpClose==='function')tpClose();
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();legacyView=false;paintScopeHold(false);}
     stopReminderAccount();reminderLogoutFence=null;++reminderAuthRevision;
     akReset();
@@ -6272,7 +6271,7 @@
     }
     var gone=(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)?[]:[obKey(),heldKey(),cacheKey(),fgScopeKey(),weekRowsKey(),weekDraftSelectionKey(),taskConfirmedKey(),boardConfirmedKey()];
     var closing={client:client,owner:owner,pending:true,confirmed:false,revision:++reminderAuthRevision,signedOutRevision:null};
-    reminderLogoutFence=closing;stopReminderAccount();
+    reminderLogoutFence=closing;stopReminderAccount();if(typeof tpClose==='function')tpClose();
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();paintScopeHold(true);}
     try {
       if(client){var result=await client.auth.signOut();if(result&&result.error)throw result.error;}
@@ -6575,7 +6574,7 @@
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();legacyView=false;paintScopeHold(false);}
-    boardScope++;tpClose();closeReminderEditor();resetReminderStatuses();flushing = false; boardWriteFlight=null;
+    boardScope++;if(typeof tpClose==='function')tpClose();closeReminderEditor();resetReminderStatuses();flushing = false; boardWriteFlight=null;
     fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false; if (typeof weekResetSync === "function") weekResetSync();
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
@@ -8194,10 +8193,12 @@
     var modal = $("tapalModal");
     if (modal) { modal.classList.remove("open"); modal.replaceChildren(); modal.onclick = null; modal.onchange = null; }
   }
+  function tpCloseIfStale(){if((TP&&!TP.ctx.current())||(TP_LOAD&&!TP_LOAD.current()))tpClose();}
   function tpReady() {
     return navigator.onLine && syncReady() && legacyNetworkReady() && boardPulled && !STALE && !recMigrating &&
       !Object.keys(outbox).some(function(k){return k === "entry:" + BOARD_ITEM || k.indexOf("__v:") >= 0;}) &&
-      !Object.keys(HELD.dk || {}).some(function(k){return k === "cvault" || k === "vord";});
+      !Object.keys(HELD.dk || {}).some(function(k){return ['cvault','vord','cchat','cord'].includes(k);}) &&
+      ['vord','cord'].every(function(k){var list=k==='vord'?vaultArr():chatsArr();return !Array.isArray(meta[k])||meta[k].every(function(id){return list.some(function(rec){return String(rec.id)===String(id);});});});
   }
   function tpMatches(module, source) {
     return module.findTapalMatches(source, vaultArr(), Object.keys(TRASH).filter(function(k){return k.indexOf("__v:") === 0;})
@@ -8266,7 +8267,7 @@
       var el=card.querySelector('[data-tpk="'+fd.k+'"]');
       if(!el){valid=false;return;}
       var original=String(o.f[fd.k] == null ? "" : o.f[fd.k]);
-      if(o.ex && el.value===original)return; // preserve even an older noncanonical value
+      if(o.ex && el.value===original && String(o.ex.f[fd.k] == null ? '' : o.ex.f[fd.k])===original)return; // preserve unchanged older values
       var v=vNorm(fd,el.value).trim();
       if((fd.k==="pin"&&v&&!/^\d{6}$/.test(v))||(fd.k==="postal_code"&&v&&!/^\d{3}-\d{4}$/.test(v)))valid=false;
       if(v || o.ex) f[fd.k]=v;
