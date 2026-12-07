@@ -6574,7 +6574,7 @@
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();legacyView=false;paintScopeHold(false);}
-    boardScope++;if(typeof tpClose==='function')tpClose();closeReminderEditor();resetReminderStatuses();flushing = false; boardWriteFlight=null;
+    boardScope++;closeReminderEditor();if(typeof tpClose==='function')tpClose();resetReminderStatuses();flushing = false; boardWriteFlight=null;
     fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false; if (typeof weekResetSync === "function") weekResetSync();
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
@@ -8196,8 +8196,8 @@
   function tpCloseIfStale(){if((TP&&!TP.ctx.current())||(TP_LOAD&&!TP_LOAD.current()))tpClose();}
   function tpReady() {
     return navigator.onLine && syncReady() && legacyNetworkReady() && boardPulled && !STALE && !recMigrating &&
-      !Object.keys(outbox).some(function(k){return k === "entry:" + BOARD_ITEM || k.indexOf("__v:") >= 0;}) &&
-      !Object.keys(HELD.dk || {}).some(function(k){return ['cvault','vord','cchat','cord'].includes(k);}) &&
+      !Object.keys(outbox).some(function(k){return k === "entry:" + BOARD_ITEM || k.indexOf("__v:") >= 0 || k.indexOf("__c:") >= 0;}) &&
+      !Object.keys(HELD.dk || {}).some(function(k){return ['cvault','vord','cchats','cord'].includes(k);}) &&
       ['vord','cord'].every(function(k){var list=k==='vord'?vaultArr():chatsArr();return !Array.isArray(meta[k])||meta[k].every(function(id){return list.some(function(rec){return String(rec.id)===String(id);});});});
   }
   function tpMatches(module, source) {
