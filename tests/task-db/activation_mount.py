@@ -204,7 +204,7 @@ def check_mounted_revision(connect,browser):
                     cast="" if name=="complete" else "::jsonb"
                     status,version=db.execute(f"select * from wf_activation.{name}(%s,%s,%s,%s,%s,%s,%s{cast})",
                         (board,args["p_item"],args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],tail)).fetchone()
-                if board==MIXED and name=="edit_task" and args["p_change"]["kind"] in mixed_drop_reply:
+                if board==MIXED and name in ("edit_task","edit_advanced") and args["p_change"]["kind"] in mixed_drop_reply:
                     assert status=="applied"
                     mixed_drop_reply.remove(args["p_change"]["kind"])
                     # Return normally to commit the transaction while losing
@@ -550,11 +550,81 @@ def check_mounted_revision(connect,browser):
         assert saved()==old_revision and removed[1]["notes"]=="Retain notes: Mixed project"
         assert len(writes())==before_mixed+10
         assert all(c[1] in ("complete","edit_task") and c[2]["p_board"]==MIXED for c in writes()[before_mixed:])
+        # The same real mixed pane now supports typed advanced commands,
+        # not an ordinary board/lifecycle writer. Exercise lost receipts
+        # after a structural edit and after a completed recurring run.
+        before_advanced=len(writes())
+        mixed_drop_reply.add("addChild")
+        pc.once("dialog",lambda d:d.accept("Nested mixed task"))
+        click(pc,"Add subtask: Root task")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        nested=saved(board=MIXED)
+        child_id=nested[1]["subtasks"][-1]["id"]
+        assert nested[1]["subtasks"][-1]["parentId"]=="root"
+        assert nested[1]["subtasks"][0]==removed[1]["subtasks"][0]
+        child_op=writes()[-1]
+        assert child_op[1]=="edit_advanced" and child_op[2]["p_change"]["kind"]=="addChild"
+        assert len(json.loads(read_key(pc,mixed_key))["operations"])==1
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert writes()[-1]==child_op and saved(board=MIXED)==nested
+        pane=pc.locator("#mixed-completion-projects")
+        expect(pane.get_by_role("button",name="Complete: Root task",exact=True)).to_be_disabled()
+        expect(pane.get_by_role("button",name="Remove: Root task",exact=True)).to_be_disabled()
+        # Move to top level and back via the eligible-parent picker.
+        pane.get_by_label("New parent for Nested mixed task",exact=True).select_option(value="")
+        click(pc,"Move under: Nested mixed task")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert saved(board=MIXED)[1]["subtasks"][-1].get("parentId") is None
+        pane.get_by_label("New parent for Nested mixed task",exact=True).select_option(value="root")
+        click(pc,"Move under: Nested mixed task")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert saved(board=MIXED)[1]["subtasks"][-1]["parentId"]=="root"
+        expect(pane.get_by_role("button",name="Complete: Root task",exact=True)).to_be_disabled()
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Archive: Nested mixed task")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert saved(board=MIXED)[1]["subtasks"][-1]["archived"] is True
+        click(pc,"Restore: Nested mixed task")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert saved(board=MIXED)[1]["subtasks"][-1]["archived"] is False
+        click(pc,"Complete: Nested mixed task")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Complete: Root task")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Enable repeat: Mixed project")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Enable weekly schedule: Mixed project")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(pane.get_by_role("button",name="Run due weekly checklist: Mixed project",exact=True)).to_be_disabled()
+        mixed_drop_reply.add("nextRun")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Start next run: Mixed project")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        run=saved(board=MIXED)
+        assert len(run[1]["checklistRuns"])==1
+        assert run[1]["checklistRuns"][0]["completedTasks"]==[dict(id=child_id,text="Nested mixed task")]
+        assert run[1]["subtasks"][0]==removed[1]["subtasks"][0]
+        assert all(not t["done"] for t in run[1]["subtasks"][1:])
+        run_op=writes()[-1]
+        assert run_op[1]=="edit_advanced" and run_op[2]["p_change"]["kind"]=="nextRun"
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert writes()[-1]==run_op and saved(board=MIXED)==run
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Disable repeat: Mixed project")
+        status(pc,"Mixed checklist ready · other records retained")
+        final=saved(board=MIXED)
+        assert final[1]["checklistRuns"]==run[1]["checklistRuns"] and "nextWeeklyRun" not in final[1]
+        assert final[1]["notes"]=="Retain notes: Mixed project" and saved()==old_revision
+        assert len(writes())==before_advanced+13
+        assert all(c[1]=="edit_advanced" and c[2]["p_board"]==MIXED for c in writes()[before_advanced:])
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
         expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Complete: Root task")).to_be_disabled()
-        assert len(writes())==before_mixed+10
+        assert len(writes())==before_advanced+13
         held_scopes.discard((FIRST,MIXED))
         select_board(pc,BOARD);status(pc,"Synced · board revision 10")
         assert saved()==old_revision
