@@ -325,8 +325,21 @@ export function mixedDispatchEligible(row,base,intent,engine){
 // Narrow name-only metadata commands use the same single-operation queue,
 // but the shared board revision rather than any individual checklist base.
 const ANCILLARY="__ancillary";
+// Only plain HTTP(S) links are created here. Attached chat/Code records
+// and the original link's other fields are never rewritten.
+const safeGoalUrl=url=>typeof url==="string"&&url.length<=2048&&
+  /^https?:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?(?:[/?#][^\s\u0000-\u001f\u007f-\u009f]*)?$/.test(url)&&!url.includes("\\");
 export function validAncillaryChange(change){
   if(!object(change)||!text(change.id))return false;
+  const keys=Object.keys(change).sort().join(",");
+  if(change.kind==="set_lead")return keys==="id,item,kind"&&
+    (change.item===null||item(change.item)&&change.item!=="app:cost-requests");
+  if(change.kind==="set_group_archived")return keys==="id,kind,on"&&typeof change.on==="boolean";
+  if(change.kind==="add_goal_link")return keys==="id,kind,link,name,url"&&
+    typeof change.link==="string"&&change.link.startsWith("gl_")&&uuid(change.link.slice(3))&&safeGoalUrl(change.url)&&
+    typeof change.name==="string"&&change.name===change.name.trim()&&change.name.length>0&&
+    Array.from(change.name).length<=120&&!/[\u0000-\u001f\u007f-\u009f]/.test(change.name);
+  if(change.kind==="set_link_off")return keys==="id,kind,link,off"&&text(change.link)&&typeof change.off==="boolean";
   if(["set_goal","set_group"].includes(change.kind))
     return Object.keys(change).sort().join(",")==="id,item,kind,on"&&item(change.item)&&
       change.item!=="app:cost-requests"&&typeof change.on==="boolean";
@@ -342,11 +355,19 @@ export function validateAncillaryRows(rows,{owner,board,epoch}){
   const list=items=>Array.isArray(items)&&items.every(x=>object(x)&&Object.keys(x).sort().join(",")==="id,name"&&text(x.id)&&text(x.name))&&
     new Set(items.map(x=>x.id)).size===items.length;
   const ids=values=>Array.isArray(values)&&values.every(text)&&new Set(values).size===values.length;
+  const links=values=>Array.isArray(values)&&values.every(l=>object(l)&&Object.keys(l).sort().join(",")==="id,kind,linked,off,title,url"&&
+    text(l.id)&&text(l.title)&&safeGoalUrl(l.url)&&["web","chat","code"].includes(l.kind)&&typeof l.off==="boolean"&&typeof l.linked==="boolean")&&
+    new Set(values.map(l=>l.id)).size===values.length;
   if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||
      !version(row.revision)||row.revision<1||!object(row.payload)||
-     Object.keys(row.payload).sort().join(",")!=="assignments,goals,groups,liveGroups"||
+     Object.keys(row.payload).sort().join(",")!=="archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,restoreReady"||
      !(row.payload.goals===null||list(row.payload.goals))||!list(row.payload.groups)||
      !ids(row.payload.liveGroups)||row.payload.liveGroups.some(id=>!row.payload.groups.some(g=>g.id===id))||
+     !ids(row.payload.archiveReady)||row.payload.archiveReady.some(id=>!row.payload.liveGroups.includes(id))||
+     !ids(row.payload.restoreReady)||row.payload.restoreReady.some(id=>row.payload.liveGroups.includes(id)||!row.payload.groups.some(g=>g.id===id))||
+     !(row.payload.leads===null||object(row.payload.leads)&&Object.entries(row.payload.leads).every(([k,v])=>text(k)&&text(v)))||
+     !Array.isArray(row.payload.goalDetails)||row.payload.goalDetails.some(g=>!object(g)||Object.keys(g).sort().join(",")!=="id,links"||!text(g.id)||!(g.links===null||links(g.links)))||
+     canonical(row.payload.goalDetails.map(g=>g.id))!==canonical((row.payload.goals||[]).map(g=>g.id))||
      !Array.isArray(row.payload.assignments)||row.payload.assignments.some(a=>!object(a)||
        Object.keys(a).sort().join(",")!=="goals,groups,item,leadGoals"||!item(a.item)||a.item==="app:cost-requests"||
        !(a.goals===null||ids(a.goals))||!ids(a.groups)||!(a.leadGoals===null||ids(a.leadGoals)))||
@@ -356,7 +377,22 @@ export function validateAncillaryRows(rows,{owner,board,epoch}){
 }
 export function eligibleAncillaryChange(row,change){
   if(!validAncillaryChange(change)||!row||row.revision>=Number.MAX_SAFE_INTEGER)return false;
-  const goal=change.kind.endsWith("_goal"),p=row.payload;
+  const p=row.payload;
+  if(change.kind==="set_group_archived")
+    return (change.on?p?.archiveReady:p?.restoreReady)?.includes(change.id)===true;
+  if(change.kind==="set_lead"){
+    if(!Array.isArray(p?.goals)||!p.goals.some(g=>g.id===change.id)||!object(p.leads))return false;
+    const previous=Object.hasOwn(p.leads,change.id)?p.leads[change.id]:null;
+    if(previous===change.item)return false;
+    return change.item===null||p.assignments.some(a=>a.item===change.item&&Array.isArray(a.goals)&&a.goals.includes(change.id));
+  }
+  if(["add_goal_link","set_link_off"].includes(change.kind)){
+    const list=p?.goalDetails?.find(g=>g.id===change.id)?.links;
+    if(!Array.isArray(list))return false;
+    return change.kind==="add_goal_link"?!list.some(l=>l.id===change.link||l.url===change.url):
+      list.some(l=>l.id===change.link&&l.off!==change.off);
+  }
+  const goal=change.kind.endsWith("_goal");
   const list=goal?p?.goals:p?.groups;
   if(!Array.isArray(list))return false;
   if(change.kind.startsWith("set_")){
@@ -401,10 +437,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // Earlier dormant candidates retained the name-only projection. At
     // the same revision accept expansion only if both original lists match.
     // Preserve that original snapshot until a newer observed revision.
-    const oldNamesOnly=old&&object(old.payload)&&Object.keys(old.payload).sort().join(",")==="goals,groups"&&
-      canonical(old.payload)===canonical({goals:observed.payload.goals,groups:observed.payload.groups});
+    const keys=old&&object(old.payload)?Object.keys(old.payload).sort().join(","):"";
+    const oldProjection=old&&["goals,groups","assignments,goals,groups,liveGroups"].includes(keys)&&
+      canonical(old.payload)===canonical(Object.fromEntries(Object.keys(old.payload).map(k=>[k,observed.payload[k]])));
     if(old&&(old.revision>observed.revision||old.revision===observed.revision&&
-       !oldNamesOnly&&canonical(old.payload)!==canonical(observed.payload)))
+       !oldProjection&&canonical(old.payload)!==canonical(observed.payload)))
       throw Error("Ancillary observation differs; retained work kept");
     await queue.observe(ANCILLARY,observed.revision,observed.payload);guard();
     ancillary=observed;return observed;
@@ -497,7 +534,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   host.replaceChildren();
   add("b","Mixed board · checklist editing");
   const status=add("output","Verifying mixed-board access…","revision-mount-status");status.setAttribute("aria-live","polite");
-  add("p","Checklist and goal/group management. Other records are retained.");
+  add("p","Checklist and goal/group management. Links, memberships and original records are retained.");
   const sync=add("button","Sync checklists"),review=add("button","Review retained legacy evidence"),
     keep=add("button","Keep saved task");
   const evidence=add("details","","revision-handoff-evidence");
@@ -576,6 +613,59 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
               submitAncillary(row,change);
             }
           });
+          if(label==="group"){
+            const on=row.payload.liveGroups.includes(record.id),change={kind:"set_group_archived",id:record.id,on};
+            const button=taskControl(metadata,(on?"Archive group: ":"Restore group: ")+record.name,
+              ready()&&eligibleAncillaryChange(row,change),()=>{
+                if(!on||confirm("Archive this group without hiding any member project?"))submitAncillary(row,change);
+              });
+            if(!eligibleAncillaryChange(row,change))button.title="Held: a member would be hidden or its mapping needs review.";
+          }else{
+            const details=document.createElement("details"),summary=document.createElement("summary");
+            summary.textContent="Links and lead for "+record.name;details.append(summary);
+            const lead=row.payload.leads&&Object.hasOwn(row.payload.leads,record.id)?row.payload.leads[record.id]:null;
+            const leadLabel=document.createElement("p");
+            leadLabel.textContent=row.payload.leads===null?"Lead metadata needs review":
+              "Lead: "+(lead?(rows.find(x=>x.item===lead)?.name||lead):"Not assigned");
+            details.append(leadLabel);
+            const clear={kind:"set_lead",id:record.id,item:null};
+            taskControl(details,"Clear lead: "+record.name,ready()&&eligibleAncillaryChange(row,clear),()=>{
+              if(confirm("Clear only this lead assignment? Goal membership remains."))submitAncillary(row,clear);
+            });
+            for(const assignment of row.payload.assignments){
+              if(!Array.isArray(assignment.goals)||!assignment.goals.includes(record.id)||assignment.item===lead)continue;
+              const change={kind:"set_lead",id:record.id,item:assignment.item};
+              taskControl(details,"Set lead: "+record.name+" · "+(rows.find(x=>x.item===assignment.item)?.name||assignment.item),
+                ready()&&eligibleAncillaryChange(row,change),()=>{
+                  if(!lead||confirm("Replace this goal's lead project? Memberships remain."))submitAncillary(row,change);
+                });
+            }
+            const links=row.payload.goalDetails.find(g=>g.id===record.id)?.links;
+            if(!Array.isArray(links)){
+              const note=document.createElement("p");note.textContent="Existing goal links need review; link edits held.";details.append(note);
+            }else{
+              taskControl(details,"Add link: "+record.name,ready(),()=>{
+                const url=prompt("HTTP(S) link:")?.trim();
+                if(!url)return;
+                const name=prompt("Link title:",url)?.trim();
+                if(!name)return;
+                const change={kind:"add_goal_link",id:record.id,link:"gl_"+crypto.randomUUID(),name,url};
+                if(!eligibleAncillaryChange(row,change)){alert("Enter a unique HTTP(S) URL and a title of at most 120 characters.");return;}
+                submitAncillary(row,change);
+              });
+              for(const link of links){
+                const line=document.createElement("div"),caption=document.createElement("span");
+                caption.textContent=link.title+" · "+link.kind+(link.off?" · inactive":"");line.append(caption);
+                // Text, not injected HTML or a clickable unverified URL.
+                const address=document.createElement("small");address.textContent=link.url;line.append(address);
+                const change={kind:"set_link_off",id:record.id,link:link.id,off:!link.off};
+                taskControl(line,(link.off?"Activate link: ":"Deactivate link: ")+link.title,
+                  ready()&&eligibleAncillaryChange(row,change),()=>submitAncillary(row,change));
+                details.append(line);
+              }
+            }
+            metadata.append(details);
+          }
         }
       }
     }

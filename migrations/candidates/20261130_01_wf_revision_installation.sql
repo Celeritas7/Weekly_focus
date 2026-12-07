@@ -202,7 +202,7 @@ CREATE POLICY wf_revision_writer_members ON public.weekly_focus_group_apps TO wf
  USING(user_id=wf_revision_private.subject() AND wf_revision_private.enrolled(user_id,board_id))
  WITH CHECK(user_id=wf_revision_private.subject() AND wf_revision_private.enrolled(user_id,board_id));
 GRANT SELECT ON public.weekly_focus_entries,public.weekly_focus_inventory,public.weekly_focus_groups,public.weekly_focus_group_apps TO wf_revision_writer;
-GRANT UPDATE(name,updated_at) ON public.weekly_focus_groups TO wf_revision_writer;
+GRANT UPDATE(name,updated_at,archived_at) ON public.weekly_focus_groups TO wf_revision_writer;
 GRANT INSERT(user_id,board_id,id,name,ord,created_at,updated_at) ON public.weekly_focus_groups TO wf_revision_writer;
 GRANT INSERT(user_id,board_id,item_key,group_id,updated_at),DELETE ON public.weekly_focus_group_apps TO wf_revision_writer;
 GRANT INSERT(user_id,board_id,item_key,payload,updated_at),UPDATE(payload,updated_at,removed) ON public.weekly_focus_entries TO wf_revision_writer;
@@ -299,15 +299,24 @@ BEGIN
           OR NEW.archived_at IS NOT NULL OR NEW.ord<=0 THEN
          RAISE EXCEPTION 'Only new empty group creation is admitted' USING ERRCODE='42501';
        END IF;
-     ELSIF (to_jsonb(NEW)-ARRAY['name','updated_at']) IS DISTINCT FROM (to_jsonb(OLD)-ARRAY['name','updated_at']) THEN
-       RAISE EXCEPTION 'Only protected group renaming is admitted' USING ERRCODE='42501';
+     ELSIF (to_jsonb(NEW)-ARRAY['name','updated_at','archived_at']) IS DISTINCT FROM (to_jsonb(OLD)-ARRAY['name','updated_at','archived_at'])
+       OR (NEW.name IS DISTINCT FROM OLD.name AND NEW.archived_at IS DISTINCT FROM OLD.archived_at)
+       OR (NEW.archived_at IS DISTINCT FROM OLD.archived_at AND
+           (NEW.archived_at IS NOT NULL AND OLD.archived_at IS NOT NULL)) THEN
+       RAISE EXCEPTION 'Only a protected group rename or archive transition is admitted' USING ERRCODE='42501';
      END IF;
    ELSIF TG_TABLE_NAME='weekly_focus_entries' THEN
      IF TG_OP='UPDATE' AND OLD.item_key='__board' AND NEW.item_key='__board' THEN
        old_goals:=coalesce(OLD.payload#>'{meta,goals}','[]'::jsonb);
        new_goals:=NEW.payload#>'{meta,goals}';
-       IF OLD.removed OR NEW.removed OR
-          (NEW.payload #- '{meta,goals}') IS DISTINCT FROM (OLD.payload #- '{meta,goals}')
+       IF OLD.removed OR NEW.removed THEN
+         RAISE EXCEPTION 'Protected board cannot be removed' USING ERRCODE='42501';
+       END IF;
+       IF wf_revision_private.goal_aux_change_ok(OLD.payload,NEW.payload) THEN
+         -- Exact one-link or one-lead transition; no unrelated field change.
+         NULL;
+       ELSE
+       IF (NEW.payload #- '{meta,goals}') IS DISTINCT FROM (OLD.payload #- '{meta,goals}')
           OR jsonb_typeof(old_goals) IS DISTINCT FROM 'array'
           OR jsonb_typeof(new_goals) IS DISTINCT FROM 'array' THEN
          RAISE EXCEPTION 'Protected board metadata outside goal list' USING ERRCODE='42501';
@@ -329,6 +338,7 @@ BEGIN
                 JOIN jsonb_array_elements(new_goals) WITH ORDINALITY b(g,ord) USING(ord)
               WHERE a.g IS DISTINCT FROM b.g)<>1 THEN
          RAISE EXCEPTION 'Goal identity, order and other fields must remain unchanged' USING ERRCODE='42501';
+       END IF;
        END IF;
      ELSIF NEW.item_key !~ '^(app|study|office):.+' OR (TG_OP='UPDATE' AND OLD.item_key IS DISTINCT FROM NEW.item_key) THEN
        RAISE EXCEPTION 'Protected item identity cannot change' USING ERRCODE='42501';
@@ -1219,6 +1229,109 @@ END $$;
 REVOKE ALL ON FUNCTION wf_revision_private.association_ids(jsonb) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION wf_revision_private.association_ids(jsonb) TO wf_revision_writer;
 
+-- Goal link changes never rewrite the source chat/Code record. Project
+-- only safe HTTP(S) links with distinct IDs; keep malformed lists held.
+CREATE FUNCTION wf_revision_private.safe_goal_url(p_url text) RETURNS boolean
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(length(p_url) BETWEEN 1 AND 2048 AND
+   p_url ~ '^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?([/?#][^[:space:][:cntrl:]]*)?$'
+   AND strpos(p_url,chr(92))=0,false)
+$$;
+CREATE FUNCTION wf_revision_private.goal_links(p_links jsonb) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE result jsonb;
+BEGIN
+ IF p_links IS NULL THEN RETURN '[]'::jsonb; END IF;
+ IF jsonb_typeof(p_links) IS DISTINCT FROM 'array' THEN RETURN NULL; END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(p_links) l WHERE jsonb_typeof(l) IS DISTINCT FROM 'object'
+   OR jsonb_typeof(l->'id') IS DISTINCT FROM 'string' OR nullif(btrim(l->>'id'),'') IS NULL
+   OR jsonb_typeof(l->'url') IS DISTINCT FROM 'string' OR NOT wf_revision_private.safe_goal_url(l->>'url')
+   OR (l ? 't' AND jsonb_typeof(l->'t') IS DISTINCT FROM 'string')
+   OR (l ? 'kind' AND (jsonb_typeof(l->'kind') IS DISTINCT FROM 'string' OR l->>'kind' NOT IN ('web','chat','code')))
+   OR (l ? 'off' AND jsonb_typeof(l->'off') IS DISTINCT FROM 'boolean'))
+   OR EXISTS(SELECT FROM jsonb_array_elements(p_links) l GROUP BY l->>'id' HAVING count(*)<>1) THEN RETURN NULL; END IF;
+ SELECT coalesce(jsonb_agg(jsonb_build_object('id',l->>'id','url',l->>'url',
+   'title',coalesce(nullif(btrim(l->>'t'),''),l->>'url'),'kind',coalesce(l->>'kind','web'),
+   'off',coalesce((l->>'off')::boolean,false),'linked',l ? 'cid') ORDER BY ord),'[]'::jsonb)
+ INTO result FROM jsonb_array_elements(p_links) WITH ORDINALITY AS rows(l,ord);
+ RETURN result;
+END $$;
+CREATE FUNCTION wf_revision_private.goal_leads(p_payload jsonb) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE leads jsonb;
+BEGIN
+ IF jsonb_typeof(p_payload->'meta') IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ leads:=coalesce(p_payload#>'{meta,fgLead}','{}'::jsonb);
+ IF jsonb_typeof(leads) IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ IF EXISTS(SELECT FROM jsonb_each(leads) l WHERE nullif(btrim(l.key),'') IS NULL OR
+   jsonb_typeof(l.value) IS DISTINCT FROM 'string' OR nullif(btrim(l.value#>>'{}'),'') IS NULL) THEN RETURN NULL; END IF;
+ RETURN leads;
+END $$;
+-- Independent fence: exactly one lead key OR one goal's links may change.
+-- Existing link identities/order/extension fields survive append or toggle.
+CREATE FUNCTION wf_revision_private.goal_aux_change_ok(p_old jsonb,p_new jsonb) RETURNS boolean
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE old_leads jsonb; new_leads jsonb; old_goals jsonb; new_goals jsonb; a jsonb; z jsonb;
+ old_links jsonb; new_links jsonb; changed_count integer; pos integer; n integer; tail jsonb;
+BEGIN
+ IF p_old IS NOT DISTINCT FROM p_new THEN RETURN false; END IF;
+ IF (p_old #- '{meta,fgLead}') IS NOT DISTINCT FROM (p_new #- '{meta,fgLead}') THEN
+   old_leads:=wf_revision_private.goal_leads(p_old); new_leads:=wf_revision_private.goal_leads(p_new);
+   IF old_leads IS NULL OR new_leads IS NULL THEN RETURN false; END IF;
+   SELECT count(*) INTO changed_count FROM jsonb_each(old_leads) a FULL JOIN jsonb_each(new_leads) z USING(key)
+     WHERE a.value IS DISTINCT FROM z.value;
+   RETURN changed_count=1;
+ END IF;
+ IF (p_old #- '{meta,goals}') IS DISTINCT FROM (p_new #- '{meta,goals}') THEN RETURN false; END IF;
+ old_goals:=p_old#>'{meta,goals}';new_goals:=p_new#>'{meta,goals}';
+ IF jsonb_typeof(old_goals) IS DISTINCT FROM 'array' OR jsonb_typeof(new_goals) IS DISTINCT FROM 'array'
+   OR jsonb_array_length(old_goals)<>jsonb_array_length(new_goals) THEN RETURN false; END IF;
+ SELECT count(*),min((x.ord-1)::int) INTO changed_count,pos
+   FROM jsonb_array_elements(old_goals) WITH ORDINALITY x(g,ord)
+   JOIN jsonb_array_elements(new_goals) WITH ORDINALITY y(g,ord) USING(ord) WHERE x.g IS DISTINCT FROM y.g;
+ IF changed_count<>1 THEN RETURN false; END IF;
+ a:=old_goals->pos;z:=new_goals->pos;
+ IF (a-'links') IS DISTINCT FROM (z-'links') THEN RETURN false; END IF;
+ old_links:=coalesce(a->'links','[]'::jsonb);new_links:=z->'links';
+ IF wf_revision_private.goal_links(old_links) IS NULL OR new_links IS NULL OR
+    wf_revision_private.goal_links(new_links) IS NULL THEN RETURN false; END IF;
+ n:=jsonb_array_length(old_links);
+ IF jsonb_array_length(new_links)=n+1 THEN
+   tail:=new_links->n;
+   RETURN new_links-n=old_links AND tail-ARRAY['id','kind','t','url']='{}'::jsonb
+     AND tail->>'kind'='web' AND tail->>'id' ~ '^gl_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+     AND jsonb_typeof(tail->'t')='string';
+ END IF;
+ IF jsonb_array_length(new_links)<>n THEN RETURN false; END IF;
+ IF (SELECT jsonb_agg(x-'off' ORDER BY ord) FROM jsonb_array_elements(old_links) WITH ORDINALITY rows(x,ord))
+    IS DISTINCT FROM
+    (SELECT jsonb_agg(x-'off' ORDER BY ord) FROM jsonb_array_elements(new_links) WITH ORDINALITY rows(x,ord)) THEN RETURN false; END IF;
+ SELECT count(*) INTO changed_count FROM jsonb_array_elements(old_links) WITH ORDINALITY x(l,ord)
+   JOIN jsonb_array_elements(new_links) WITH ORDINALITY y(l,ord) USING(ord)
+   WHERE x.l IS DISTINCT FROM y.l;
+ RETURN changed_count=1;
+END $$;
+-- Do not allow archive to hide any member or silently prune the target
+-- order. Restore may reveal an existing project, but only mapped members.
+CREATE FUNCTION wf_revision_private.group_transition_ready(p_owner uuid,p_board text,p_group text,p_archive boolean)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT EXISTS(SELECT FROM public.weekly_focus_groups g WHERE g.user_id=p_owner AND g.board_id=p_board
+   AND g.id=p_group AND (g.archived_at IS NULL)=p_archive)
+ AND NOT EXISTS(SELECT FROM public.weekly_focus_group_apps m WHERE m.user_id=p_owner AND m.board_id=p_board AND m.group_id=p_group
+   AND (NOT EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=p_owner AND e.board_id=p_board
+     AND e.item_key=m.item_key AND NOT e.removed AND wf_revision_private.mixed_completion_ready(p_owner,p_board,m.item_key))
+   OR (p_archive AND NOT EXISTS(SELECT FROM public.weekly_focus_group_apps o JOIN public.weekly_focus_groups g
+       ON (g.user_id,g.board_id,g.id)=(o.user_id,o.board_id,o.group_id)
+       WHERE o.user_id=p_owner AND o.board_id=p_board AND o.item_key=m.item_key
+         AND o.group_id<>p_group AND g.archived_at IS NULL))))
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.safe_goal_url(text),wf_revision_private.goal_links(jsonb),
+ wf_revision_private.goal_leads(jsonb),wf_revision_private.goal_aux_change_ok(jsonb,jsonb),
+ wf_revision_private.group_transition_ready(uuid,text,text,boolean) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.safe_goal_url(text),wf_revision_private.goal_links(jsonb),
+ wf_revision_private.goal_leads(jsonb),wf_revision_private.goal_aux_change_ok(jsonb,jsonb),
+ wf_revision_private.group_transition_ready(uuid,text,text,boolean) TO wf_revision_writer;
+
 CREATE FUNCTION wf_revision_private.read_ancillary(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
@@ -1229,6 +1342,14 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
       FROM public.weekly_focus_groups g WHERE g.user_id=s.owner_id AND g.board_id=s.board_id),'[]'::jsonb),
    'liveGroups',coalesce((SELECT jsonb_agg(g.id ORDER BY g.id) FROM public.weekly_focus_groups g
       WHERE g.user_id=s.owner_id AND g.board_id=s.board_id AND g.archived_at IS NULL),'[]'::jsonb),
+   'goalDetails',coalesce((SELECT jsonb_agg(jsonb_build_object('id',g->>'id','links',wf_revision_private.goal_links(g->'links')) ORDER BY ord)
+      FROM jsonb_array_elements(CASE WHEN wf_revision_private.goal_names(board.payload) IS NOT NULL
+         THEN coalesce(board.payload#>'{meta,goals}','[]'::jsonb) ELSE '[]'::jsonb END) WITH ORDINALITY rows(g,ord)),'[]'::jsonb),
+   'leads',wf_revision_private.goal_leads(board.payload),
+   'archiveReady',coalesce((SELECT jsonb_agg(g.id ORDER BY g.id) FROM public.weekly_focus_groups g
+      WHERE g.user_id=s.owner_id AND g.board_id=s.board_id AND wf_revision_private.group_transition_ready(s.owner_id,s.board_id,g.id,true)),'[]'::jsonb),
+   'restoreReady',coalesce((SELECT jsonb_agg(g.id ORDER BY g.id) FROM public.weekly_focus_groups g
+      WHERE g.user_id=s.owner_id AND g.board_id=s.board_id AND wf_revision_private.group_transition_ready(s.owner_id,s.board_id,g.id,false)),'[]'::jsonb),
    'assignments',coalesce((SELECT jsonb_agg(jsonb_build_object(
       'item',m.item_key,'goals',wf_revision_private.association_ids(m.payload->'goals'),
       'groups',coalesce((SELECT jsonb_agg(a.group_id ORDER BY a.group_id) FROM public.weekly_focus_group_apps a
@@ -1253,12 +1374,13 @@ DECLARE actor uuid:=wf_revision_private.subject(); b wf_revision_private.invento
  new_name text:=p_change->>'name'; target_item text:=p_change->>'item'; on_value boolean;
  names jsonb; pos integer; changed jsonb; actual jsonb; next_version bigint; ord_next bigint;
  board_payload jsonb; ids jsonb; retained jsonb; member public.weekly_focus_group_apps%ROWTYPE;
+ links jsonb; link_rows jsonb; leads jsonb; link_id text:=p_change->>'link'; link_pos integer; link_url text:=p_change->>'url'; archive_at timestamptz;
  intent jsonb:=jsonb_build_array('ancillary-v1',p_base,p_change);
 BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
@@ -1269,6 +1391,20 @@ BEGIN
     OR (kind IN ('set_goal','set_group') AND ((p_change-ARRAY['kind','id','item','on'])<>'{}'::jsonb
        OR jsonb_typeof(p_change->'item') IS DISTINCT FROM 'string'
        OR target_item !~ '^(app|study|office):.+$' OR target_item='app:cost-requests'
+       OR jsonb_typeof(p_change->'on') IS DISTINCT FROM 'boolean'))
+    OR (kind='set_lead' AND ((p_change-ARRAY['kind','id','item'])<>'{}'::jsonb
+       OR NOT (p_change ? 'item') OR (p_change->'item'<>'null'::jsonb AND
+          (jsonb_typeof(p_change->'item') IS DISTINCT FROM 'string' OR target_item !~ '^(app|study|office):.+$' OR target_item='app:cost-requests'))))
+    OR (kind='add_goal_link' AND ((p_change-ARRAY['kind','id','link','name','url'])<>'{}'::jsonb
+       OR jsonb_typeof(p_change->'link') IS DISTINCT FROM 'string'
+       OR link_id !~ '^gl_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+       OR jsonb_typeof(p_change->'url') IS DISTINCT FROM 'string' OR NOT wf_revision_private.safe_goal_url(link_url)
+       OR jsonb_typeof(p_change->'name') IS DISTINCT FROM 'string' OR new_name<>btrim(new_name)
+       OR length(new_name) NOT BETWEEN 1 AND 120 OR new_name ~ '[[:cntrl:]]'))
+    OR (kind='set_link_off' AND ((p_change-ARRAY['kind','id','link','off'])<>'{}'::jsonb
+       OR jsonb_typeof(p_change->'link') IS DISTINCT FROM 'string' OR nullif(btrim(link_id),'') IS NULL
+       OR jsonb_typeof(p_change->'off') IS DISTINCT FROM 'boolean'))
+    OR (kind='set_group_archived' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb
        OR jsonb_typeof(p_change->'on') IS DISTINCT FROM 'boolean')) THEN
    RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
  END IF;
@@ -1290,7 +1426,61 @@ BEGIN
  IF b.closed OR NOT EXISTS(SELECT FROM wf_revision_private.read_scope(p_board) sc WHERE sc.mode='mixed' AND sc.epoch=p_epoch) THEN
    RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
  END IF;
- IF kind IN ('rename_goal','create_goal') THEN
+ IF kind IN ('set_lead','add_goal_link','set_link_off') THEN
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
+   IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   names:=wf_revision_private.goal_names(e.payload);
+   IF names IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   SELECT (ord-1)::integer INTO pos FROM jsonb_array_elements(names) WITH ORDINALITY rows(x,ord) WHERE x->>'id'=target_id;
+   IF NOT FOUND THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   IF kind='set_lead' THEN
+     leads:=wf_revision_private.goal_leads(e.payload);
+     IF leads IS NULL OR (target_item IS NULL AND NOT (leads ? target_id))
+       OR (target_item IS NOT NULL AND (leads->>target_id=target_item OR NOT EXISTS(
+         SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+         AND x.item_key=target_item AND NOT x.removed AND wf_revision_private.mixed_completion_ready(actor,p_board,target_item)
+         AND wf_revision_private.association_ids(x.payload->'goals') ? target_id))) THEN
+       RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+     END IF;
+     retained:=jsonb_build_object('goal',target_id,'previousLead',leads->target_id);
+     changed:=jsonb_set(e.payload,'{meta,fgLead}',CASE WHEN target_item IS NULL THEN leads-target_id
+       ELSE leads||jsonb_build_object(target_id,target_item) END,true);
+   ELSE
+     links:=coalesce(e.payload#>ARRAY['meta','goals',pos::text,'links'],'[]'::jsonb);
+     link_rows:=wf_revision_private.goal_links(links);
+     IF link_rows IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     IF kind='add_goal_link' THEN
+       IF EXISTS(SELECT FROM jsonb_array_elements(link_rows) l WHERE l->>'id'=link_id OR l->>'url'=link_url) THEN
+         RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+       END IF;
+       links:=links||jsonb_build_array(jsonb_build_object('id',link_id,'kind','web','t',new_name,'url',link_url));
+     ELSE
+       SELECT (ord-1)::integer INTO link_pos FROM jsonb_array_elements(link_rows) WITH ORDINALITY rows(l,ord)
+         WHERE l->>'id'=link_id AND l->'off' IS DISTINCT FROM p_change->'off';
+       IF NOT FOUND THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+       retained:=links->link_pos;
+       links:=jsonb_set(links,ARRAY[link_pos::text,'off'],p_change->'off',true);
+     END IF;
+     changed:=jsonb_set(e.payload,ARRAY['meta','goals',pos::text,'links'],links,true);
+   END IF;
+   IF NOT wf_revision_private.goal_aux_change_ok(e.payload,changed) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+     WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
+   IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Goal detail change not confirmed'; END IF;
+ ELSIF kind='set_group_archived' THEN
+   on_value:=(p_change->>'on')::boolean;
+   SELECT * INTO g FROM public.weekly_focus_groups x WHERE x.user_id=actor AND x.board_id=p_board AND x.id=target_id FOR UPDATE;
+   IF NOT FOUND OR NOT wf_revision_private.group_transition_ready(actor,p_board,target_id,on_value) THEN
+     RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+   END IF;
+   archive_at:=CASE WHEN on_value THEN statement_timestamp() ELSE NULL END;
+   retained:=to_jsonb(g);
+   changed:=to_jsonb(g)||jsonb_build_object('archived_at',archive_at,'updated_at',statement_timestamp());
+   UPDATE public.weekly_focus_groups x SET archived_at=archive_at,updated_at=statement_timestamp()
+     WHERE x.user_id=actor AND x.board_id=p_board AND x.id=target_id RETURNING to_jsonb(x) INTO actual;
+   IF actual IS DISTINCT FROM changed THEN RAISE EXCEPTION 'Group archive transition not confirmed'; END IF;
+ ELSIF kind IN ('rename_goal','create_goal') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
    IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;

@@ -514,7 +514,10 @@ def check_hosted_candidate(admin,connect,pwd):
                                   (board,epoch,UUID(int=n),base,json.dumps(change))).fetchone()
             before_names={"goals":[{"id":"go_first","name":"Original goal"},{"id":"go_second","name":"Other goal"}],
                           "groups":[{"id":"g","name":"Original group"},{"id":"g2","name":"Other group"},{"id":"g3","name":"Archived group"}],
-                          "liveGroups":["g","g2"],"assignments":[
+                          "liveGroups":["g","g2"],"archiveReady":["g"],"restoreReady":["g3"],
+                          "leads":{"go_first":ITEM},"goalDetails":[
+                            {"id":"go_first","links":[{"id":"keep-link","url":"https://example.invalid/goal","title":"https://example.invalid/goal","kind":"web","off":False,"linked":False}]},
+                            {"id":"go_second","links":[]}],"assignments":[
                             {"item":ITEM,"goals":[],"groups":["g","g2"],"leadGoals":["go_first"]},
                             {"item":OTHER,"goals":[],"groups":["g2","g3"],"leadGoals":[]}]}
             assert ancillary()==(UUID(FIRST),"unsupported",EPOCH,19,before_names)
@@ -610,6 +613,48 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"insert into public.weekly_focus_group_apps(user_id,board_id,item_key,group_id) values(%s,'unsupported',%s,%s)",(FIRST,ITEM,group_id))
             denied(db,"delete from public.weekly_focus_groups where board_id='unsupported'")
             print("PASS A2C append-only goal/group creation and typed associations: stable identities, lead/visibility holds, receipt replay and unchanged original group membership")
+            # Reversible metadata commands must retain the goal, membership,
+            # linked records and all unrelated fields in the original rows.
+            records_before_details=db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key<>'__board' order by item_key").fetchall()
+            assert ancillary()[4]["leads"]=={"go_first":ITEM}
+            assert ancillary()[4]["archiveReady"]==["g",group_id]
+            assert ancillary()[4]["restoreReady"]==["g3"]
+            assert rename_meta(140,28,{"kind":"set_lead","id":"go_first","item":OTHER})==("blocked",28)
+            clear_lead={"kind":"set_lead","id":"go_first","item":None}
+            assert rename_meta(141,28,clear_lead)==("applied",29)
+            assert rename_meta(141,28,clear_lead)==("replayed",29)
+            assert ancillary()[4]["leads"]=={}
+            assert rename_meta(142,29,{"kind":"set_lead","id":"go_first","item":ITEM})==("applied",30)
+            assert ancillary()[4]["leads"]=={"go_first":ITEM}
+            link_id="gl_00000000-0000-4000-8000-000000000143"
+            add_link={"kind":"add_goal_link","id":"go_first","link":link_id,"name":"Reference","url":"https://example.invalid/new"}
+            for n,url in enumerate(("javascript:alert(1)","https://user@example.invalid","https://example.invalid/a b"),150):
+                assert rename_meta(n,30,{**add_link,"url":url})==("refused",None)
+            assert rename_meta(153,30,{**add_link,"url":"https://example.invalid/goal"})==("blocked",30)
+            assert rename_meta(143,30,add_link)==("applied",31)
+            assert rename_meta(143,30,add_link)==("replayed",31)
+            off={"kind":"set_link_off","id":"go_first","link":link_id,"off":True}
+            assert rename_meta(144,31,off)==("applied",32)
+            assert rename_meta(145,32,{**off,"off":False})==("applied",33)
+            expected_meta["meta"]["goals"][0]["links"].append({"id":link_id,"kind":"web","t":"Reference","url":"https://example.invalid/new","off":False})
+            assert db.execute("select payload from public.weekly_focus_entries where board_id='unsupported' and item_key='__board'").fetchone()==(expected_meta,)
+            detail=ancillary()[4]["goalDetails"][0]
+            assert detail["links"][0]==before_names["goalDetails"][0]["links"][0]
+            assert detail["links"][1]=={"id":link_id,"url":add_link["url"],"title":"Reference","kind":"web","off":False,"linked":False}
+            archive={"kind":"set_group_archived","id":"g","on":True}
+            assert rename_meta(154,33,{**archive,"id":"g2"})==("blocked",33)
+            assert rename_meta(146,33,archive)==("applied",34)
+            assert rename_meta(146,33,archive)==("replayed",34)
+            assert "g" not in ancillary()[4]["liveGroups"]
+            assert "g" in ancillary()[4]["restoreReady"]
+            assert rename_meta(147,34,{**archive,"on":False})==("applied",35)
+            assert ancillary()[4]["liveGroups"]==["g","g2",group_id]
+            assert db.execute("select * from public.weekly_focus_group_apps where board_id='unsupported' order by item_key,group_id").fetchall()==old_members
+            assert db.execute("select * from public.weekly_focus_inventory where board_id='unsupported'").fetchall()==old_inventory
+            assert db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key<>'__board' order by item_key").fetchall()==records_before_details
+            restored_group=db.execute("select to_jsonb(g) from public.weekly_focus_groups g where board_id='unsupported' and id='g'").fetchone()[0]
+            assert {k:v for k,v in restored_group.items() if k!="updated_at"}=={k:v for k,v in after_groups[0][0].items() if k!="updated_at"}
+            print("PASS A2C goal links, lead clear/set and reversible archive: exact scope, no visibility loss, history and memberships retained")
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -657,9 +702,11 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(33,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(40,)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=124),)).fetchone()==({"item":OTHER,"goals":[goal_id]},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=126),)).fetchone()==(member_before,)
+    assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=141),)).fetchone()==({"goal":"go_first","previousLead":ITEM},)
+    assert admin.execute("select retained->>'id' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=146),)).fetchone()==("g",)
     print("PASS A2C authoritative scope disposition: owner-isolated legacy/revision/held, incomplete enrollment and retained private evidence holds")
     check_ordinary_lifecycle(admin,connect)
     try:
