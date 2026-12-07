@@ -213,3 +213,36 @@ Metadata, focus groups, Vault, Code, Cost, shared/occurrence tasks and
 other unsupported operations still require compatible writers or explicit
 qualification. The original two UNQUALIFIED installation guards and
 production revision switch remain unchanged.
+
+
+## A2C — Mixed-board typed flat checklist writers
+
+The restricted mixed-board pane now extends its existing completion/reopen
+route to adding, renaming, parking/returning, reordering and tombstoning
+ordinary mapped flat tasks. The existing typed flat-edit RPC and field
+validator are reused, with the same owner, board, epoch, mapping, receipt
+and revision checks. Other supported flat-edit fields retain their existing
+server validation; their full settings UI is not part of this pane.
+Reorder includes all identities, including hidden tombstones. No raw
+whole-row writer, project lifecycle command, advanced nested/recurring
+writer, Roadmap handler or CC handler is admitted to this pane.
+
+Before submission the displayed revision must still match the authoritative
+mixed projection. The durable queue retains the original identity and base.
+A newer observed revision permits replay of an already queued exact
+operation through the typed RPC, which can return its receipt or a stale
+conflict but cannot apply it at a new base. This specifically covers lost
+replies after add or remove, when current eligibility alone would reject
+the already committed operation. No automatic rebase is introduced.
+
+Disposable PostgreSQL assertions cover flat edit application, receipt
+replay, reused IDs, stale conflicts, tombstones, sibling preservation and
+unchanged ancillary/inventory records, with shared, unknown, missing and
+mismapped scopes still held. Mounted Chromium assertions exercise the
+controls and synthetic lost add/remove replies using the isolated writer.
+These are repository tests, not hosted or physical-device acceptance.
+
+Offline mixed edits, the full mixed board UI, ancillary record writers,
+nested/recurring operations, Code sharing and CC qualification remain
+pending. Both installation guards remain UNQUALIFIED and the production
+revision switch remains false. No hosted data or permissions are changed.
