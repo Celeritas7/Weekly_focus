@@ -41,6 +41,12 @@ def check_mounted_revision(connect,browser):
     calls=[]; pending=[]; acks=[]; defers=[]; held_scopes=set()
     ordinary_created=set(); ordinary_retired=set()
     mixed_drop_reply=set()
+    # Synthetic ancillary endpoint only. The exact installation candidate
+    # and preservation of its real rows are checked in hosted_candidate.py.
+    ancillary_records={"goals":[{"id":"go_test","name":"Mixed goal"}],
+                       "groups":[{"id":"g_test","name":"Mixed group"}]}
+    ancillary_receipts={}
+    ancillary_drop_reply=set()
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
         "row":{"board_id":BOARD,"item_key":ITEM,"payload":{"notes":"Original offline draft"}}}})
     prior=json.dumps({"snapshots":[],"operations":[{"id":"older","item":ITEM,"status":"pending","intent":{"field":"done","value":True}}]})
@@ -187,6 +193,31 @@ def check_mounted_revision(connect,browser):
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
+                if name in ("read_ancillary","change_ancillary"):
+                    assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
+                    e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
+                    current=v+len(ancillary_receipts)
+                    if name=="read_ancillary":
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
+                                             payload=json.loads(json.dumps(ancillary_records)))],"error":None}
+                    assert args["p_epoch"]==str(e)
+                    op=args["p_operation"]
+                    if op in ancillary_receipts:
+                        old=ancillary_receipts[op]
+                        assert old["request"]==args
+                        return {"data":[dict(status="replayed",version=old["version"])],"error":None}
+                    if args["p_base"]!=current:
+                        return {"data":[dict(status="conflict",version=current)],"error":None}
+                    c=args["p_change"]
+                    records=ancillary_records[{"rename_goal":"goals","rename_group":"groups"}[c["kind"]]]
+                    target=next(x for x in records if x["id"]==c["id"])
+                    assert set(c)=={"id","kind","name"} and target["name"]!=c["name"]
+                    target["name"]=c["name"]
+                    ancillary_receipts[op]={"request":args.copy(),"version":current+1}
+                    if c["kind"] in ancillary_drop_reply:
+                        ancillary_drop_reply.remove(c["kind"])
+                        return {"data":None,"error":{"message":"Synthetic lost ancillary acknowledgment"}}
+                    return {"data":[dict(status="applied",version=current+1)],"error":None}
                 if name in ("read_entry","read_lifecycle"):
                     stmt="select * from wf_activation.read_entry(%s,%s)" if name=="read_entry" else "select * from wf_activation.read_lifecycle(%s)"
                     values=(board,args["p_item"]) if name=="read_entry" else (board,)
@@ -620,6 +651,34 @@ def check_mounted_revision(connect,browser):
         assert final[1]["notes"]=="Retain notes: Mixed project" and saved()==old_revision
         assert len(writes())==before_advanced+13
         assert all(c[1]=="edit_advanced" and c[2]["p_board"]==MIXED for c in writes()[before_advanced:])
+        # Rename-only ancillary commands share the existing durable queue,
+        # do not rewrite checklists, and preserve the same receipt on retry.
+        metadata=pc.locator("#mixed-ancillary")
+        expect(metadata.get_by_role("button",name="Rename goal: Mixed goal",exact=True)).to_be_enabled()
+        pc.once("dialog",lambda d:d.accept("Renamed mixed goal"))
+        click(pc,"Rename goal: Mixed goal")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(metadata.get_by_role("button",name="Rename goal: Renamed mixed goal",exact=True)).to_be_enabled()
+        ancillary_drop_reply.add("rename_group")
+        pc.once("dialog",lambda d:d.accept("Renamed mixed group"))
+        click(pc,"Rename group: Mixed group")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        saved_meta=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(saved_meta)==1 and saved_meta[0]["item"]=="__ancillary"
+        assert saved_meta[0]["intent"]==dict(field="ancillary",change=dict(kind="rename_group",id="g_test",name="Renamed mixed group"))
+        original_rename=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(metadata.get_by_role("button",name="Rename group: Renamed mixed group",exact=True)).to_be_enabled()
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_rename
+        assert len(ancillary_receipts)==2 and len([c for c in calls if c[1]=="change_ancillary"])==3
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert saved(board=MIXED)==final and saved()==old_revision
+        desktop.set_offline(True)
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Offline")
+        expect(metadata.get_by_role("button",name="Rename goal: Renamed mixed goal",exact=True)).to_be_disabled()
+        desktop.set_offline(False)
+        status(pc,"Mixed checklist ready · other records retained")
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
