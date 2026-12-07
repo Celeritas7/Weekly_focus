@@ -79,7 +79,7 @@
   var REVISION_MOUNT_ENABLED = false;
   if(REVISION_MOUNT_ENABLED)Object.defineProperty(window,"__wfRevisionMode",{value:true});
   var previewSync = null; // Isolated seed or explicitly reviewed revision mount.
-  var revisionMount=null, revisionOpening=null, legacyRoute=null, legacyView=false;
+  var revisionMount=null, revisionOpening=null, legacyRoute=null, legacyView=false, scopeSignedOut=false;
   // The release switch enables discovery, not a blanket write permit.
   function legacyBoardRoute() {
     return !REVISION_MOUNT_ENABLED || !!(legacyRoute&&legacyRoute.ctx.current());
@@ -111,6 +111,19 @@
       return sb===client&&session&&session.user&&session.user.id===owner&&session.access_token===token&&
         cloud&&cloud.board===board&&boardScope===generation&&
         !(reminderLogoutFence&&reminderLogoutFence.client===client);
+    }};
+  }
+  // A local-only permit belongs to the same saved owner and board generation.
+  // It cannot become a network permit when connectivity or Auth changes.
+  function ordinaryDraftContext() {
+    if(!sb||!cloud||!cloud.board||scopeSignedOut||reminderLogoutFence)return null;
+    var owner=session&&session.user?(session.user.is_anonymous===true?null:session.user.id):storedUid();
+    if(!owner)return null;
+    var client=sb,board=cloud.board,generation=boardScope;
+    return {client:client,owner:owner,board:board,generation:generation,draftOnly:true,current:function(){
+      var active=session&&session.user?(session.user.is_anonymous===true?null:session.user.id):storedUid();
+      return !scopeSignedOut&&!reminderLogoutFence&&sb===client&&active===owner&&
+        cloud&&cloud.board===board&&boardScope===generation;
     }};
   }
   function revisionHost() {
@@ -146,29 +159,46 @@
   }
   async function mountRevisionBoard() {
     if(!REVISION_MOUNT_ENABLED)return;
-    var ctx=revisionContext();
-    if(!ctx||!ctx.current())return;
+    var ctx=revisionContext(),draftCtx=navigator.onLine?null:ordinaryDraftContext(),opening=ctx||draftCtx;
+    if(!opening||!opening.current())return;
     if(revisionMount&&revisionMount.ctx.current()){return revisionMount.view.refresh();}
-    if(revisionOpening&&revisionOpening.current())return;
+    if(revisionOpening&&revisionOpening.current()&&!(revisionOpening.draftOnly&&navigator.onLine))return;
     if(!navigator.onLine&&legacyBoardRoute())return;
     if(revisionMount)retireRevisionMount();
     if(!legacyBoardRoute())paintScopeHold(true);
-    revisionOpening=ctx;
+    revisionOpening=opening;
     var host=revisionHost();host.textContent="Verifying board access…";
     try {
       var module=await import("./wf-revision-mount.mjs");
-      if(revisionOpening!==ctx||!ctx.current())return;
+      if(revisionOpening!==opening||!opening.current())return;
+      if(!navigator.onLine&&draftCtx&&draftCtx.current()&&module.canOpenOrdinaryDraft(draftCtx)){
+        // Local draft continuation is not server classification. It keeps
+        // the original cache/outbox format and cannot dispatch any request.
+        legacyRoute={ctx:draftCtx,online:false};legacyView=true;
+        lastUid=draftCtx.owner;
+        try{localStorage.setItem("wf2_last_uid",lastUid);}catch(e){}
+        if(!localLoaded){
+          loadOutbox();localLoaded=true;
+          if(!loadLocal())throw Error("Saved ordinary board could not be reopened");
+          ENTER=true;refreshGroupLists();renderAll();try{renderChats();}catch(e){}
+        }
+        revisionOpening=null;host.remove();paintScopeHold(false);updateCloudStatus();return;
+      }
+      if(!ctx||!ctx.current())throw Error("Connect to verify this board before editing");
       var revisionCtx=Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)});
       var access=navigator.onLine?await module.resolveBoardAccess(revisionCtx):null;
-      if(revisionOpening!==ctx||!ctx.current())return;
+      if(revisionOpening!==opening||!opening.current())return;
       if(access&&access.mode==="legacy"){
         // Only this fresh, exact scope response can open the ordinary board.
         // A new permit invalidates any outstanding request from an old token
         // or from before a reconnect. The original local view remains intact.
-        if(!legacyBoardRoute()||!legacyRoute.online){suspendLegacyRoute();legacyRoute={ctx:ctx,online:true};}
+        // Refresh before replay after cold open, reconnect or token change.
+        var renewed=!legacyBoardRoute()||!legacyRoute.online;
+        if(renewed){suspendLegacyRoute();legacyRoute={ctx:ctx,online:true};}
+        module.rememberOrdinaryDraft(revisionCtx,access);
         legacyView=true;revisionOpening=null;host.remove();paintScopeHold(false);updateCloudStatus();
         var permit=legacyRoute;
-        return Promise.resolve(synced0?legacySyncNow():initialSync()).then(function(){
+        return Promise.resolve(!renewed&&synced0?legacySyncNow():initialSync()).then(function(){
           if(legacyRoute===permit&&ctx.current()){scheduleBroadcast();akStart();}
         });
       }
@@ -181,7 +211,7 @@
       }
       if(access&&access.mode!=="revision")throw Error("Board access could not be verified");
       var binding=await module.discoverRevisionScope(revisionCtx);
-      if(revisionOpening!==ctx||!ctx.current())return;
+      if(revisionOpening!==opening||!opening.current())return;
       paintScopeHold(false);renderRevisionBoard(ctx.board,null);
       var view=module.createMountedRevisionView(Object.assign({},revisionCtx,{epoch:binding.epoch,host:host,engine:TaskEngine}));
       revisionMount={ctx:ctx,view:view};revisionOpening=null;previewSync=view;
@@ -204,7 +234,7 @@
       }
       updateCloudStatus();
     }catch(e){
-      if(revisionOpening===ctx&&ctx.current()){
+      if(revisionOpening===opening&&opening.current()){
         revisionOpening=null;suspendLegacyRoute();paintScopeHold(true);host.textContent="Revision mount held: "+String(e&&e.message||e);updateCloudStatus();
         var retry=document.createElement("button");retry.type="button";retry.textContent="Retry enrollment";retry.onclick=mountRevisionBoard;host.append(retry);
       }
@@ -3808,7 +3838,10 @@
      confirms it. Whole-document blobs (inventory, Timeline, Inbox) are NOT stored — replaying a stale copy days later could
      overwrite newer edits from another device. The __board row IS stored: it carries the keys it changed (dk) and is merged per key. */
   var OB_ERR = null, OB_SKIP = { inv: 1 };
-  function obUid() { if (session && session.user) return session.user.id; try { return localStorage.getItem("wf2_last_uid"); } catch (e) { return null; } }
+  function obUid() {
+    if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&legacyBoardRoute())return legacyRoute.ctx.owner;
+    if (session && session.user) return session.user.id; try { return localStorage.getItem("wf2_last_uid"); } catch (e) { return null; }
+  }
   function obKey() { var u = obUid(); return u && cloud && cloud.board ? "wf_outbox:" + u + ":" + cloud.board : null; }
   function obKeep(q) { return !OB_SKIP[q] && q !== "entry:" + TL_ITEM && q !== "entry:" + IB_ITEM; }
   function saveOutbox() {
@@ -4100,6 +4133,10 @@
       }
       if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED&&legacyRoute&&legacyBoardRoute()&&
          (!sess||!sess.user||sess.user.id!==legacyRoute.ctx.owner))retainLegacyScope();
+      if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true){
+        if(event==="SIGNED_OUT")scopeSignedOut=true;
+        else if(uidNow)scopeSignedOut=false;
+      }
       session = sess || null;
       if(reminderAccount&&!reminderAccountCurrent(reminderAccount))stopReminderAccount();
       if (event === "SIGNED_OUT" || (uidNow && lastUid && uidNow !== lastUid)) { resetBoardState(); ENTER = true; renderAll(); }   // v100
@@ -6089,7 +6126,7 @@
       return rmDefer("Roadmap confirmation pending");
     }
   }
-  function pendingCount() { return (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) ? (typeof revisionMount!=="undefined"&&revisionMount ? revisionMount.view.pendingCount() : 0) : Object.keys(outbox).length + heldPending(); }   // v105: held whole-document edits count too
+  function pendingCount() { return (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute() && !legacyView) ? (typeof revisionMount!=="undefined"&&revisionMount ? revisionMount.view.pendingCount() : 0) : Object.keys(outbox).length + heldPending(); }   // v105: held whole-document edits count too
   function updateCloudStatus() {
     var el = $("cloudPill"); if (!el) return;
     var banner = $("signinBanner");
@@ -6101,6 +6138,9 @@
       el.className = "cloud-pill auth"; el.textContent = "\u2601 Sign in"; return;
     }
     var n = pendingCount();
+    if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&legacyBoardRoute()&&navigator.onLine&&!legacyNetworkReady()){
+      el.className="cloud-pill warn";el.textContent="Verify board access";el.title="Local drafts retained; synchronization requires fresh board verification.";return;
+    }
     if (!navigator.onLine) { el.className = "cloud-pill warn"; el.textContent = "\u2601 Offline" + (n ? " \u00b7 " + n : ""); }
     else if (n && OB_ERR) { el.className = "cloud-pill warn"; el.textContent = "\u26a0 " + n + " not synced"; }   // v104
     else if (n) { el.className = "cloud-pill warn"; el.textContent = "\u2601 Syncing " + n + "\u2026"; }
