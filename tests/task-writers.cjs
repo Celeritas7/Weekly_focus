@@ -382,3 +382,44 @@ test("mixed admission cannot authorize legacy fallback and requires the exact en
     [{...row,revision:0}],[{...row,payload:[]}],[{...row,name:""}]])
     assert.throws(()=>validateMixedRows(rows,scope),/mixed-board|Mixed-board/);
 });
+
+
+test("mixed flat intent grammar and stale-base receipt recovery stay narrowly typed",async()=>{
+  const {validMixedIntent,eligibleMixedIntent,mixedDispatchEligible}=await import("../js/wf-revision-mount.mjs");
+  const row={item:"app:one",revision:4,payload:{subtasks:[
+    {id:"old",t:"Retained",done:true,u:3},
+    {id:"new",t:"New",done:false,u:4},
+    {id:"gone",t:"Removed",done:false,del:true,u:4}]}};
+  const add={field:"edit",sub:"new",value:{kind:"add",title:"New"}};
+  const remove={field:"edit",sub:"gone",value:{kind:"remove"}};
+  const rename={field:"edit",sub:"old",value:{kind:"edit",fields:{t:"Changed"}}};
+  for(const intent of [add,remove,rename]){
+    assert.equal(validMixedIntent(intent),true);
+    // Same operation identity and older base can recover an exact receipt;
+    // neither a duplicate add nor an already removed task is a fresh edit.
+    assert.equal(mixedDispatchEligible(row,3,intent),true);
+    assert.equal(mixedDispatchEligible(row,5,intent),false);
+  }
+  assert.equal(eligibleMixedIntent(row,add),false);
+  assert.equal(eligibleMixedIntent(row,remove),false);
+  assert.equal(mixedDispatchEligible(row,4,add),false);
+  assert.equal(mixedDispatchEligible(row,4,remove),false);
+  assert.equal(mixedDispatchEligible(row,4,rename),true);
+  const order={field:"edit",sub:null,value:{kind:"reorder",ids:["new","old","gone"]}};
+  assert.equal(eligibleMixedIntent(row,order),true);
+  assert.equal(eligibleMixedIntent(row,{...order,value:{kind:"reorder",ids:["new","old"]}}),false);
+  for(const intent of [
+    {field:"advanced",sub:"old",value:{kind:"archive"}},
+    {field:"lifecycle",sub:null,value:{kind:"close_board"}},
+    {field:"edit",sub:"old",value:{kind:"edit",fields:{id:"foreign"}}},
+    {field:"edit",sub:"old",value:{kind:"edit",fields:{done:false}}},
+    {field:"edit",sub:"old",value:{kind:"edit",fields:{src:"shared"}}},
+    {...rename,board:"other"},{field:"done",sub:"old",value:"false"}
+  ]){
+    assert.equal(validMixedIntent(intent),false);
+    assert.equal(mixedDispatchEligible(row,3,intent),false);
+  }
+  assert.equal(mixedDispatchEligible(row,0,rename),false);
+  const nested={...row,payload:{subtasks:[{id:"old",t:"Child",done:false,parentId:"root"}]}};
+  assert.equal(mixedDispatchEligible(nested,4,rename),false);
+});

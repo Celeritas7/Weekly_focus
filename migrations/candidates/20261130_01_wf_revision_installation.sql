@@ -196,7 +196,7 @@ $$;
 REVOKE ALL ON FUNCTION wf_revision_private.unsupported(uuid,text) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION wf_revision_private.unsupported(uuid,text) TO wf_revision_writer;
 
--- A2C: completion of a single ordinary, mapped checklist need not rewrite
+-- A2C: typed flat edits of a single ordinary, mapped checklist need not rewrite
 -- or convert co-resident board metadata, Vault/Code, reviews, Cost or groups.
 -- This is deliberately NOT a mixed-board mount/admission decision. Unknown
 -- row kinds, shared/occurrence tasks and missing/ambiguous inventory hold.
@@ -455,7 +455,8 @@ BEGIN
   IF NOT EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=actor AND i.board_id=p_board)
      OR NOT EXISTS(SELECT FROM public.weekly_focus_inventory i WHERE i.user_id=actor AND i.board_id=p_board)
      OR (wf_revision_private.unsupported(actor,p_board) AND NOT
-        (kind='done' AND NOT p_advanced AND p_request IS NULL
+        (kind IN ('done','add','edit','remove','park','unpark','reorder')
+         AND NOT p_advanced AND p_request IS NULL
          AND wf_revision_private.mixed_completion_ready(actor,p_board,p_item)))
       OR entry.removed OR EXISTS(SELECT FROM wf_revision_private.inventory i WHERE i.user_id=actor
       AND i.board_id=p_board AND (NOT i.created OR i.closed OR i.revision>=9007199254740991)) THEN
@@ -1082,7 +1083,7 @@ GRANT EXECUTE ON FUNCTION public.wf_rev_list_inventory_boards() TO authenticated
 
 -- Project only the eligible target cards, not the ordinary mixed-board
 -- document, special Cost row, ancillary payloads, or group membership.
--- The existing completion RPC independently validates the flat task graph,
+-- The existing flat checklist RPCs independently validate the task graph,
 -- mapping, epoch and base revision in the transaction.
 CREATE FUNCTION wf_revision_private.read_mixed(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,item_key text,name text,revision bigint,payload jsonb)

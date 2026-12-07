@@ -44,7 +44,7 @@ function validDate(v,time) {
   const d=new Date(v.slice(0,10)+"T00:00:00Z");
   return !Number.isNaN(+d) && d.toISOString().slice(0,10)===v.slice(0,10);
 }
-function validEdit(sub,change) {
+export function validEdit(sub,change) {
   if (!object(change)) return false;
   switch(change.kind) {
     case "add": return subId(sub) && keys(change,["kind","title"]) && typeof change.title==="string" && !!change.title.trim();
