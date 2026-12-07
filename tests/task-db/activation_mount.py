@@ -59,6 +59,8 @@ def check_mounted_revision(connect,browser):
     record_editors={"__c:star":{"title":"SYNTHETIC Chat label","folder":"Original folder","url":"https://example.invalid/private-original","tag":"","hue":""},
                     "__v:restore":{"title":"SYNTHETIC Vault label","folder":"","body":"SYNTHETIC Private original prompt","note":""}}
     record_order={"chat":["star"],"vault":["restore"]}
+    custom_folders=["SYNTHETIC Existing folder"]
+    folder_hues={"synthetic existing folder":"45"}
     ancillary_receipts={}
     ancillary_drop_reply=set()
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
@@ -207,13 +209,20 @@ def check_mounted_revision(connect,browser):
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
-                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor"):
+                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout"):
                     assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
                     current=v+len(ancillary_receipts)
                     if name=="read_special_details":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
                                              payload=json.loads(json.dumps(special_details)))],"error":None}
+                    if name=="read_record_layout":
+                        active={r["id"] for r in ancillary_records["recordState"]["records"] if not r["trashed"]}
+                        names=["Unsorted"]+custom_folders
+                        folders=[dict(id=n.lower(),name=n,custom=n in custom_folders,hue=folder_hues.get(n.lower(),"")) for n in names]
+                        layout={k:[prefix+v for v in record_order[k] if prefix+v in active] for k,prefix in (("chat","__c:"),("vault","__v:"))}
+                        layout["folders"]=folders
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=layout)],"error":None}
                     if name=="read_record_editor":
                         key=args["p_record"]
                         record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==key)
@@ -265,6 +274,22 @@ def check_mounted_revision(connect,browser):
                                 t["items"]=[dict(id=x["id"],done=x["done"]) for x in special_details["timeline"]]
                         state["revision"]+=1
                         state["items"]=[dict(id=x["id"],done=x["done"]) if k=="timeline" else dict(id=x["id"]) for x in details]
+                    elif c["kind"] in ("create_record_folder","set_record_folder_hue","swap_records"):
+                        if c["kind"]=="create_record_folder":
+                            assert set(c)=={"kind","id"} and c["id"].lower() not in {n.lower() for n in custom_folders+["Unsorted"]}
+                            custom_folders.append(c["id"])
+                        elif c["kind"]=="set_record_folder_hue":
+                            assert set(c)=={"kind","id","value"} and c["id"] in {n.lower() for n in custom_folders+["Unsorted"]}
+                            if c["value"]: folder_hues[c["id"]]=c["value"]
+                            else: folder_hues.pop(c["id"],None)
+                        else:
+                            assert set(c)=={"kind","id","peer"}
+                            kind="chat" if c["id"].startswith("__c:") else "vault"
+                            order=record_order[kind]
+                            first=order.index(c["id"][4:])
+                            second=order.index(c["peer"][4:])
+                            assert abs(first-second)==1
+                            order[first],order[second]=order[second],order[first]
                     elif c["kind"] in ("create_chat","create_vault"):
                         kind="chat" if c["kind"]=="create_chat" else "vault"
                         assert ancillary_records["recordCreate"][kind] and c["id"] not in record_editors
@@ -1102,6 +1127,53 @@ def check_mounted_revision(connect,browser):
         click(pc,"Load record labels")
         status(pc,"Mixed checklist ready · other records retained")
         expect(pc.get_by_role("button",name="Edit record: Browser prompt",exact=True)).to_be_enabled()
+        # Layout is loaded explicitly and folder names stay off the durable snapshot.
+        assert not any(c[1]=="read_record_layout" for c in calls)
+        click(pc,"Load folders and ordering")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert "SYNTHETIC Existing folder" not in pc.evaluate("JSON.stringify(localStorage)")
+        pc.get_by_label("New folder name",exact=True).fill("SYNTHETIC New folder")
+        click(pc,"Create custom folder")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert custom_folders==["SYNTHETIC Existing folder","SYNTHETIC New folder"]
+        click(pc,"Load folders and ordering")
+        status(pc,"Mixed checklist ready · other records retained")
+        pc.get_by_label("Folder colour: SYNTHETIC New folder",exact=True).select_option("255")
+        click(pc,"Save folder colour: SYNTHETIC New folder")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert folder_hues["synthetic new folder"]=="255"
+        click(pc,"Load folders and ordering")
+        status(pc,"Mixed checklist ready · other records retained")
+        pc.get_by_label("Folder colour: SYNTHETIC New folder",exact=True).select_option("")
+        click(pc,"Save folder colour: SYNTHETIC New folder")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert "synthetic new folder" not in folder_hues and folder_hues["synthetic existing folder"]=="45"
+        click(pc,"Load folders and ordering")
+        status(pc,"Mixed checklist ready · other records retained")
+        before_swap=record_order["chat"][:]
+        ancillary_drop_reply.add("swap_records")
+        click(pc,"Move Chat up: SYNTHETIC Browser new chat")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending)==1 and pending[0]["intent"]==dict(field="ancillary",change=dict(kind="swap_records",id=new_chat["id"],peer="__c:star"))
+        original_swap=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_swap
+        assert record_order["chat"]==before_swap[::-1]
+        click(pc,"Load folders and ordering")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Move Vault up: Browser prompt")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert record_order["vault"]==[new_vault["id"][4:],"restore"]
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert "SYNTHETIC New folder" not in pc.evaluate("JSON.stringify(localStorage)")
+        click(pc,"Load folders and ordering")
+        status(pc,"Mixed checklist ready · other records retained")
+        desktop.set_offline(True)
+        expect(pc.get_by_label("New folder name",exact=True)).to_have_count(0)
+        desktop.set_offline(False)
+        status(pc,"Mixed checklist ready · other records retained")
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")

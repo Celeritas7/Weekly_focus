@@ -298,7 +298,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==18
+    assert len(endpoints)==19
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -361,7 +361,7 @@ def check_hosted_candidate(admin,connect,pwd):
             reserved_order_id="00000000-0000-4000-8000-000000000250"
             due_chat={"r":{"id":"old-chat","t":"Existing chat","url":"","fold":None,"u":12,"extension":{"keep":True}},"u":12}
             due_vault={"r":{"id":"old-vault","cat":"link","f":{"t":"Existing link","url":"","note":"","x":[{"l":"private","v":"SYNTHETIC_RETAINED"}]},"fold":None,"u":13},"u":13}
-            due_board={"meta":{"retain":"due","cord":["old-chat",reserved_order_id],"vord":["old-vault"]},"u":9,"extension":{"keep":True}}
+            due_board={"meta":{"retain":"due","cord":["old-chat",reserved_order_id],"vord":["old-vault"],"cfolders":["Private existing folder"],"cfoldHue":{"private existing folder":45,"reserved folder":85}},"u":9,"extension":{"keep":True}}
             for key,value in ((ITEM,due_payload),("__board",due_board),("__c:old-chat",due_chat),("__v:old-vault",due_vault)):
                 admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'mixed-due',%s,%s::jsonb)",
                               (FIRST,key,json.dumps(value)))
@@ -933,6 +933,66 @@ def check_hosted_candidate(admin,connect,pwd):
             assert db.execute("select * from public.weekly_focus_inventory where board_id='mixed-due'").fetchall()==due_inv
             print("PASS A2C new record creation: exact templates, reserved and duplicate ID guards, atomic append, original data and replay preserved")
 
+            # Folder names and active order are scoped and loaded on demand.
+            # Reserved order slots remain fixed, even across a live swap.
+            def layout(board="mixed-due"):
+                return db.execute("select * from public.wf_rev_read_record_layout(%s)",(board,)).fetchone()
+            layout_before=layout()
+            assert layout_before[:4]==(UUID(FIRST),"mixed-due",EPOCH,7)
+            assert layout_before[4]["chat"]==["__c:old-chat",new_chat["id"]]
+            assert layout_before[4]["vault"]==["__v:old-vault"]+["__v:"+v for v in vault_ids]
+            assert {"id":"private existing folder","name":"Private existing folder","custom":True,"hue":"45"} in layout_before[4]["folders"]
+            assert "Private existing folder" not in json.dumps(projection[4])
+            assert layout("unsupported")[4]=={"chat":None,"vault":None,"folders":None}
+            assert layout("legacy") is None
+            denied(db,"select * from wf_revision_private.read_record_layout('mixed-due')")
+            before_layout_rows=db.execute("select * from public.weekly_focus_entries where board_id='mixed-due' and item_key<>'__board' order by item_key").fetchall()
+            folder={"kind":"create_record_folder","id":"New custom folder"}
+            hue={"kind":"set_record_folder_hue","id":"new custom folder","value":"255"}
+            swap={"kind":"swap_records","id":new_chat["id"],"peer":"__c:old-chat"}
+            assert create(260,7,{**folder,"id":"Unsorted"})==("refused",None)
+            assert create(261,7,{**folder,"id":"@vault"})==("refused",None)
+            assert create(262,7,{**folder,"id":"PRIVATE EXISTING FOLDER"})==("blocked",7)
+            assert create(263,7,{**folder,"id":"Reserved folder"})==("blocked",7)
+            assert create(264,7,{**folder,"id":"A"})==("blocked",7)
+            assert create(265,7,folder,"unsupported")==("conflict",59)
+            assert create(266,59,folder,"unsupported")==("blocked",59)
+            assert create(267,7,{**hue,"value":"360"})==("refused",None)
+            assert create(268,7,hue)==("blocked",7)
+            assert create(269,7,{**swap,"peer":"__c:"+reserved_order_id})==("blocked",7)
+            assert create(270,7,{**swap,"peer":"__v:old-vault"})==("refused",None)
+            assert create(271,7,folder)==("applied",8)
+            assert create(271,7,folder)==("replayed",8)
+            assert create(272,7,hue)==("conflict",8)
+            assert create(273,8,hue)==("applied",9)
+            assert create(274,9,hue)==("blocked",9)
+            assert create(275,9,{**hue,"value":""})==("applied",10)
+            assert create(276,10,swap)==("applied",11)
+            assert create(276,10,swap)==("replayed",11)
+            assert create(277,11,{"kind":"swap_records","id":"__v:old-vault","peer":new_prompt["id"]})==("blocked",11)
+            vault_swap={"kind":"swap_records","id":"__v:old-vault","peer":new_link["id"]}
+            assert create(278,11,vault_swap)==("applied",12)
+            expected_board["meta"]["cfolders"].append(folder["id"])
+            expected_board["meta"]["cord"]=[chat_id,reserved_order_id,"old-chat"]
+            expected_board["meta"]["vord"]=[vault_ids[0],"old-vault"]+vault_ids[1:]
+            assert db.execute("select revision,payload from public.weekly_focus_entries where board_id='mixed-due' and item_key='__board'").fetchone()==(11,expected_board)
+            assert db.execute("select * from public.weekly_focus_entries where board_id='mixed-due' and item_key<>'__board' order by item_key").fetchall()==before_layout_rows
+            assert layout()[4]["chat"]==[new_chat["id"],"__c:old-chat"]
+            assert layout()[4]["vault"]==[new_link["id"],"__v:old-vault"]+["__v:"+v for v in vault_ids[1:]]
+            assert {"id":"new custom folder","name":"New custom folder","custom":True,"hue":""} in layout()[4]["folders"]
+            assert "New custom folder" not in json.dumps(ancillary("mixed-due")[4])
+            # A trashed record stays at its existing stored position.
+            middle="__v:"+vault_ids[1]
+            assert create(279,12,{"kind":"trash_record","id":middle})==("applied",13)
+            assert create(280,13,{"kind":"swap_records","id":middle,"peer":new_prompt["id"]})==("blocked",13)
+            assert create(281,13,{"kind":"swap_records","id":"__v:old-vault","peer":"__v:"+vault_ids[2]})==("applied",14)
+            expected_board["meta"]["vord"]=[vault_ids[0],vault_ids[2],vault_ids[1],"old-vault",vault_ids[3]]
+            assert db.execute("select payload from public.weekly_focus_entries where board_id='mixed-due' and item_key='__board'").fetchone()==(expected_board,)
+            assert create(282,14,{"kind":"restore_record","id":middle})==("applied",15)
+            assert layout()[4]["vault"]==["__v:"+v for v in expected_board["meta"]["vord"]]
+            denied(db,"update public.weekly_focus_entries set payload=jsonb_set(payload,'{meta,cord}','[]') where board_id='mixed-due' and item_key='__board'")
+            print("PASS A2C folder definitions and record order: exact append and hue, reserved/trash positions, adjacent swaps, receipts and privacy")
+
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -958,6 +1018,8 @@ def check_hosted_candidate(admin,connect,pwd):
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
             assert not db.execute("select * from public.wf_rev_read_record_editor('unsupported','__v:restore')").fetchall()
+            assert not db.execute("select * from public.wf_rev_read_record_layout('mixed-due')").fetchall()
+            assert db.execute("select * from public.wf_rev_change_ancillary('mixed-due',%s,%s,15,%s::jsonb)",(EPOCH,UUID(int=283),json.dumps(folder))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('mixed-due',%s,%s,7,%s::jsonb)",(EPOCH,UUID(int=243),json.dumps(new_chat))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,59,%s::jsonb)",(EPOCH,UUID(int=229),json.dumps({"kind":"trash_record","id":"__v:restore"}))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,51,%s::jsonb)",(EPOCH,UUID(int=196),json.dumps({"kind":"edit_record","id":"__v:restore","field":"title","value":"Foreign"}))).fetchone()==("refused",None)
@@ -990,7 +1052,8 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(69,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(77,)
+    assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=276),)).fetchone()==({"field":"cord","previous":["old-chat",reserved_order_id,chat_id],"previousPresent":True},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=236),)).fetchone()==({"id":new_chat["id"],"orderField":"cord","previousOrder":["old-chat",reserved_order_id],"previousPresent":True},)
     assert admin.execute("select retained->>'previousPresent' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=222),)).fetchone()==("false",)
     assert admin.execute("select retained->>'previous' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=221),)).fetchone()==("290",)
