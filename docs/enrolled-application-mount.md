@@ -684,3 +684,45 @@ conversion, credential editing, custom-field editing, Tapal integration
 and full offline editing remain separate work. Both UNQUALIFIED guards
 and the disabled production switch remain. No hosted SQL, enrollment,
 permission changes, activation or additional expenditure is authorized.
+
+
+## A2C — New structured Vault address creation
+
+New Vault addresses now use the original Japan and India templates
+with an explicitly selected country. The candidate stores the legacy
+`cat: "addr"` record format, `f.ctry` and the corresponding exact
+country-specific fields, with the same title, folder, record identity
+and server-supplied clocks as other separated Vault records. Every
+field in the chosen template is a string; optional values may be
+blank. New Japanese addresses use separate surname and given-name
+fields, not the retained legacy one-box name. No older address shape,
+country guessing, custom/secret fields, source references or arbitrary
+record JSON are admitted by creation.
+
+The client applies the original NFKC normalization, kana conversion,
+seven-digit Japanese postal-code formatting and six-digit Indian PIN
+validation. The server requires canonical typed values and independently
+reconstructs the exact payload in the protected record fence. Only the
+chosen country's fields are submitted. Other template inputs remain
+in memory while switching choices; hidden country-specific fields are
+not included in the creation intent. Existing structured and legacy
+address records are not changed or converted.
+
+The original record creation transaction inserts one fresh separated
+row and appends its ID to the verified Vault order. Existing reserved
+and Trash IDs, record rows, metadata and history remain unchanged.
+Submitted address drafts are retained before network refresh and until
+confirmed or explicitly resolved, with the existing trusted-device
+warning. An interrupted acknowledgment replays the original operation
+identity rather than creating another address. Existing private data
+does not expand the durable projection.
+
+Node, disposable PostgreSQL and mounted Chromium tests cover both
+templates, explicit country, canonical values, hidden and wrong-shape
+fields, malformed input, order preservation, collisions, stale and
+foreign scopes, successful reopening and interrupted replay. Country
+conversion, legacy inline migration, credential/custom-field editing,
+Tapal import and full offline editing remain separate. Both UNQUALIFIED
+installation guards and the disabled production release switch remain.
+No hosted SQL, enrollment, permission changes, activation or additional
+expenditure is authorized.

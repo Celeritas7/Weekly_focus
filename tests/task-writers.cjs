@@ -809,3 +809,35 @@ test("structured Vault address edits preserve the original shape and validate ca
   assert.equal(eligibleAncillaryChange(observed,{...edit,id:"__v:trash"}),false);
   assert(!JSON.stringify(observed).includes("Old name"));
 });
+
+
+test("new Vault addresses have an explicit country and exact canonical field set",async()=>{
+  const {validAncillaryChange,eligibleAncillaryChange,normalizeAddressField}=await import("../js/wf-revision-mount.mjs");
+  const id="__v:00000000-0000-4000-8000-000000000404";
+  const observed={revision:5,payload:{recordCreate:{chat:true,vault:true},recordState:{records:[],held:0}}};
+  const jp={kind:"create_vault",id,category:"addr",title:"Japan fixture",folder:"References",country:"JP",
+    address:{last:"Fixture",first:"Example",last_kana:"ヤマダ",first_kana:"",postal_code:"123-4567",
+      prefecture:"東京都",city:"",street:"",building:"",romaji:"Example\nAddress",ph:"",note:""}};
+  const india={...jp,country:"IN",title:"India fixture",address:{name:"Fixture",house:"",street:"",city:"",
+    district:"",state:"",pin:"123456",ph:"",note:""}};
+  for(const x of [jp,india,{...jp,address:{...jp.address,postal_code:""}},{...india,address:{...india.address,pin:""}}]){
+    assert.equal(validAncillaryChange(x),true);
+    assert.equal(eligibleAncillaryChange(observed,x),true);
+  }
+  const {city,...missing}=jp.address;
+  for(const x of [{...jp,id:"__c:"+id.slice(4)},{...jp,country:""},{...jp,country:"_"},
+    {...jp,country:"US"},{...jp,country:"IN"},{...jp,country:["JP"]},{...jp,title:"Ｆｉｘｔｕｒｅ"},
+    {...jp,address:missing},{...jp,address:[]},{...jp,address:null},{...jp,address:{...jp.address,name:"Legacy name"}},
+    {...jp,address:{...jp.address,pin:"123456"}},{...jp,address:{...jp.address,ctry:"JP"}},
+    {...jp,address:{...jp.address,old:{a1:"old"}}},{...jp,address:{...jp.address,x:[]}},
+    {...jp,address:{...jp.address,pw:"not admitted"}},{...jp,src:{app:"tapal"}},{...jp,note:"extra"},
+    {...jp,address:{...jp.address,postal_code:"１２３４５６７"}},{...jp,address:{...jp.address,last_kana:"やまだ"}},
+    {...jp,address:{...jp.address,last:1}},{...jp,address:{...jp.address,note:"\u0000"}},
+    {...india,address:{...india.address,pin:"12345"}},{...india,address:{...india.address,postal_code:"123-4567"}},
+    {...india,address:{...india.address,street:"first\nsecond"}}])
+    assert.equal(validAncillaryChange(x),false);
+  assert.equal(eligibleAncillaryChange({...observed,payload:{...observed.payload,recordCreate:{chat:true,vault:false}}},jp),false);
+  assert.equal(eligibleAncillaryChange({...observed,payload:{...observed.payload,recordState:{held:0,records:[{id,revision:1,trashed:true,starred:null}]}}},jp),false);
+  assert.equal(normalizeAddressField("addr_postal_code","〒１２３４５６７"),jp.address.postal_code);
+  assert.equal(normalizeAddressField("addr_pin","１２３４５６"),india.address.pin);
+});

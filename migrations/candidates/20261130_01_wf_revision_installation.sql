@@ -1534,7 +1534,7 @@ GRANT EXECUTE ON FUNCTION wf_revision_private.record_edit_path(text,jsonb,text),
 CREATE FUNCTION wf_revision_private.record_new_payload(p_change jsonb,p_clock bigint)
 RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE kind text:=p_change->>'kind'; k text:=p_change->>'id'; cat text:=p_change->>'category';
- folder jsonb; fields jsonb; r jsonb;
+ folder jsonb; fields jsonb; r jsonb; address jsonb; country text; address_keys text[]; address_key text;
 BEGIN
  IF p_clock IS NULL OR p_clock NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
@@ -1549,14 +1549,34 @@ BEGIN
       OR NOT wf_revision_private.record_edit_value_ok('url',p_change->'url') THEN RETURN NULL; END IF;
    r:=jsonb_build_object('id',substr(k,5),'t',p_change->'title','url',p_change->'url','fold',folder,'u',p_clock);
  ELSIF kind='create_vault' AND left(k,4)='__v:' THEN
-   IF jsonb_typeof(p_change->'category') IS DISTINCT FROM 'string'
-      OR NOT wf_revision_private.record_edit_value_ok('note',p_change->'note') THEN RETURN NULL; END IF;
-   IF cat IN ('vchat','link','implink') THEN
+   IF jsonb_typeof(p_change->'category') IS DISTINCT FROM 'string' THEN RETURN NULL; END IF;
+   IF cat='addr' THEN
+     -- A new address has an explicit original-template country. The
+     -- legacy one-box Japanese name, old reference and source metadata
+     -- are not new-record inputs. Every permitted field is a string.
+     IF p_change-ARRAY['kind','id','category','title','folder','country','address']<>'{}'::jsonb
+        OR jsonb_typeof(p_change->'country') IS DISTINCT FROM 'string'
+        OR p_change->>'country' NOT IN ('JP','IN')
+        OR jsonb_typeof(p_change->'address') IS DISTINCT FROM 'object'
+        OR p_change->>'title'<>normalize(p_change->>'title',NFKC)
+        OR p_change->>'title' ~ '^[[:space:]]|[[:space:]]$' THEN RETURN NULL; END IF;
+     country:=p_change->>'country'; address:=p_change->'address';
+     address_keys:=wf_revision_private.record_address_keys(country);
+     IF country='JP' THEN address_keys:=array_remove(address_keys,'name'); END IF;
+     IF address-address_keys<>'{}'::jsonb THEN RETURN NULL; END IF;
+     FOREACH address_key IN ARRAY address_keys LOOP
+       IF NOT wf_revision_private.record_address_value_ok('addr_'||address_key,address->address_key)
+         THEN RETURN NULL; END IF;
+     END LOOP;
+     fields:=address||jsonb_build_object('ctry',country,'t',p_change->'title');
+   ELSIF cat IN ('vchat','link','implink') THEN
      IF p_change-ARRAY['kind','id','category','title','folder','url','note']<>'{}'::jsonb
+        OR NOT wf_revision_private.record_edit_value_ok('note',p_change->'note')
         OR NOT wf_revision_private.record_edit_value_ok('url',p_change->'url') THEN RETURN NULL; END IF;
      fields:=jsonb_build_object('t',p_change->'title','url',p_change->'url','note',p_change->'note');
    ELSIF cat='prompt' THEN
      IF p_change-ARRAY['kind','id','category','title','folder','tool','body','note']<>'{}'::jsonb
+        OR NOT wf_revision_private.record_edit_value_ok('note',p_change->'note')
         OR jsonb_typeof(p_change->'tool') IS DISTINCT FROM 'string'
         OR p_change->>'tool' NOT IN ('Claude Chat','Claude Code','Other')
         OR NOT wf_revision_private.record_edit_value_ok('body',p_change->'body') THEN RETURN NULL; END IF;
@@ -1582,7 +1602,9 @@ BEGIN
  ELSE
    change:=jsonb_build_object('kind','create_vault','id',p_key,'category',r->'cat','title',fields->'t',
      'folder',coalesce(r->>'fold',''),'note',fields->'note');
-   IF r->>'cat'='prompt' THEN change:=change||jsonb_build_object('tool',fields->'tool','body',fields->'body');
+   IF r->>'cat'='addr' THEN
+     change:=(change-'note')||jsonb_build_object('country',fields->'ctry','address',fields-ARRAY['ctry','t']);
+   ELSIF r->>'cat'='prompt' THEN change:=change||jsonb_build_object('tool',fields->'tool','body',fields->'body');
    ELSE change:=change||jsonb_build_object('url',fields->'url'); END IF;
  END IF;
  expected:=wf_revision_private.record_new_payload(change,(p_payload->>'u')::bigint);

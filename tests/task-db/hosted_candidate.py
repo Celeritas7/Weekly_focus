@@ -1093,6 +1093,69 @@ def check_hosted_candidate(admin,connect,pwd):
             assert "SYNTHETIC_ADDRESS_SECRET" not in json.dumps(address_detail("__v:jp")[4])
             print("PASS A2C structured addresses: shape-bound fields, normalized input, old references and source extensions retained, scoped projection and exact replay")
 
+            # New structured addresses use the same exact atomic order
+            # append, with no legacy name, imported source or secret data.
+            new_jp_id="00000000-0000-4000-8000-000000004840"
+            new_in_id="00000000-0000-4000-8000-000000004841"
+            jp_new={"kind":"create_vault","id":"__v:"+new_jp_id,"category":"addr","title":"New Japan fixture",
+                "folder":"References","country":"JP","address":{"last":"SYNTHETIC_NEW_SURNAME","first":"Fixture",
+                "last_kana":"ヤマダ","first_kana":"","postal_code":"123-4567","prefecture":"東京都","city":"",
+                "street":"Example street","building":"","romaji":"Example\nAddress","ph":"","note":""}}
+            in_new={"kind":"create_vault","id":"__v:"+new_in_id,"category":"addr","title":"New India fixture",
+                "folder":"","country":"IN","address":{"name":"Fixture","house":"SYNTHETIC_NEW_HOUSE","street":"",
+                "city":"","district":"","state":"","pin":"123456","ph":"","note":""}}
+            def create_address(n,base,change,board=address_scope):
+                return rename_meta(n,base,change,board=board)
+            before_new=db.execute("select * from public.weekly_focus_entries where board_id=%s and item_key<>'__board' order by item_key",(address_scope,)).fetchall()
+            assert ancillary(address_scope)[4]["recordCreate"]=={"chat":True,"vault":True}
+            missing={k:v for k,v in jp_new["address"].items() if k!="city"}
+            for op,change in (
+                (4842,{**jp_new,"country":"_"}),(4843,{**jp_new,"country":"IN"}),
+                (4844,{**jp_new,"country":"US"}),(4845,{**jp_new,"address":missing}),
+                (4846,{**jp_new,"address":{**jp_new["address"],"name":"Legacy name"}}),
+                (4847,{**jp_new,"address":{**jp_new["address"],"pin":"123456"}}),
+                (4848,{**jp_new,"address":{**jp_new["address"],"ctry":"JP"}}),
+                (4849,{**jp_new,"address":{**jp_new["address"],"postal_code":"1234567"}}),
+                (4850,{**jp_new,"address":{**jp_new["address"],"last_kana":"やまだ"}}),
+                (4851,{**in_new,"address":{**in_new["address"],"pin":"１２３４５６"}}),
+                (4852,{**in_new,"address":{**in_new["address"],"pin":"12345"}}),
+                (4853,{**jp_new,"address":{**jp_new["address"],"x":[]}}),
+                (4854,{**jp_new,"address":{**jp_new["address"],"old":{"a1":"old"}}}),
+                (4855,{**jp_new,"src":{"app":"tapal"}}),(4856,{**jp_new,"title":"Ｆｉｘｔｕｒｅ"}),
+                (4857,{**jp_new,"address":{**jp_new["address"],"last":123}}),
+                (4858,{**jp_new,"note":"extra"})):
+                assert create_address(op,8,change)==("refused",None),op
+            assert create_address(4859,59,jp_new,"unsupported")==("blocked",59)
+            assert create_address(4860,8,jp_new)==("applied",9)
+            assert create_address(4860,8,jp_new)==("replayed",9)
+            assert create_address(4860,8,{**jp_new,"title":"Changed"})==("id-reused",9)
+            assert create_address(4861,9,jp_new)==("blocked",9)
+            assert create_address(4862,8,in_new)==("conflict",9)
+            assert create_address(4863,9,in_new)==("applied",10)
+            board_after=json.loads(json.dumps(address_board))
+            board_after["meta"]["vord"].extend([new_jp_id,new_in_id])
+            assert address_saved("__board")==(3,board_after)
+            assert db.execute("select * from public.weekly_focus_entries where board_id=%s and item_key<>'__board' and not (item_key=any(%s)) order by item_key",
+                (address_scope,[jp_new["id"],in_new["id"]])).fetchall()==before_new
+            for change in (jp_new,in_new):
+                rev,stored=address_saved(change["id"])
+                assert rev==1 and stored["u"]>0
+                assert stored=={"r":{"id":change["id"][4:],"cat":"addr","f":{**change["address"],"ctry":change["country"],"t":change["title"]},
+                    "fold":change["folder"] or None,"u":stored["u"]},"u":stored["u"]}
+                selected=address_detail(change["id"])[4]
+                assert selected["addressShape"]==change["country"] and selected["revision"]==1
+                assert selected["fields"]=={"title":change["title"],"folder":change["folder"],
+                    **{"addr_"+k:v for k,v in change["address"].items()}}
+            projection=ancillary(address_scope)
+            assert projection[3]==10
+            assert len(projection[4]["recordState"]["records"])==len(address_rows)+2
+            for private in ("SYNTHETIC_NEW_SURNAME","SYNTHETIC_NEW_HOUSE","New Japan fixture","New India fixture"):
+                assert private not in json.dumps(projection[4])
+            assert address_edit(4864,10,jp_new["id"],"addr_postal_code","987-6543")==("applied",11)
+            assert address_detail(jp_new["id"])[4]["fields"]["addr_postal_code"]=="987-6543"
+            assert address_saved("__board")==(3,board_after)
+            print("PASS A2C structured address creation: exact original JP/IN templates, atomic append, replay and validation, existing private records preserved")
+
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -1120,6 +1183,8 @@ def check_hosted_candidate(admin,connect,pwd):
             assert not db.execute("select * from public.wf_rev_read_record_editor('unsupported','__v:restore')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_layout('mixed-due')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_editor('mixed-address','__v:jp')").fetchall()
+            assert db.execute("select * from public.wf_rev_change_ancillary('mixed-address',%s,%s,11,%s::jsonb)",
+                (EPOCH,UUID(int=4865),json.dumps(jp_new))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('mixed-address',%s,%s,8,%s::jsonb)",
                 (EPOCH,UUID(int=4830),json.dumps(dict(kind="edit_record",id="__v:jp",field="addr_postal_code",value="123-4567")))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('mixed-due',%s,%s,15,%s::jsonb)",(EPOCH,UUID(int=283),json.dumps(folder))).fetchone()==("refused",None)
@@ -1155,7 +1220,9 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(84,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(87,)
+    assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=4860),)).fetchone()==(
+      {"id":jp_new["id"],"orderField":"vord","previousOrder":address_board["meta"]["vord"],"previousPresent":True},)
     assert admin.execute("select retained->>'previous' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=4820),)).fetchone()==("100-0000",)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=276),)).fetchone()==({"field":"cord","previous":["old-chat",reserved_order_id,chat_id],"previousPresent":True},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=236),)).fetchone()==({"id":new_chat["id"],"orderField":"cord","previousOrder":["old-chat",reserved_order_id],"previousPresent":True},)
