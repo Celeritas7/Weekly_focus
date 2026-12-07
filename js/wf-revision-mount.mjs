@@ -22,7 +22,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({rpc(name,args){
@@ -329,9 +329,12 @@ const ANCILLARY="__ancillary";
 // and the original link's other fields are never rewritten.
 const safeGoalUrl=url=>typeof url==="string"&&url.length<=2048&&
   /^https?:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?(?:[/?#][^\s\u0000-\u001f\u007f-\u009f]*)?$/.test(url)&&!url.includes("\\");
+const recordKey=id=>typeof id==="string"&&Array.from(id).length<=256&&/^(__v|__c):[^\u0000-\u001f\u007f-\u009f]+$/.test(id);
 export function validAncillaryChange(change){
   if(!object(change)||!text(change.id))return false;
   const keys=Object.keys(change).sort().join(",");
+  if(change.kind==="restore_record")return keys==="id,kind"&&recordKey(change.id);
+  if(change.kind==="set_chat_star")return keys==="id,kind,on"&&recordKey(change.id)&&change.id.startsWith("__c:")&&typeof change.on==="boolean";
   if(change.kind==="set_lead")return keys==="id,item,kind"&&
     (change.item===null||item(change.item)&&change.item!=="app:cost-requests");
   if(change.kind==="set_group_archived")return keys==="id,kind,on"&&typeof change.on==="boolean";
@@ -350,6 +353,27 @@ export function validAncillaryChange(change){
   return typeof change.name==="string"&&change.name===change.name.trim()&&
     change.name.length>0&&Array.from(change.name).length<=80&&!/[\u0000-\u001f\u007f-\u009f]/.test(change.name);
 }
+export function validRecordState(state){
+  return object(state)&&Object.keys(state).sort().join(",")==="held,records"&&version(state.held)&&
+    Array.isArray(state.records)&&state.records.every(r=>object(r)&&
+      Object.keys(r).sort().join(",")==="id,revision,starred,trashed"&&recordKey(r.id)&&
+      version(r.revision)&&r.revision>0&&typeof r.trashed==="boolean"&&
+      (r.id.startsWith("__v:")?r.starred===null:typeof r.starred==="boolean"))&&
+    new Set(state.records.map(r=>r.id)).size===state.records.length;
+}
+// Labels are an ephemeral display result, NOT a durable snapshot or queue
+// payload. Require the exact record set and board revision before rendering.
+export function validateRecordLabels(rows,{owner,board,epoch},ancillary){
+  const row=Array.isArray(rows)&&rows.length===1?rows[0]:null;
+  if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||
+     !ancillary||row.revision!==ancillary.revision||!validRecordState(ancillary.payload.recordState)||
+     !Array.isArray(row.payload)||row.payload.some(x=>!object(x)||Object.keys(x).sort().join(",")!=="id,label"||
+       !recordKey(x.id)||!text(x.label)||Array.from(x.label).length>120)||
+     new Set(row.payload.map(x=>x.id)).size!==row.payload.length||
+     canonical(row.payload.map(x=>x.id).sort())!==canonical(ancillary.payload.recordState.records.map(x=>x.id).sort()))
+    throw Error("Record labels could not be verified");
+  return new Map(row.payload.map(x=>[x.id,x.label]));
+}
 export function validateAncillaryRows(rows,{owner,board,epoch}){
   const row=Array.isArray(rows)&&rows.length===1?rows[0]:null;
   const list=items=>Array.isArray(items)&&items.every(x=>object(x)&&Object.keys(x).sort().join(",")==="id,name"&&text(x.id)&&text(x.name))&&
@@ -360,7 +384,8 @@ export function validateAncillaryRows(rows,{owner,board,epoch}){
     new Set(values.map(l=>l.id)).size===values.length;
   if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||
      !version(row.revision)||row.revision<1||!object(row.payload)||
-     Object.keys(row.payload).sort().join(",")!=="archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,restoreReady"||
+     Object.keys(row.payload).sort().join(",")!=="archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady"||
+     !validRecordState(row.payload.recordState)||
      !(row.payload.goals===null||list(row.payload.goals))||!list(row.payload.groups)||
      !ids(row.payload.liveGroups)||row.payload.liveGroups.some(id=>!row.payload.groups.some(g=>g.id===id))||
      !ids(row.payload.archiveReady)||row.payload.archiveReady.some(id=>!row.payload.liveGroups.includes(id))||
@@ -378,6 +403,11 @@ export function validateAncillaryRows(rows,{owner,board,epoch}){
 export function eligibleAncillaryChange(row,change){
   if(!validAncillaryChange(change)||!row||row.revision>=Number.MAX_SAFE_INTEGER)return false;
   const p=row.payload;
+  if(["restore_record","set_chat_star"].includes(change.kind)){
+    const record=p?.recordState?.records.find(x=>x.id===change.id);
+    return !!record&&record.revision<Number.MAX_SAFE_INTEGER&&
+      (change.kind==="restore_record"?record.trashed:!record.trashed&&record.starred!==change.on);
+  }
   if(change.kind==="set_group_archived")
     return (change.on?p?.archiveReady:p?.restoreReady)?.includes(change.id)===true;
   if(change.kind==="set_lead"){
@@ -412,7 +442,7 @@ export function eligibleAncillaryChange(row,change){
 export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
     throw Error("Verified mixed-board scope required");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -438,12 +468,13 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // the same revision accept expansion only if both original lists match.
     // Preserve that original snapshot until a newer observed revision.
     const keys=old&&object(old.payload)?Object.keys(old.payload).sort().join(","):"";
-    const oldProjection=old&&["goals,groups","assignments,goals,groups,liveGroups"].includes(keys)&&
+    const oldProjection=old&&["goals,groups","assignments,goals,groups,liveGroups","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,restoreReady"].includes(keys)&&
       canonical(old.payload)===canonical(Object.fromEntries(Object.keys(old.payload).map(k=>[k,observed.payload[k]])));
     if(old&&(old.revision>observed.revision||old.revision===observed.revision&&
        !oldProjection&&canonical(old.payload)!==canonical(observed.payload)))
       throw Error("Ancillary observation differs; retained work kept");
     await queue.observe(ANCILLARY,observed.revision,observed.payload);guard();
+    if(recordLabels&&recordLabels.revision!==observed.revision)recordLabels=null;
     ancillary=observed;return observed;
   }
   const isAncillaryOp=o=>object(o)&&!o.batch&&o.item===ANCILLARY&&uuid(o.id)&&
@@ -508,7 +539,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";paint();
+    busy=true;error="";recordLabels=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
@@ -543,6 +574,16 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   evidence.append(summary,raw);
   const list=add("div","","mixed-completion-projects");
   const metadata=add("div","","mixed-ancillary");
+  const recordsPanel=add("div","","mixed-records");
+  function revealRecords(){
+    if(!ready())return;
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary)throw Error("Record review is held");
+      await admitMixed();
+      const labels=validateRecordLabels(await scopedRead(scope,"read_record_labels",{p_board:board}),scope,ancillary);
+      guard();recordLabels={revision:ancillary.revision,labels};
+    });
+  }
   function submitAncillary(row,change){
     if(!ready()||!eligibleAncillaryChange(row,change))return;
     const retained=copy(change);
@@ -590,7 +631,37 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     keep.disabled=busy||!online()||!!error||!handoffState.clear;
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
-    list.replaceChildren();metadata.replaceChildren();
+    list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();
+    if(!online()||busy||error)recordLabels=null;
+    if(ancillary){
+      const recordHeading=document.createElement("strong");recordHeading.textContent="Vault and Chats record recovery";recordsPanel.append(recordHeading);
+      const state=ancillary.payload.recordState;
+      const count=document.createElement("p");count.textContent=state.records.length+" verified records · "+state.held+" held for review. Labels are not saved to this device.";
+      recordsPanel.append(count);
+      if(state.records.length){
+        taskControl(recordsPanel,"Load record labels",ready(),revealRecords);
+        if(recordLabels&&recordLabels.revision===ancillary.revision){
+          const hide=document.createElement("button");hide.type="button";hide.textContent="Hide record labels";
+          hide.onclick=()=>{recordLabels=null;paint();};recordsPanel.append(hide);
+          for(const record of state.records){
+            const line=document.createElement("div"),label=recordLabels.labels.get(record.id);
+            const title=document.createElement("span");title.textContent=(record.id.startsWith("__v:")?"Vault: ":"Chat: ")+label+(record.trashed?" · in trash":"");
+            line.append(title);
+            if(record.trashed){
+              const change={kind:"restore_record",id:record.id};
+              taskControl(line,"Restore record: "+label,ready()&&eligibleAncillaryChange(ancillary,change),()=>{
+                if(confirm("Restore this retained record? Its saved content remains unchanged."))submitAncillary(ancillary,change);
+              });
+            }else if(record.id.startsWith("__c:")){
+              const change={kind:"set_chat_star",id:record.id,on:!record.starred};
+              taskControl(line,(record.starred?"Unstar chat: ":"Star chat: ")+label,
+                ready()&&eligibleAncillaryChange(ancillary,change),()=>submitAncillary(ancillary,change));
+            }
+            recordsPanel.append(line);
+          }
+        }
+      }
+    }
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Goals and focus groups";metadata.append(heading);
       for(const [kind,label,records] of [["rename_goal","goal",ancillary.payload.goals],["rename_group","group",ancillary.payload.groups]]){
@@ -815,11 +886,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,
