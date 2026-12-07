@@ -1070,8 +1070,30 @@ def check_mounted_revision(connect,browser):
         pc.get_by_label("New record title",exact=True).fill("Browser prompt")
         pc.get_by_label("New record prompt",exact=True).fill("SYNTHETIC_NEW_BODY")
         pc.get_by_label("New record tool",exact=True).select_option("Other")
-        click(pc,"Create record")
+        # Deliberately hold the same Web Lock used by the durable outbox.
+        # The UI must leave its old ready state synchronously, before the
+        # local write or any RPC can finish. This reproduces the race.
+        before_create_calls=len([c for c in calls if c[1]=="change_ancillary"])
+        pc.evaluate("""async key=>{
+          await new Promise((entered,reject)=>{
+            navigator.locks.request(key,()=>new Promise(release=>{
+              window.fixtureReleaseNewRecord=release;
+              entered();
+            })).catch(reject);
+          });
+        }""",mixed_key)
+        try:
+            click(pc,"Create record")
+            status(pc,"Retaining new record draft…")
+            expect(records_panel.get_by_role("button",name="Create record",exact=True)).to_be_disabled()
+            expect(pc.get_by_label("New record prompt",exact=True)).to_have_value("SYNTHETIC_NEW_BODY")
+            assert len([c for c in calls if c[1]=="change_ancillary"])==before_create_calls
+            assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        finally:
+            pc.evaluate("""()=>{const release=window.fixtureReleaseNewRecord;delete window.fixtureReleaseNewRecord;release();}""")
         status(pc,"Mixed checklist ready · other records retained")
+        assert len([c for c in calls if c[1]=="change_ancillary"])==before_create_calls+1
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         new_vault=[c for c in calls if c[1]=="change_ancillary"][-1][2]["p_change"]
         assert new_vault["kind"]=="create_vault" and new_vault["category"]=="prompt"
         assert record_order["vault"]==original_order["vault"]+[new_vault["id"][4:]]

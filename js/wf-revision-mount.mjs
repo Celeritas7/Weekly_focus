@@ -763,11 +763,24 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   async function retainNewRecord(observed,change,message){
     if(!ready()||!eligibleAncillaryChange(observed,change)||ancillary.revision!==observed.revision)return;
     busy=true;
+    // Local persistence is asynchronous (including acquisition of the
+    // outbox lock). Never advertise a ready board while that is pending.
+    // Keep the form attached until the write is confirmed so a storage
+    // refusal cannot erase the user's input.
+    status.textContent="Retaining new record draft…";
+    sync.disabled=true;
+    const controls=Array.from(message.parentElement.querySelectorAll("input,select,textarea,button")).filter(el=>!el.disabled);
+    for(const el of controls)el.disabled=true;
     try{
       handoff.assertClear();
       await ancillaryQueue.enqueue(ANCILLARY,observed.revision,{field:"ancillary",change:copy(change)});
     }catch{
-      if(inScope())message.textContent="Could not retain this draft. Your input is still here; review and retry.";
+      if(inScope()){
+        for(const el of controls)el.disabled=false;
+        message.textContent="Could not retain this draft. Review and retry before leaving the form.";
+        status.textContent=online()?"New record draft not retained · review and retry":"Offline · new record draft not retained";
+        sync.disabled=!online();
+      }
       return;
     }finally{busy=false;}
     if(inScope())run();
