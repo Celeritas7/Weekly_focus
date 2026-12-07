@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the ten namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the twelve namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,10);assert.equal(client.from,undefined);
+  assert.equal(calls.length,12);assert.equal(client.from,undefined);
 });
 
 
@@ -179,4 +179,95 @@ test("ordinary offline drafts require matching saved admission and cache, never 
   assert.equal(storage.getItem(cacheKey),cache);
   assert.equal(storage.getItem(outbox),'{"entry:app:one":{"saved":true}}');
   assert.equal(storage.getItem(hint),JSON.stringify({owner:OWNER,board:"weekly",protocol:1}));
+});
+
+
+test("ordinary lifecycle requires fresh target admission, exact result and retained-evidence clearance",async()=>{
+  const {changeOrdinaryBoard,ordinaryBoardName,listInventoryBoards,canOpenOrdinaryDraft}=await import("../js/wf-revision-mount.mjs");
+  const board="new-board",op="22222222-2222-4222-8222-222222222222";
+  const action={board,kind:"create",operation:op},retire={...action,kind:"retire"};
+  let active=true,mode="legacy",status="created",owner=OWNER,answerBoard=board,answerOp=op;
+  const calls=[],storage=scopeStorage();
+  const context={owner:OWNER,board:"source",token:"pinned",current:()=>active,client:{rpc(name,args){
+    calls.push([name,args]);return {setHeader(k,v){
+      assert.equal(k,"Authorization");assert.equal(v,"Bearer pinned");
+      if(name==="list_inventory_boards")return {data:[{board_id:"source"}],error:null};
+      if(name==="read_scope")return disposition(mode,mode==="legacy"?null:EPOCH,OWNER,args.p_board);
+      assert.equal(name,"ordinary_lifecycle");
+      return {data:[{owner_id:owner,board_id:answerBoard,operation:answerOp,status}],error:null};
+    }};
+  }}};
+  for(const name of [""," x","wf-code","WF-any","my-week","my_week","__reserved","a\nb"]){
+    assert.equal(ordinaryBoardName(name),false);
+    assert.equal(await changeOrdinaryBoard(context,{...action,board:name},()=>true,storage),"refused");
+  }
+  assert.equal(await changeOrdinaryBoard(context,action,()=>false,storage),"refused");
+  assert.equal(calls.length,0);
+  assert.equal(await changeOrdinaryBoard(context,action,()=>true,storage),"created");
+  assert.deepEqual(calls,[["read_scope",{p_board:board}],["ordinary_lifecycle",{p_board:board,p_kind:"create",p_operation:op}]]);
+  for(const change of ["owner","board","op","status"]){
+    owner=change==="owner"?OTHER:OWNER;answerBoard=change==="board"?"different":board;
+    answerOp=change==="op"?EPOCH:op;status=change==="status"?"retired":"created";
+    assert.equal(await changeOrdinaryBoard(context,action,()=>true,storage),"unconfirmed");
+  }
+  owner=OWNER;answerBoard=board;answerOp=op;status="created";
+  const pending="wf_outbox:"+OWNER+":"+board,otherPending="wf_outbox:"+OTHER+":"+board;
+  storage.setItem(otherPending,"retained other owner");
+  storage.setItem(pending,'{"entry:app:one":{"saved":true}}');
+  let before=calls.length;
+  assert.equal(await changeOrdinaryBoard(context,action,()=>true,storage),"local-held");
+  assert.equal(await changeOrdinaryBoard(context,retire,()=>true,storage),"local-held");
+  assert.equal(calls.length,before);
+  assert.equal(storage.getItem(pending),'{"entry:app:one":{"saved":true}}');
+  storage.setItem(pending,"{}");
+  const cacheKey="wf_cache:"+OWNER+":"+board,cache={v:1,inv:{apps:[],study:[],office:[]},entries:{},meta:{cchats:[]},t:[]};
+  storage.setItem(cacheKey,JSON.stringify({...cache,entries:{"app:one":{notes:"keep"}}}));
+  assert.equal(await changeOrdinaryBoard(context,retire,()=>true,storage),"local-held");
+  storage.setItem(cacheKey,JSON.stringify(cache));
+  assert.equal(await changeOrdinaryBoard(context,action,()=>true,storage),"local-held");
+  mode="revision";before=calls.length;
+  assert.equal(await changeOrdinaryBoard(context,retire,()=>true,storage),"held");
+  assert.equal(calls.length,before+1);
+  assert.equal(storage.getItem(otherPending),"retained other owner");
+  // A protected board can't be cleared by retrying; use a separate store
+  // for the successful empty-board retirement and retained offline evidence.
+  const clean=scopeStorage([[cacheKey,JSON.stringify(cache)],
+    ["wf_ordinary_draft_v1:"+JSON.stringify([OWNER,board]),JSON.stringify({owner:OWNER,board,protocol:1})]]);
+  mode="legacy";status="retired";
+  assert.equal(canOpenOrdinaryDraft({...context,board},clean),true);
+  assert.equal(await changeOrdinaryBoard(context,retire,()=>true,clean),"retired");
+  assert.equal(clean.getItem(cacheKey),JSON.stringify(cache));
+  assert.equal(canOpenOrdinaryDraft({...context,board},clean),false);
+  before=calls.length;
+  assert.equal(await changeOrdinaryBoard(context,action,()=>true,clean),"local-held");
+  assert.equal(calls.length,before);
+  assert.deepEqual(await listInventoryBoards(context),["source"]);
+  active=false;
+  assert.equal(await changeOrdinaryBoard(context,action,()=>true,storage),"refused");
+});
+
+test("ordinary lifecycle rechecks local recovery data after target admission and does not retry uncertain writes",async()=>{
+  const {changeOrdinaryBoard}=await import("../js/wf-revision-mount.mjs");
+  const storage=scopeStorage(),board="fresh",op="33333333-3333-4333-8333-333333333333";
+  const pending="wf_held:"+OWNER+":"+board;
+  let mutate=true,calls=0,active=true;
+  const context={owner:OWNER,board:"source",token:"pinned",current:()=>active,client:{rpc(name,args){
+    calls++;
+    return {async setHeader(){
+      if(name==="read_scope"){
+        if(mutate)storage.setItem(pending,'{"inv":{"keep":true}}');
+        return disposition("legacy",null,OWNER,args.p_board);
+      }
+      throw Error("response lost");
+    }};
+  }}};
+  const action={board,kind:"create",operation:op};
+  assert.equal(await changeOrdinaryBoard(context,action,()=>true,storage),"local-held");
+  assert.equal(calls,1);
+  assert.equal(storage.getItem(pending),'{"inv":{"keep":true}}');
+  storage.setItem(pending,"{}");mutate=false;
+  assert.equal(await changeOrdinaryBoard(context,action,()=>true,storage),"unconfirmed");
+  assert.equal(calls,3);
+  const late={...context,client:{rpc(){return {async setHeader(){active=false;return disposition("legacy",null,OWNER,board);}};}}};
+  assert.equal(await changeOrdinaryBoard(late,action,()=>true,storage),"unconfirmed");
 });
