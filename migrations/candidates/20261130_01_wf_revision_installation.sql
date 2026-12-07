@@ -1251,7 +1251,7 @@ BEGIN
    OR (l ? 'off' AND jsonb_typeof(l->'off') IS DISTINCT FROM 'boolean'))
    OR EXISTS(SELECT FROM jsonb_array_elements(p_links) l GROUP BY l->>'id' HAVING count(*)<>1) THEN RETURN NULL; END IF;
  SELECT coalesce(jsonb_agg(jsonb_build_object('id',l->>'id','url',l->>'url',
-   'title',coalesce(nullif(l->>'t',''),l->>'url'),'kind',coalesce(l->>'kind','web'),
+   'title',coalesce(nullif(btrim(l->>'t'),''),l->>'url'),'kind',coalesce(l->>'kind','web'),
    'off',coalesce((l->>'off')::boolean,false),'linked',l ? 'cid') ORDER BY ord),'[]'::jsonb)
  INTO result FROM jsonb_array_elements(p_links) WITH ORDINALITY AS rows(l,ord);
  RETURN result;
@@ -1436,7 +1436,7 @@ BEGIN
    IF NOT FOUND THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
    IF kind='set_lead' THEN
      leads:=wf_revision_private.goal_leads(e.payload);
-     IF leads IS NULL OR (target_item IS NULL AND NOT leads ? target_id)
+     IF leads IS NULL OR (target_item IS NULL AND NOT (leads ? target_id))
        OR (target_item IS NOT NULL AND (leads->>target_id=target_item OR NOT EXISTS(
          SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
          AND x.item_key=target_item AND NOT x.removed AND wf_revision_private.mixed_completion_ready(actor,p_board,target_item)
