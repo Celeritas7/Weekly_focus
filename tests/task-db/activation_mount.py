@@ -40,6 +40,7 @@ def check_mounted_revision(connect,browser):
         insert(admin,SECOND,BOARD,OTHER,"Owner B private project")
     calls=[]; pending=[]; acks=[]; defers=[]; held_scopes=set()
     ordinary_created=set(); ordinary_retired=set()
+    mixed_drop_reply=set()
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
         "row":{"board_id":BOARD,"item_key":ITEM,"payload":{"notes":"Original offline draft"}}}})
     prior=json.dumps({"snapshots":[],"operations":[{"id":"older","item":ITEM,"status":"pending","intent":{"field":"done","value":True}}]})
@@ -203,6 +204,12 @@ def check_mounted_revision(connect,browser):
                     cast="" if name=="complete" else "::jsonb"
                     status,version=db.execute(f"select * from wf_activation.{name}(%s,%s,%s,%s,%s,%s,%s{cast})",
                         (board,args["p_item"],args["p_epoch"],args["p_operation"],args["p_base"],args["p_sub"],tail)).fetchone()
+                if board==MIXED and name=="edit_task" and args["p_change"]["kind"] in mixed_drop_reply:
+                    assert status=="applied"
+                    mixed_drop_reply.remove(args["p_change"]["kind"])
+                    # Return normally to commit the transaction while losing
+                    # the acknowledgment at the synthetic network boundary.
+                    return {"data":None,"error":{"message":"Synthetic lost edit acknowledgment"}}
                 return {"data":[dict(status=status,version=version)],"error":None}
         page.expose_function("fixtureMountRpc",rpc);page.goto("http://localhost/")
         return context,page
@@ -489,17 +496,65 @@ def check_mounted_revision(connect,browser):
         desktop.set_offline(True)
         expect(pc.locator("#revision-mount-status")).to_contain_text("Offline")
         expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Reopen: Root task")).to_be_disabled()
+        expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Add task: Mixed project")).to_be_disabled()
         desktop.set_offline(False)
         status(pc,"Mixed checklist ready · other records retained")
         click(pc,"Reopen: Root task")
         expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Complete: Root task")).to_be_enabled()
         assert saved(board=MIXED)[1]["subtasks"][0]["done"] is False
         assert len(writes())==before_mixed+2
+        # Add and remove are particularly important lost-reply cases:
+        # current eligibility changes when an ID is added or tombstoned.
+        mixed_key="wf_revision_outbox_v2:"+json.dumps([FIRST,MIXED,str(EPOCH)],separators=(",",":"))
+        mixed_drop_reply.add("add")
+        pc.once("dialog",lambda d:d.accept("Mixed new task"))
+        click(pc,"Add task: Mixed project")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        added=saved(board=MIXED)
+        assert len(added[1]["subtasks"])==2
+        new_id=added[1]["subtasks"][1]["id"]
+        add_op=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(add_op)==1 and add_op[0]["intent"]==dict(field="edit",sub=new_id,value=dict(kind="add",title="Mixed new task"))
+        original_add=next(c for c in reversed(writes()) if c[2]["p_board"]==MIXED)
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert writes()[-1]==original_add and saved(board=MIXED)==added
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        pc.once("dialog",lambda d:d.accept("Renamed mixed task"))
+        click(pc,"Rename: Mixed new task")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Park: Renamed mixed task")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert saved(board=MIXED)[1]["subtasks"][1]["lat"] is True
+        click(pc,"Return: Renamed mixed task")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Move up: Renamed mixed task")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [t["id"] for t in saved(board=MIXED)[1]["subtasks"]]==[new_id,"root"]
+        mixed_drop_reply.add("remove")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Remove: Renamed mixed task")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        removed=saved(board=MIXED)
+        assert removed[1]["subtasks"][0]["id"]==new_id and removed[1]["subtasks"][0]["del"] is True
+        assert removed[1]["subtasks"][0]["t"]=="Renamed mixed task"
+        assert removed[1]["subtasks"][1]["id"]=="root"
+        original_remove=writes()[-1]
+        remove_op=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(remove_op)==1 and remove_op[0]["intent"]==dict(field="edit",sub=new_id,value=dict(kind="remove"))
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert writes()[-1]==original_remove and saved(board=MIXED)==removed
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Remove: Renamed mixed task")).to_have_count(0)
+        assert saved()==old_revision and removed[1]["notes"]=="Retain notes: Mixed project"
+        assert len(writes())==before_mixed+10
+        assert all(c[1] in ("complete","edit_task") and c[2]["p_board"]==MIXED for c in writes()[before_mixed:])
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
         expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Complete: Root task")).to_be_disabled()
-        assert len(writes())==before_mixed+2
+        assert len(writes())==before_mixed+10
         held_scopes.discard((FIRST,MIXED))
         select_board(pc,BOARD);status(pc,"Synced · board revision 10")
         assert saved()==old_revision
