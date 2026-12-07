@@ -44,7 +44,9 @@ def check_mounted_revision(connect,browser):
     # Synthetic ancillary endpoint only. The exact installation candidate
     # and preservation of its real rows are checked in hosted_candidate.py.
     ancillary_records={"goals":[{"id":"go_test","name":"Mixed goal"}],
-                       "groups":[{"id":"g_test","name":"Mixed group"}]}
+                       "groups":[{"id":"g_test","name":"Mixed group"}],
+                       "liveGroups":["g_test"],
+                       "assignments":[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}]}
     ancillary_receipts={}
     ancillary_drop_reply=set()
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
@@ -209,10 +211,23 @@ def check_mounted_revision(connect,browser):
                     if args["p_base"]!=current:
                         return {"data":[dict(status="conflict",version=current)],"error":None}
                     c=args["p_change"]
-                    records=ancillary_records[{"rename_goal":"goals","rename_group":"groups"}[c["kind"]]]
-                    target=next(x for x in records if x["id"]==c["id"])
-                    assert set(c)=={"id","kind","name"} and target["name"]!=c["name"]
-                    target["name"]=c["name"]
+                    category="goals" if c["kind"].endswith("_goal") else "groups"
+                    records=ancillary_records[category]
+                    if c["kind"].startswith("rename_"):
+                        target=next(x for x in records if x["id"]==c["id"])
+                        assert set(c)=={"id","kind","name"} and target["name"]!=c["name"]
+                        target["name"]=c["name"]
+                    elif c["kind"].startswith("create_"):
+                        assert set(c)=={"id","kind","name"} and not any(x["id"]==c["id"] for x in records)
+                        records.append({"id":c["id"],"name":c["name"]})
+                        if category=="groups": ancillary_records["liveGroups"].append(c["id"])
+                    else:
+                        assert c["kind"] in ("set_goal","set_group") and set(c)=={"id","kind","item","on"}
+                        assert c["item"]==ITEM and any(x["id"]==c["id"] for x in records)
+                        values=ancillary_records["assignments"][0][category]
+                        assert (c["id"] in values)!=c["on"]
+                        if c["on"]: values.append(c["id"])
+                        else: values.remove(c["id"])
                     ancillary_receipts[op]={"request":args.copy(),"version":current+1}
                     if c["kind"] in ancillary_drop_reply:
                         ancillary_drop_reply.remove(c["kind"])
@@ -672,6 +687,35 @@ def check_mounted_revision(connect,browser):
         expect(metadata.get_by_role("button",name="Rename group: Renamed mixed group",exact=True)).to_be_enabled()
         assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_rename
         assert len(ancillary_receipts)==2 and len([c for c in calls if c[1]=="change_ancillary"])==3
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert saved(board=MIXED)==final and saved()==old_revision
+        # Creation and assignment controls use the same durable queue.
+        # Synthetic transport here; exact SQL retention is tested separately.
+        ancillary_drop_reply.add("create_goal")
+        pc.once("dialog",lambda d:d.accept("Browser goal"))
+        click(pc,"New goal")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        create_call=[c for c in calls if c[1]=="change_ancillary"][-1]
+        assert create_call[2]["p_change"]["kind"]=="create_goal"
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==create_call
+        expect(metadata.get_by_role("button",name="Rename goal: Browser goal",exact=True)).to_be_enabled()
+        pc.once("dialog",lambda d:d.accept("Browser group"))
+        click(pc,"New group")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(metadata.get_by_role("button",name="Rename group: Browser group",exact=True)).to_be_enabled()
+        def association(label,remove=False):
+            pc.get_by_text("Goals and groups for Mixed project",exact=True).click()
+            if remove: pc.once("dialog",lambda d:d.accept())
+            click(pc,label)
+            status(pc,"Mixed checklist ready · other records retained")
+        association("Assign goal: Browser goal · Mixed project")
+        association("Unassign goal: Browser goal · Mixed project",True)
+        association("Assign group: Browser group · Mixed project")
+        association("Unassign group: Browser group · Mixed project",True)
+        assert ancillary_records["assignments"]==[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}]
+        assert len(ancillary_receipts)==8 and len([c for c in calls if c[1]=="change_ancillary"])==10
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         assert saved(board=MIXED)==final and saved()==old_revision
         desktop.set_offline(True)

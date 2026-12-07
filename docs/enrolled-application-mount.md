@@ -318,3 +318,43 @@ remain separate gates.
 Both UNQUALIFIED installation guards and the false release switch stay
 unchanged. No hosted permissions, data, enrollment or activation are
 authorized by this PR.
+
+
+## A2C — Mixed-board goal/group creation and associations
+
+This candidate extends the existing rename endpoints without adding any
+public RPC or browser role. Goal creation appends one newly identified
+definition to an existing valid board metadata row; group creation adds
+one empty, active group with the next ordering value. Existing names,
+IDs, links, notes, ordering and definitions are retained. A missing or
+malformed board metadata row is not reconstructed. The expanded projection
+contains only definition names, IDs, mapped project association IDs,
+lead-goal IDs and live group IDs.
+
+The same board revision serializes checklist and ancillary commands.
+An association command addresses one exact mapped project, one existing
+goal or live group and a boolean desired membership. The goal writer
+changes only the original entry's goals array; a group membership writer
+changes only the exact relationship row. Explicit removal retains the
+prior association evidence in the private operation receipt. Goal removal
+that would unset a lead remains held; group removal that would leave
+only archived memberships remains held, as do archived-group edits and
+membership removal with unreviewed incoming foreign keys. Goal/group
+definition deletion, group archive/restore, lead changes and goal links
+remain separate dependency-sensitive commands, not raw table writes.
+Existing malformed association arrays and unknown IDs are preserved.
+
+The mounted candidate shares the existing one-operation queue and original
+receipt recovery. The earlier name-only snapshot can be read with the
+expanded projection at an unchanged revision only when its two original
+lists still match exactly. The original snapshot remains until a newer
+revision is confirmed. There is no automatic rebase or replay across
+accounts, boards or epochs.
+
+Disposable PostgreSQL tests exercise creation, exact associations,
+lead/visibility holds, row retention, stale conflicts and original receipt
+replay. Mounted Chromium tests use the synthetic ancillary transport
+to exercise the actual controls, including lost creation acknowledgment.
+Hosted catalog dependencies, triggers, and physical-device behavior remain
+unqualified. No production change is authorized: both installation guards
+remain UNQUALIFIED and the revision release switch remains false.
