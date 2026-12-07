@@ -784,7 +784,7 @@ def check_hosted_candidate(admin,connect,pwd):
                 return db.execute("select * from public.wf_rev_read_record_editor(%s,%s)",(board,key)).fetchone()
             assert editor("__v:restore")== (UUID(FIRST),"unsupported",EPOCH,46,{"id":"__v:restore","revision":2,
                 "fields":{"title":"Vault recovery","folder":"","note":"","body":"SYNTHETIC_VAULT_PRIVATE"}})
-            assert editor("__c:star")[4]=={"id":"__c:star","revision":3,"fields":{"title":"Chat favourite","folder":"Keep","url":"https://example.invalid/private-star"}}
+            assert editor("__c:star")[4]=={"id":"__c:star","revision":3,"fields":{"title":"Chat favourite","folder":"Keep","url":"https://example.invalid/private-star","tag":"","hue":""}}
             assert editor("__v:inline") is None and editor("__v:one") is None and editor("__v:restore","legacy") is None
             denied(db,"select * from wf_revision_private.read_record_editor('unsupported','__v:restore')")
             edit={"kind":"edit_record","id":"__v:restore","field":"body","value":"New prompt body"}
@@ -824,6 +824,59 @@ def check_hosted_candidate(admin,connect,pwd):
             assert db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key not in ('__v:restore','__c:star') order by item_key").fetchall()==before_others
             print("PASS A2C selected Vault/Chats edits: field and clock fences, isolated projection, exact old values, no-op, replay, stale and identity holds")
 
+            # Single-record soft deletion, exact tag/hue semantics and
+            # independent row fence preservation. No purge or physical removal.
+            tag={"kind":"edit_record","id":"__c:star","field":"tag","value":"ca"}
+            hue={**tag,"field":"hue","value":"290"}
+            trash={"kind":"trash_record","id":"__v:restore"}
+            assert rename_meta(210,51,{**tag,"value":"other"})==("refused",None)
+            assert rename_meta(211,51,{**hue,"value":"360"})==("refused",None)
+            assert rename_meta(212,51,{**hue,"value":290})==("refused",None)
+            assert rename_meta(213,51,{**tag,"id":"__v:restore"})==("refused",None)
+            assert rename_meta(214,51,{**trash,"del":1})==("refused",None)
+            assert rename_meta(215,51,{**trash,"kind":"purge_record"})==("refused",None)
+            assert rename_meta(216,51,{**trash,"id":"__v:inline"})==("blocked",51)
+            assert rename_meta(217,51,tag)==("applied",52)
+            assert rename_meta(217,51,tag)==("replayed",52)
+            assert rename_meta(218,51,hue)==("conflict",52)
+            assert rename_meta(219,52,hue)==("applied",53)
+            rev,decorated=saved_record("__c:star")
+            expected=json.loads(json.dumps(chat_after))
+            expected["u"]=decorated["u"]
+            expected["r"].update(u=decorated["u"],tag="ca",hue=290)
+            assert rev==7 and decorated==expected
+            assert editor("__c:star")[4]["fields"]["tag"]=="ca" and editor("__c:star")[4]["fields"]["hue"]=="290"
+            assert rename_meta(220,53,{**tag,"value":""})==("applied",54)
+            assert rename_meta(221,54,{**hue,"value":""})==("applied",55)
+            rev,cleared=saved_record("__c:star")
+            expected=json.loads(json.dumps(chat_after))
+            expected["u"]=cleared["u"]
+            expected["r"].update(u=cleared["u"],tag=None)
+            assert rev==9 and cleared==expected and "hue" not in cleared["r"]
+            assert editor("__c:star")[4]["fields"]["tag"]=="" and editor("__c:star")[4]["fields"]["hue"]==""
+            assert rename_meta(222,55,trash)==("applied",56)
+            assert rename_meta(222,55,trash)==("replayed",56)
+            assert rename_meta(223,56,trash)==("blocked",56)
+            assert rename_meta(224,56,edit)==("blocked",56)
+            assert editor("__v:restore") is None
+            rev,tombstone=saved_record("__v:restore")
+            assert rev==6 and tombstone["u"]>vault_after["u"] and tombstone["del"]==tombstone["u"]
+            assert {k:v for k,v in tombstone.items() if k not in ("u","del")}=={k:v for k,v in vault_after.items() if k!="u"}
+            assert next(x for x in ancillary()[4]["recordState"]["records"] if x["id"]=="__v:restore")["trashed"] is True
+            assert rename_meta(225,56,{"kind":"restore_record","id":"__v:restore"})==("applied",57)
+            rev,restored=saved_record("__v:restore")
+            assert rev==7 and restored["u"]>tombstone["u"] and {k:v for k,v in restored.items() if k!="u"}=={k:v for k,v in vault_after.items() if k!="u"}
+            assert rename_meta(226,57,{**trash,"id":"__c:star"})==("applied",58)
+            rev,chat_trash_now=saved_record("__c:star")
+            assert rev==10 and chat_trash_now["del"]==chat_trash_now["u"] and chat_trash_now["r"]==cleared["r"]
+            assert rename_meta(227,58,{**tag,"value":"td"})==("blocked",58)
+            assert rename_meta(228,58,{"kind":"restore_record","id":"__c:star"})==("applied",59)
+            rev,chat_restored=saved_record("__c:star")
+            assert rev==11 and chat_restored["u"]>chat_trash_now["u"] and {k:v for k,v in chat_restored.items() if k!="u"}=={k:v for k,v in cleared.items() if k!="u"}
+            assert db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key not in ('__v:restore','__c:star') order by item_key").fetchall()==before_others
+            denied(db,"delete from public.weekly_focus_entries where board_id='unsupported' and item_key='__c:star'")
+            print("PASS A2C record management: exact tag/colour, reversible trash, no physical removal, replay and stale/foreign/held guards")
+
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -849,6 +902,7 @@ def check_hosted_candidate(admin,connect,pwd):
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
             assert not db.execute("select * from public.wf_rev_read_record_editor('unsupported','__v:restore')").fetchall()
+            assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,59,%s::jsonb)",(EPOCH,UUID(int=229),json.dumps({"kind":"trash_record","id":"__v:restore"}))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,51,%s::jsonb)",(EPOCH,UUID(int=196),json.dumps({"kind":"edit_record","id":"__v:restore","field":"title","value":"Foreign"}))).fetchone()==("refused",None)
             assert not db.execute("select * from public.wf_rev_read_special_details('unsupported')").fetchall()
             assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,46,%s::jsonb)",
@@ -879,7 +933,9 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(56,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(64,)
+    assert admin.execute("select retained->>'previousPresent' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=222),)).fetchone()==("false",)
+    assert admin.execute("select retained->>'previous' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=221),)).fetchone()==("290",)
     assert admin.execute("select retained->>'previous' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=190),)).fetchone()==("SYNTHETIC_VAULT_PRIVATE",)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=181),)).fetchone()==(
       {"key":"__inbox","record":{**inbox_note,"day":"2026-12-09","loc":"Office"},"destination":str(UUID(int=181))},)

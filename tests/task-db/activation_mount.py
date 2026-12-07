@@ -55,7 +55,7 @@ def check_mounted_revision(connect,browser):
                                        "inbox":{"revision":1,"items":[{"id":"inbox-old"}]}}}
     special_details={"timeline":[{"id":"note-old","text":"SYNTHETIC Timeline note","ts":"2026-12-07T10:00","loc":"Home","done":False}],
                      "inbox":[{"id":"inbox-old","text":"SYNTHETIC Inbox item","day":"","loc":""}]}
-    record_editors={"__c:star":{"title":"SYNTHETIC Chat label","folder":"Original folder","url":"https://example.invalid/private-original"},
+    record_editors={"__c:star":{"title":"SYNTHETIC Chat label","folder":"Original folder","url":"https://example.invalid/private-original","tag":"","hue":""},
                     "__v:restore":{"title":"SYNTHETIC Vault label","folder":"","body":"SYNTHETIC Private original prompt","note":""}}
     ancillary_receipts={}
     ancillary_drop_reply=set()
@@ -263,11 +263,14 @@ def check_mounted_revision(connect,browser):
                                 t["items"]=[dict(id=x["id"],done=x["done"]) for x in special_details["timeline"]]
                         state["revision"]+=1
                         state["items"]=[dict(id=x["id"],done=x["done"]) if k=="timeline" else dict(id=x["id"]) for x in details]
-                    elif c["kind"] in ("restore_record","set_chat_star","edit_record"):
+                    elif c["kind"] in ("restore_record","trash_record","set_chat_star","edit_record"):
                         record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==c["id"])
                         if c["kind"]=="restore_record":
                             assert set(c)=={"kind","id"} and record["trashed"]
                             record["trashed"]=False
+                        elif c["kind"]=="trash_record":
+                            assert set(c)=={"kind","id"} and not record["trashed"]
+                            record["trashed"]=True
                         elif c["kind"]=="edit_record":
                             assert set(c)=={"kind","id","field","value"} and not record["trashed"]
                             assert c["field"] in record_editors[c["id"]]
@@ -977,6 +980,49 @@ def check_mounted_revision(connect,browser):
         expect(records_panel.get_by_label("Record prompt",exact=True)).to_have_count(0)
         desktop.set_offline(False)
         status(pc,"Mixed checklist ready · other records retained")
+        # Original tag and colour choices, typed metadata only; interrupted
+        # Trash response reuses the exact operation and preserves the record.
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Edit record: SYNTHETIC Chat label")
+        status(pc,"Mixed checklist ready · other records retained")
+        records_panel.get_by_label("Record tag",exact=True).select_option("cw")
+        click(pc,"Save tag")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Edit record: SYNTHETIC Chat label")
+        status(pc,"Mixed checklist ready · other records retained")
+        records_panel.get_by_label("Record colour",exact=True).select_option("255")
+        click(pc,"Save colour")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert record_editors["__c:star"]["tag"]=="cw" and record_editors["__c:star"]["hue"]=="255"
+        before_trash=dict(record_editors["__v:restore"])
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        # Cancelling the confirmation sends no operation.
+        pc.once("dialog",lambda d:d.dismiss())
+        count_before=len(ancillary_receipts)
+        click(pc,"Move to Trash: SYNTHETIC Vault label")
+        assert len(ancillary_receipts)==count_before
+        ancillary_drop_reply.add("trash_record")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Move to Trash: SYNTHETIC Vault label")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending)==1 and pending[0]["intent"]==dict(field="ancillary",change=dict(kind="trash_record",id="__v:restore"))
+        original_trash=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_trash
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(records_panel.get_by_role("button",name="Edit record: SYNTHETIC Vault label",exact=True)).to_have_count(0)
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Restore record: SYNTHETIC Vault label")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert record_editors["__v:restore"]==before_trash
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")

@@ -519,3 +519,42 @@ tag/colour and folder-definition management, deletion, legacy inline
 migration, Tapal compatibility and full offline editing are deferred.
 Both UNQUALIFIED guards and the false production release switch remain.
 No hosted SQL, permission changes, enrollment or activation are authorized.
+
+
+## A2C — Existing record management: reversible Trash and Chat appearance
+
+The candidate admits a one-record Trash command, using the existing
+per-record row, exact board revision and durable operation identity.
+The SQL writer adds a positive numeric deletion timestamp equal to
+the new outer record clock. The protected row fence independently
+requires that every other field (including the complete embedded
+record, its clock, source references, private fields, ordering
+and extensions) remain byte-for-byte equivalent as JSON. Existing
+restoration removes the marker without replacing the record.
+Previous marker presence and clock are retained in private receipts.
+The selected editor and further mutations are held while trashed.
+There is no permanent deletion, purge, batch deletion, or migration
+of inline records in this candidate. Legacy expiry behavior is not
+changed; enrollment retirement and compatibility with legacy trash
+handling require separate qualification before activation.
+
+Chat appearance editing uses the original application's four tag
+codes and nine colour values. The selected editor returns the current
+allowed tag/colour as strings for display only. Typed inputs are
+converted to the original storage representation: a cleared tag
+becomes JSON null, a chosen hue is numeric, and folder colour removes
+only the hue key. Unexpected old tag/colour values are held for that
+field, not rewritten. Other Vault categories do not receive Chat
+appearance commands. The field-level fence checks both edit clocks
+and permits exactly the designated path.
+
+Disposable PostgreSQL, Node and synthetic mounted Chromium tests
+cover the allowed grammar, no-op/stale/foreign/inline holds, original
+field preservation, a cancelled Trash confirmation and lost-response
+replay with restoration. The existing durable projection is unchanged.
+Creation of new separated records, custom folder definitions and
+ordering, credential/structured Vault edits, Tapal compatibility
+and full mixed-board offline editing remain separate pending work.
+Both UNQUALIFIED guards and the false production revision release
+switch remain. No hosted SQL, permissions, enrollment, activation
+or additional expenditure is authorized.

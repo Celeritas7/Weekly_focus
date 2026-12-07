@@ -330,9 +330,14 @@ const ANCILLARY="__ancillary";
 const safeGoalUrl=url=>typeof url==="string"&&url.length<=2048&&
   /^https?:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?(?:[/?#][^\s\u0000-\u001f\u007f-\u009f]*)?$/.test(url)&&!url.includes("\\");
 const recordKey=id=>typeof id==="string"&&Array.from(id).length<=256&&/^(__v|__c):[^\u0000-\u001f\u007f-\u009f]+$/.test(id);
-const recordFields=id=>id.startsWith("__c:")?["title","folder","url"]:["title","folder","url","note","body"];
+const chatTags=Object.freeze({"":"No tag",ca:"Claude AI",cd:"Claude Design",cw:"Cowork",td:"3D Model"});
+const chatHues=Object.freeze({"":"Folder colour","20":"20°","45":"45°","85":"85°","145":"145°","175":"175°","210":"210°","255":"255°","290":"290°","320":"320°"});
+const recordChoices=field=>field==="tag"?chatTags:field==="hue"?chatHues:null;
+const recordFields=id=>id.startsWith("__c:")?["title","folder","url","tag","hue"]:["title","folder","url","note","body"];
 const recordValueOk=(field,v)=>{
   if(typeof v!=="string")return false;
+  const choices=recordChoices(field);
+  if(choices)return Object.hasOwn(choices,v);
   const n=Array.from(v).length;
   if(field==="url")return v===""||safeGoalUrl(v);
   if(field==="title"||field==="folder")return v.trim()===v&&
@@ -366,7 +371,7 @@ export function validAncillaryChange(change){
   }
   if(change.kind==="edit_record")return keys==="field,id,kind,value"&&recordKey(change.id)&&
     recordFields(change.id).includes(change.field)&&recordValueOk(change.field,change.value);
-  if(change.kind==="restore_record")return keys==="id,kind"&&recordKey(change.id);
+  if(["restore_record","trash_record"].includes(change.kind))return keys==="id,kind"&&recordKey(change.id);
   if(change.kind==="set_chat_star")return keys==="id,kind,on"&&recordKey(change.id)&&change.id.startsWith("__c:")&&typeof change.on==="boolean";
   if(change.kind==="set_lead")return keys==="id,item,kind"&&
     (change.item===null||item(change.item)&&change.item!=="app:cost-requests");
@@ -416,7 +421,8 @@ export function validateRecordEditor(rows,{owner,board,epoch},ancillary,id){
   if(!recordKey(id)||!record||record.trashed||record.revision>=Number.MAX_SAFE_INTEGER||
      !object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||row.revision!==ancillary.revision||
      !object(p)||Object.keys(p).sort().join(",")!=="fields,id,revision"||p.id!==id||p.revision!==record.revision||
-     !object(p.fields)||!Object.keys(p.fields).every(k=>recordFields(id).includes(k)&&typeof p.fields[k]==="string"))
+     !object(p.fields)||!Object.keys(p.fields).every(k=>recordFields(id).includes(k)&&typeof p.fields[k]==="string"&&
+       (!recordChoices(k)||recordValueOk(k,p.fields[k]))))
     throw Error("Record editor could not be verified");
   return copy(p);
 }
@@ -490,10 +496,11 @@ export function eligibleAncillaryChange(row,change){
     // The server compares the actual existing day/place, not cached details.
     return true;
   }
-  if(["restore_record","set_chat_star","edit_record"].includes(change.kind)){
+  if(["restore_record","trash_record","set_chat_star","edit_record"].includes(change.kind)){
     const record=p?.recordState?.records.find(x=>x.id===change.id);
     return !!record&&record.revision<Number.MAX_SAFE_INTEGER&&
-      (change.kind==="restore_record"?record.trashed:!record.trashed&&(change.kind==="edit_record"||record.starred!==change.on));
+      (change.kind==="restore_record"?record.trashed:!record.trashed&&
+        (change.kind==="trash_record"||change.kind==="edit_record"||record.starred!==change.on));
   }
   if(change.kind==="set_group_archived")
     return (change.on?p?.archiveReady:p?.restoreReady)?.includes(change.id)===true;
@@ -807,7 +814,13 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
               taskControl(line,(record.starred?"Unstar chat: ":"Star chat: ")+label,
                 ready()&&eligibleAncillaryChange(ancillary,change),()=>submitAncillary(ancillary,change));
             }
-            if(!record.trashed)taskControl(line,"Edit record: "+label,ready()&&record.revision<Number.MAX_SAFE_INTEGER,()=>revealRecordEditor(record));
+            if(!record.trashed){
+              taskControl(line,"Edit record: "+label,ready()&&record.revision<Number.MAX_SAFE_INTEGER,()=>revealRecordEditor(record));
+              const trash={kind:"trash_record",id:record.id};
+              taskControl(line,"Move to Trash: "+label,ready()&&eligibleAncillaryChange(ancillary,trash),()=>{
+                if(confirm("Move this one record to Trash? Its complete original content is retained and it can be restored."))submitAncillary(ancillary,trash);
+              });
+            }
             recordsPanel.append(line);
           }
         }
@@ -815,13 +828,25 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
           const editor=document.createElement("section");editor.setAttribute("aria-label","Selected record editor");
           const caption=document.createElement("p");caption.textContent="Edit one field at a time. Existing values are visible online only. Submitted new values are retained on this device until resolved. Do not enter passwords, keys, or other secrets here.";editor.append(caption);
           const fields=recordEditor.details.fields,id=recordEditor.details.id,observed=ancillary;
-          const names={title:"title",folder:"folder",url:"link",note:"notes",body:"prompt"};
+          const names={title:"title",folder:"folder",url:"link",note:"notes",body:"prompt",tag:"tag",hue:"colour"};
           if(!Object.keys(fields).length){const p=document.createElement("p");p.textContent="No editable fields could be verified.";editor.append(p);}
           for(const field of recordFields(id)){
             if(!Object.hasOwn(fields,field))continue;
-            const wrap=document.createElement("div"),label=document.createElement("label"),input=document.createElement(["note","body"].includes(field)?"textarea":"input");
+            const choices=recordChoices(field);
+            const wrap=document.createElement("div"),label=document.createElement("label"),input=document.createElement(choices?"select":["note","body"].includes(field)?"textarea":"input");
             const labelText="Record "+names[field];label.textContent=labelText;input.setAttribute("aria-label",labelText);
+            if(choices){
+              for(const value of ["",...Object.keys(choices).filter(k=>k!=="")]){
+                const option=document.createElement("option");option.value=value;option.textContent=choices[value];input.append(option);
+              }
+            }
             input.setAttribute("autocomplete","off");input.value=fields[field];if(input.tagName==="TEXTAREA")input.rows=4;
+            if(field==="hue"){
+              const swatch=document.createElement("span");swatch.setAttribute("aria-hidden","true");
+              swatch.style.cssText="display:inline-block;width:1em;height:1em;border-radius:50%;margin-inline:0.5em;border:1px solid currentColor";
+              const preview=()=>{swatch.style.backgroundColor=input.value?"hsl("+input.value+" 65% 50%)":"transparent";};
+              input.addEventListener("change",preview);preview();wrap.append(swatch);
+            }
             label.append(input);wrap.append(label);
             taskControl(wrap,"Save "+names[field],ready(),()=>{
               const value=["note","body"].includes(field)?input.value:input.value.trim();
