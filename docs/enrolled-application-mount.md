@@ -358,3 +358,40 @@ to exercise the actual controls, including lost creation acknowledgment.
 Hosted catalog dependencies, triggers, and physical-device behavior remain
 unqualified. No production change is authorized: both installation guards
 remain UNQUALIFIED and the revision release switch remains false.
+
+
+## A2C — Mixed-board goal links, lead projects and group archive/restore
+
+The candidate extends the existing typed ancillary endpoints without
+adding a public RPC. A goal link can be appended with a fresh identity,
+title and standalone HTTP(S) URL, or toggled inactive/active. Existing
+link order, IDs, attached chat/Code references, unknown fields and source
+records remain intact. Malformed link lists are held. Link removal,
+changing existing destinations, saved-chat attachment creation and
+broader Vault/Chats operations remain separate work.
+
+A lead command sets one existing goal's lead to an exactly mapped project
+already assigned to that goal, or explicitly clears its lead. It does
+not implicitly add or remove a goal membership. Prior lead/link state
+is retained in the private receipt, and the row fence checks that only
+one lead key or one goal's link list changes.
+
+Group archive/restore is reversible and retains group fields, IDs,
+membership and the prior group row in the operation receipt. Archiving
+is allowed only when every member is mapped and has another live group
+(or the group is empty), so no project is hidden and target order is not
+silently pruned. Restore permits mapped members only. Archiving groups
+that would hide a project, definition deletion, and broader visibility
+and target-order transitions remain held.
+
+All operations use the same board revision, exact actor/epoch scope,
+durable operation ID and original receipt replay. Expanded projection
+compatibility accepts an older retained projection at the same revision
+only when its previously observed fields match. Disposable PostgreSQL,
+Node and mounted Chromium regression tests cover these boundaries.
+Browser ancillary responses are synthetic; hosted and physical-device
+acceptance are not established.
+
+The release switch remains false and both installation guards remain
+UNQUALIFIED. No hosted installation, enrollment, permission changes,
+activation or record modifications are authorized.
