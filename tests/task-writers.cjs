@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the sixteen namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the seventeen namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,16);assert.equal(client.from,undefined);
+  assert.equal(calls.length,17);assert.equal(client.from,undefined);
 });
 
 
@@ -480,7 +480,7 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
   const record={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:5,payload:{
     goals:[{id:"g1",name:"Goal one"},{id:"g2",name:"Goal two"}],
     groups:[{id:"f1",name:"Focus one"},{id:"f2",name:"Archived group"}],liveGroups:["f1"],
-    archiveReady:[],restoreReady:["f2"],leads:{g1:"app:one"},recordState:{held:0,records:[]},goalDetails:[
+    archiveReady:[],restoreReady:["f2"],leads:{g1:"app:one"},recordState:{held:0,records:[]},specialState:{timeline:null,inbox:null},goalDetails:[
       {id:"g1",links:[{id:"existing",title:"Original link",url:"https://example.invalid/old",kind:"chat",off:false,linked:true}]},
       {id:"g2",links:[]}],
     assignments:[{item:"app:one",goals:["g1"],groups:["f1","f2"],leadGoals:["g1"]},
@@ -561,7 +561,7 @@ test("record recovery projects only identities and state; private labels require
     {id:"__c:old",revision:1,trashed:true,starred:true}
   ]};
   const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{
-    goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],recordState:state}};
+    goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],recordState:state,specialState:{timeline:null,inbox:null}}};
   const observed=validateAncillaryRows([row],scope);
   assert.equal(validRecordState(state),true);
   for(const bad of [
@@ -593,4 +593,52 @@ test("record recovery projects only identities and state; private labels require
     {...labels,payload:[{...labels.payload[0],secret:"private"},...labels.payload.slice(1)]}])
     assert.throws(()=>validateRecordLabels([bad],scope,observed),/Record labels could not be verified/);
   assert(!JSON.stringify(observed).includes("Private label"));
+});
+
+
+test("Timeline/Inbox operations are exact typed edits, with scoped details outside durable projections",async()=>{
+  const {validSpecialState,validateSpecialDetails,validateAncillaryRows,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const state={timeline:{revision:2,items:[{id:"n1",done:false}]},inbox:{revision:3,items:[{id:"i1"},{id:"i2"}]}};
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{
+    goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],
+    recordState:{held:0,records:[]},specialState:state}};
+  const observed=validateAncillaryRows([row],scope);
+  assert.equal(validSpecialState(state),true);
+  assert.equal(validSpecialState({timeline:null,inbox:null}),true);
+  for(const invalid of [
+    {...state,timeline:{revision:2,items:[{id:"n1",done:false,text:"Private"}]}},
+    {...state,inbox:{revision:3,items:[{id:"i1"},{id:"i1"}]}},
+    {...state,timeline:{revision:0,items:[]}},
+    {...state,inbox:{revision:3,items:[{id:"i1",day:"2026-12-07"}]}},
+    {...state,extra:true}
+  ])assert.equal(validSpecialState(invalid),false);
+  const append={kind:"append_timeline",id:EPOCH,text:"New note"};
+  const complete={kind:"set_timeline_done",id:"n1",on:true};
+  const move={kind:"move_inbox_to_timeline",id:"i1"};
+  for(const change of [append,{...append,kind:"append_inbox"},complete,move,
+    {kind:"set_inbox_day",id:"i1",day:"2028-02-29"},{kind:"set_inbox_loc",id:"i1",loc:"Office"}]){
+    assert.equal(validAncillaryChange(change),true);
+    assert.equal(eligibleAncillaryChange(observed,change),true);
+  }
+  for(const change of [{...append,text:""},{...append,id:"n1"},{...complete,on:"true"},{...move,payload:{}},
+    {kind:"set_inbox_day",id:"i1",day:"2026-02-29"},{kind:"set_inbox_day",id:"i1",day:"2026-12-32"},
+    {kind:"set_inbox_day",id:"i1",day:"0000-01-01"},{kind:"set_inbox_loc",id:"i1",loc:"x".repeat(121)},
+    {kind:"delete_timeline",id:"n1"},{kind:"replace_inbox",id:"i1",items:[]}])
+    assert.equal(validAncillaryChange(change),false);
+  assert.equal(eligibleAncillaryChange(observed,{...complete,on:false}),false);
+  assert.equal(eligibleAncillaryChange(observed,{...move,id:"missing"}),false);
+  const held=validateAncillaryRows([{...row,payload:{...row.payload,specialState:{...state,timeline:null}}}],scope);
+  assert.equal(eligibleAncillaryChange(held,move),false);
+  assert.equal(eligibleAncillaryChange(held,append),false);
+  const details={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{
+    timeline:[{id:"n1",text:"Private note",ts:"2026-12-07T09:00",loc:"Home",done:false}],
+    inbox:[{id:"i1",text:"Private task",day:"",loc:""},{id:"i2",text:"Retain",day:"",loc:""}]}};
+  assert.deepEqual(validateSpecialDetails([details],scope,observed),details.payload);
+  for(const bad of [{...details,owner_id:OTHER},{...details,epoch:OTHER},{...details,revision:8},
+    {...details,payload:{...details.payload,inbox:[...details.payload.inbox].reverse()}},
+    {...details,payload:{...details.payload,timeline:[{...details.payload.timeline[0],done:true}]}},
+    {...details,payload:{...details.payload,timeline:[{...details.payload.timeline[0],extra:true}]}}])
+    assert.throws(()=>validateSpecialDetails([bad],scope,observed),/Timeline\/Inbox details could not be verified/);
+  assert(!JSON.stringify(observed).includes("Private"));
 });
