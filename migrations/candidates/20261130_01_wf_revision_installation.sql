@@ -1397,9 +1397,67 @@ $$;
 -- Existing-record editor: explicitly allow individual fields. Credential,
 -- account/card numbers, arbitrary extensions, shapes and source data are
 -- never projected or replaced. A malformed old field or clock is held.
+
+-- Structured address fields are edited only within the original shape.
+-- Do not infer a new country or transform old address/reference data.
+CREATE FUNCTION wf_revision_private.record_address_shape(p_payload jsonb)
+RETURNS text LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE f jsonb:=p_payload#>'{r,f}'; country jsonb;
+BEGIN
+ IF p_payload#>>'{r,cat}' IS DISTINCT FROM 'addr' OR jsonb_typeof(f) IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ country:=f->'ctry';
+ IF country='"JP"'::jsonb THEN RETURN 'JP'; END IF;
+ IF country='"IN"'::jsonb THEN RETURN 'IN'; END IF;
+ IF country='""'::jsonb THEN RETURN '_'; END IF;
+ IF country IS NULL OR country='null'::jsonb THEN
+   IF (f ? 'a1' AND jsonb_typeof(f->'a1') NOT IN ('string','null'))
+      OR (f ? 'city' AND jsonb_typeof(f->'city') NOT IN ('string','null')) THEN RETURN NULL; END IF;
+   IF coalesce(f->>'a1','')<>'' OR coalesce(f->>'city','')<>'' THEN RETURN '_'; END IF;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE FUNCTION wf_revision_private.record_address_keys(p_shape text)
+RETURNS text[] LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT CASE p_shape WHEN 'JP' THEN ARRAY['last','first','last_kana','first_kana','name','postal_code','prefecture','city','street','building','romaji','ph','note']
+   WHEN 'IN' THEN ARRAY['name','house','street','city','district','state','pin','ph','note']
+   WHEN '_' THEN ARRAY['name','a1','city','ph','note']
+   ELSE ARRAY[]::text[] END
+$$;
+CREATE FUNCTION wf_revision_private.record_editor_fields()
+RETURNS text[] LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT ARRAY['title','folder','url','note','body','tag','hue','addr_last','addr_first','addr_last_kana','addr_first_kana','addr_name','addr_postal_code','addr_prefecture','addr_city','addr_street','addr_building','addr_romaji','addr_ph','addr_note','addr_house','addr_district','addr_state','addr_pin','addr_a1']
+$$;
+-- Validate canonical new values; existing noncanonical text is retained
+-- unchanged until the user explicitly edits that field.
+CREATE FUNCTION wf_revision_private.record_address_value_ok(p_field text,p_value jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE v text:=p_value#>>'{}'; max_len int;
+BEGIN
+ IF p_field IS NULL OR left(p_field,5)<>'addr_' OR NOT (p_field=ANY(wf_revision_private.record_editor_fields()))
+    OR jsonb_typeof(p_value) IS DISTINCT FROM 'string' THEN RETURN false; END IF;
+ max_len:=CASE WHEN p_field='addr_note' THEN 16000 WHEN p_field IN ('addr_a1','addr_romaji') THEN 4000 ELSE 400 END;
+ IF length(v)>max_len OR v<>normalize(v,NFKC) OR v ~ '^[[:space:]]|[[:space:]]$' THEN RETURN false; END IF;
+ IF p_field IN ('addr_note','addr_a1','addr_romaji') THEN
+   IF translate(v,E'\n\r\t','') ~ '[[:cntrl:]]' THEN RETURN false; END IF;
+ ELSIF v ~ '[[:cntrl:]]' THEN RETURN false; END IF;
+ IF p_field='addr_postal_code' THEN RETURN v='' OR v ~ '^[0-9]{3}-[0-9]{4}$'; END IF;
+ IF p_field='addr_pin' THEN RETURN v='' OR v ~ '^[0-9]{6}$'; END IF;
+ IF p_field IN ('addr_last_kana','addr_first_kana') THEN
+   RETURN translate(v,'ぁあぃいぅうぇえぉおかがきぎくぐけげこごさざしじすずせぜそぞただちぢっつづてでとどなにぬねのはばぱひびぴふぶぷへべぺほぼぽまみむめもゃやゅゆょよらりるれろゎわゐゑをんゔゕゖ','ァアィイゥウェエォオカガキギクグケゲコゴサザシジスズセゼソゾタダチヂッツヅテデトドナニヌネノハバパヒビピフブプヘベペホボポマミムメモャヤュユョヨラリルレロヮワヰヱヲンヴヵヶ')=v;
+ END IF;
+ RETURN true;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.record_address_shape(jsonb),
+ wf_revision_private.record_address_keys(text),wf_revision_private.record_editor_fields(),
+ wf_revision_private.record_address_value_ok(text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.record_address_shape(jsonb),
+ wf_revision_private.record_address_keys(text),wf_revision_private.record_editor_fields(),
+ wf_revision_private.record_address_value_ok(text,jsonb) TO wf_revision_writer;
+
 CREATE FUNCTION wf_revision_private.record_edit_path(p_key text,p_payload jsonb,p_field text)
 RETURNS text[] LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE path text[]; cat text:=p_payload#>>'{r,cat}'; inner_clock jsonb:=p_payload#>'{r,u}';
+ address_shape text; address_key text;
 BEGIN
  IF NOT wf_revision_private.record_ready(p_key,p_payload,NULL) OR wf_revision_private.record_trashed(p_payload)
     OR (inner_clock IS NOT NULL AND (jsonb_typeof(inner_clock) IS DISTINCT FROM 'number'
@@ -1407,6 +1465,16 @@ BEGIN
  IF p_field='title' THEN
    path:=CASE WHEN left(p_key,4)='__v:' THEN ARRAY['r','f','t'] ELSE ARRAY['r','t'] END;
  ELSIF p_field='folder' THEN path:=ARRAY['r','fold'];
+ ELSIF left(p_key,4)='__v:' AND cat='addr' AND left(p_field,5)='addr_' THEN
+   address_shape:=wf_revision_private.record_address_shape(p_payload);
+   address_key:=substr(p_field,6);
+   IF address_shape IS NULL OR NOT (address_key=ANY(wf_revision_private.record_address_keys(address_shape))) THEN RETURN NULL; END IF;
+   -- The old one-box Japanese name is editable only when it already
+   -- exists. Editing surname/given name never deletes that old value.
+   IF address_shape='JP' AND address_key='name' AND
+      (jsonb_typeof(p_payload#>'{r,f,name}') IS DISTINCT FROM 'string'
+       OR coalesce(p_payload#>>'{r,f,name}','')='') THEN RETURN NULL; END IF;
+   path:=ARRAY['r','f',address_key];
  ELSIF left(p_key,4)='__c:' AND p_field='tag' THEN
    IF p_payload#>'{r,tag}' IS NOT NULL AND p_payload#>'{r,tag}' NOT IN
      ('null'::jsonb,'""'::jsonb,'"ca"'::jsonb,'"cd"'::jsonb,'"cw"'::jsonb,'"td"'::jsonb) THEN RETURN NULL; END IF;
@@ -1437,6 +1505,7 @@ BEGIN
  END IF;
  IF p_field='folder' AND p_value='null'::jsonb THEN RETURN true; END IF;
  IF jsonb_typeof(p_value) IS DISTINCT FROM 'string' THEN RETURN false; END IF;
+ IF left(p_field,5)='addr_' THEN RETURN wf_revision_private.record_address_value_ok(p_field,p_value); END IF;
  RETURN coalesce(CASE p_field
    WHEN 'title' THEN length(v) BETWEEN 1 AND 400 AND v=btrim(v) AND v !~ '[[:cntrl:]]'
    WHEN 'folder' THEN length(v) BETWEEN 1 AND 80 AND v=btrim(v) AND v !~ '[[:cntrl:]]'
@@ -1796,7 +1865,7 @@ BEGIN
  -- An edit updates exactly one allowed field plus both edit clocks.
  IF p_new#>'{r,u}' IS DISTINCT FROM p_new->'u' OR
     (p_old#>'{r,u}' IS NOT NULL AND p_new->'u'<=p_old#>'{r,u}') THEN RETURN false; END IF;
- FOREACH field IN ARRAY ARRAY['title','folder','url','note','body','tag','hue'] LOOP
+ FOREACH field IN ARRAY wf_revision_private.record_editor_fields() LOOP
    path:=wf_revision_private.record_edit_path(p_key,p_old,field);
    IF path IS NULL THEN CONTINUE; END IF;
    v:=p_new#>path;
@@ -1871,9 +1940,12 @@ RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jso
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
  SELECT s.owner_id,s.board_id,s.epoch,s.revision,jsonb_build_object('id',e.item_key,'revision',e.revision,
    'fields',coalesce((SELECT jsonb_object_agg(f.field,coalesce(e.payload#>>p.path,''))
-     FROM unnest(ARRAY['title','folder','url','note','body','tag','hue']) f(field)
+     FROM unnest(wf_revision_private.record_editor_fields()) f(field)
      CROSS JOIN LATERAL (SELECT wf_revision_private.record_edit_path(e.item_key,e.payload,f.field) AS path) p
-     WHERE p.path IS NOT NULL),'{}'::jsonb))
+     WHERE p.path IS NOT NULL),'{}'::jsonb)) ||
+   CASE WHEN left(e.item_key,4)='__v:' AND e.payload#>>'{r,cat}'='addr'
+     THEN jsonb_build_object('addressShape',coalesce(wf_revision_private.record_address_shape(e.payload),'held'))
+     ELSE '{}'::jsonb END
  FROM wf_revision_private.read_record_states(p_board) s
  JOIN public.weekly_focus_entries e ON e.user_id=s.owner_id AND e.board_id=s.board_id AND e.item_key=p_record
  WHERE EXISTS(SELECT FROM jsonb_array_elements(s.payload->'records') a

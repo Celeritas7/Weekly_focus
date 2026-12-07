@@ -644,3 +644,43 @@ and full offline mixed editing remain separate. Both UNQUALIFIED
 guards and the disabled production release switch remain. No hosted
 SQL, permissions, enrollment, activation or additional expenditure
 is authorized.
+
+
+## A2C — Existing structured Vault address editing
+
+The selected-record editor now admits the original Japan, India and
+legacy one-box address fields. Explicit Japan/India country values and
+the original legacy indicators choose the field set. Ambiguous or
+unrecognized country values hold the structured fields rather than
+assuming a new shape. The existing title/folder edit contract remains
+compatible. An old Japanese one-box name is available only when it
+already exists; surname/given-name edits never delete it.
+
+New address-field inputs follow the original NFKC half-width and kana
+conventions and Japanese postal-code formatting. Optional Japanese
+postal codes must be seven digits in 3-4 form, and Indian PINs six
+digits; invalid old values are not silently repaired. Multiline legacy
+street, romaji and notes fields retain internal line breaks. Server
+validation requires the canonical typed value and the independent
+record fence permits only the exact field plus the original inner and
+outer edit clocks. Country changes, shape conversion, arbitrary JSON,
+custom/secret fields, old address references and source links are not
+admitted. Wrong-typed existing fields are held individually.
+
+Address fields and the verified shape are returned only for an explicitly
+selected active record, not in the durable ancillary snapshot. Existing
+address content, custom secrets and Tapal source evidence are not added
+to the device cache. A newly submitted single field is retained locally
+before network refresh and until acknowledgment or explicit resolution,
+using the existing typed queue; the editor warns to submit on a trusted
+device. Previous values remain in private recovery receipts. The editor
+clears on refresh, offline transition or scope disposal.
+
+Disposable PostgreSQL, Node and mounted Chromium tests cover all three
+shapes, wrong-shape and malformed fields, canonical input, owner/epoch
+and revision boundaries, exact retained source and custom data, privacy
+and lost-response replay. New structured address creation, country/shape
+conversion, credential editing, custom-field editing, Tapal integration
+and full offline editing remain separate work. Both UNQUALIFIED guards
+and the disabled production switch remain. No hosted SQL, enrollment,
+permission changes, activation or additional expenditure is authorized.

@@ -365,7 +365,28 @@ def check_hosted_candidate(admin,connect,pwd):
             for key,value in ((ITEM,due_payload),("__board",due_board),("__c:old-chat",due_chat),("__v:old-vault",due_vault)):
                 admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'mixed-due',%s,%s::jsonb)",
                               (FIRST,key,json.dumps(value)))
-            for board in (BOARD,"unsupported","mixed-due"):
+            # Isolated structured-address fixtures: no actual user data.
+            address_rows={
+                "__v:jp":{"r":{"id":"jp","cat":"addr","fold":None,"u":20,
+                    "f":{"ctry":"JP","t":"Japan fixture","last":"SYNTHETIC_ORIGINAL_SURNAME","first":"Fixture",
+                         "name":"SYNTHETIC_OLD_ONE_BOX","postal_code":"100-0000","ph":"090-0000-0000",
+                         "building":123,"old":{"a1":"SYNTHETIC_OLD_REFERENCE"},"x":[{"l":"extra","v":"SYNTHETIC_ADDRESS_SECRET","s":1}]},
+                    "src":{"app":"tapal","kind":"tapal_address","id":"synthetic-source","base":"SYNTHETIC_SOURCE_BASE"},
+                    "extension":{"retain":True}},"u":20,"extension":{"keep":True}},
+                "__v:in":{"r":{"id":"in","cat":"addr","f":{"ctry":"IN","t":"India fixture","name":"Fixture",
+                    "pin":"111111","street":"Old street","house":"Original house","note":"Preserve note"},"fold":None,"u":21},"u":21},
+                "__v:legacy":{"r":{"id":"legacy","cat":"addr","f":{"t":"Legacy fixture","a1":"Old street and building",
+                    "city":"Original city and PIN","name":"Fixture","x":[{"l":"extra","v":"keep","s":0}]},"u":22},"u":22},
+                "__v:unknown":{"r":{"id":"unknown","cat":"addr","f":{"ctry":"US","t":"Unverified fixture","street":"Keep"},"u":23},"u":23},
+                "__v:trash":{"r":{"id":"trash","cat":"addr","f":{"ctry":"JP","t":"Trashed fixture","postal_code":"100-0000"},"u":24},"u":25,"del":25},
+                "__v:credential":{"r":{"id":"credential","cat":"login","f":{"t":"Credential fixture",
+                    "pw":"SYNTHETIC_LOGIN_SECRET","postal_code":"100-0000"},"u":26},"u":26}}
+            address_board={"meta":{"cord":[],"vord":[k[4:] for k in address_rows],"retain":"address fixture"},"u":10}
+            admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps) values(%s,'mixed-address',%s::jsonb)",(FIRST,json.dumps([card])))
+            for key,value in [(ITEM,original),("__board",address_board),*address_rows.items()]:
+                admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'mixed-address',%s,%s::jsonb)",
+                              (FIRST,key,json.dumps(value)))
+            for board in (BOARD,"unsupported","mixed-due","mixed-address"):
                 admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(FIRST,board,EPOCH))
                 admin.execute("""insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects)
                    select i.user_id,i.board_id,1,true,(select jsonb_object_agg(n->>'id',n)
@@ -393,7 +414,7 @@ def check_hosted_candidate(admin,connect,pwd):
             for board in ("retired-evidence","pending-inbox"):
                 assert db.execute("select * from public.wf_rev_read_scope(%s)",(board,)).fetchone()==(UUID(FIRST),board,None,1,"held")
             denied(db,"select * from wf_revision_private.read_scope(%s)",(BOARD,))
-            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported","unknown","mismatch","no-inventory","project-no-inventory","shared","mixed-due"}
+            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported","unknown","mismatch","no-inventory","project-no-inventory","shared","mixed-due","mixed-address"}
             # The mixed projection does not include Cost, unmatched cards,
             # group membership or board metadata. Full lifecycle stays held.
             assert db.execute("select payload->'unsupported' from public.wf_rev_read_lifecycle('unsupported')").fetchone()==(True,)
@@ -993,6 +1014,85 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"update public.weekly_focus_entries set payload=jsonb_set(payload,'{meta,cord}','[]') where board_id='mixed-due' and item_key='__board'")
             print("PASS A2C folder definitions and record order: exact append and hue, reserved/trash positions, adjacent swaps, receipts and privacy")
 
+            # Structured address field edits use the selected original shape,
+            # exact field paths and the existing receipt and revision fences.
+            address_scope="mixed-address"
+            assert db.execute("select * from public.wf_rev_read_scope(%s)",(address_scope,)).fetchone()==(UUID(FIRST),address_scope,EPOCH,1,"mixed")
+            def address_detail(key):
+                return editor(key,address_scope)
+            def address_edit(n,base,key,field,value,**extra):
+                return rename_meta(n,base,dict(kind="edit_record",id=key,field=field,value=value,**extra),board=address_scope)
+            def address_saved(key):
+                return db.execute("select revision,payload from public.weekly_focus_entries where board_id=%s and item_key=%s",(address_scope,key)).fetchone()
+            jp_detail=address_detail("__v:jp")
+            assert jp_detail[:4]==(UUID(FIRST),address_scope,EPOCH,1)
+            assert jp_detail[4]["addressShape"]=="JP"
+            assert jp_detail[4]["fields"]["addr_name"]=="SYNTHETIC_OLD_ONE_BOX"
+            assert jp_detail[4]["fields"]["addr_postal_code"]=="100-0000"
+            assert "addr_building" not in jp_detail[4]["fields"] and "addr_pin" not in jp_detail[4]["fields"]
+            assert address_detail("__v:in")[4]["addressShape"]=="IN"
+            assert address_detail("__v:legacy")[4]["addressShape"]=="_"
+            assert address_detail("__v:unknown")[4]=={"id":"__v:unknown","revision":1,"addressShape":"held","fields":{"title":"Unverified fixture","folder":""}}
+            assert address_detail("__v:trash") is None
+            credential_detail=address_detail("__v:credential")[4]
+            assert credential_detail=={"id":"__v:credential","revision":1,"fields":{"title":"Credential fixture","folder":""}}
+            for private in ("SYNTHETIC_ADDRESS_SECRET","SYNTHETIC_OLD_REFERENCE","SYNTHETIC_SOURCE_BASE","SYNTHETIC_LOGIN_SECRET"):
+                assert private not in json.dumps(jp_detail[4]) and private not in json.dumps(ancillary(address_scope)[4])
+            assert "SYNTHETIC_ORIGINAL_SURNAME" not in json.dumps(ancillary(address_scope)[4])
+            denied(db,"update public.weekly_focus_entries set payload='{}' where board_id='mixed-address' and item_key='__v:jp'")
+            for op,key,field,value,want in (
+                (4800,"__v:jp","addr_ctry","IN",("refused",None)),
+                (4801,"__v:jp","addr_old","replace",("refused",None)),
+                (4802,"__v:jp","addr_x","replace",("refused",None)),
+                (4803,"__v:jp","addr_pin","123456",("blocked",1)),
+                (4804,"__v:in","addr_postal_code","123-4567",("blocked",1)),
+                (4805,"__v:jp","addr_building","replace malformed",("blocked",1)),
+                (4806,"__v:credential","addr_postal_code","123-4567",("blocked",1)),
+                (4807,"__v:unknown","addr_street","replace",("blocked",1)),
+                (4808,"__v:trash","addr_postal_code","123-4567",("blocked",1)),
+                (4809,"__v:jp","addr_postal_code","１２３４５６７",("refused",None)),
+                (4810,"__v:jp","addr_postal_code","1234567",("refused",None)),
+                (4811,"__v:jp","addr_last_kana","やまだ",("refused",None)),
+                (4812,"__v:in","addr_pin","12345",("refused",None)),
+                (4813,"__v:jp","addr_street","ＡＢＣ",("refused",None)),
+                (4814,"__v:jp","addr_postal_code",1234567,("refused",None)),
+                (4815,"__v:jp","addr_postal_code","100-0000",("blocked",1))):
+                assert address_edit(op,1,key,field,value)==want,(op,key,field)
+            assert address_edit(4816,1,"__v:jp","addr_postal_code","123-4567",old="not admitted")==("refused",None)
+            assert address_edit(4820,1,"__v:jp","addr_postal_code","123-4567")==("applied",2)
+            assert address_edit(4820,1,"__v:jp","addr_postal_code","123-4567")==("replayed",2)
+            assert address_edit(4820,1,"__v:jp","addr_postal_code","123-4568")==("id-reused",2)
+            assert address_edit(4821,1,"__v:jp","addr_last_kana","ヤマダ")==("conflict",2)
+            assert address_edit(4822,2,"__v:jp","addr_last_kana","ヤマダ")==("applied",3)
+            assert address_edit(4823,3,"__v:jp","addr_last","Revised surname")==("applied",4)
+            assert address_edit(4824,4,"__v:in","addr_pin","123456")==("applied",5)
+            assert address_edit(4825,5,"__v:in","addr_street","Revised street")==("applied",6)
+            assert address_edit(4826,6,"__v:legacy","addr_a1","Revised legacy address\nLine 2")==("applied",7)
+            assert address_edit(4827,7,"__v:jp","addr_ph","")==("applied",8)
+            changes={"__v:jp":(5,{"postal_code":"123-4567","last_kana":"ヤマダ","last":"Revised surname","ph":""}),
+                     "__v:in":(3,{"pin":"123456","street":"Revised street"}),
+                     "__v:legacy":(2,{"a1":"Revised legacy address\nLine 2"})}
+            for key,original_row in address_rows.items():
+                rev,stored=address_saved(key)
+                expected=json.loads(json.dumps(original_row))
+                if key in changes:
+                    wanted_rev,fields=changes[key]
+                    assert rev==wanted_rev and stored["u"]>original_row["u"] and stored["r"]["u"]==stored["u"]
+                    expected["u"]=stored["u"]
+                    expected["r"]["u"]=stored["u"]
+                    expected["r"]["f"].update(fields)
+                else:
+                    assert rev==1
+                assert stored==expected,key
+            assert address_saved("__board")== (1,address_board)
+            assert address_detail("__v:jp")[4]["fields"]["addr_postal_code"]=="123-4567"
+            assert address_detail("__v:jp")[4]["fields"]["addr_name"]=="SYNTHETIC_OLD_ONE_BOX"
+            assert address_detail("__v:legacy")[4]["addressShape"]=="_"
+            assert ancillary(address_scope)[3]==8
+            assert "Revised surname" not in json.dumps(ancillary(address_scope)[4])
+            assert "SYNTHETIC_ADDRESS_SECRET" not in json.dumps(address_detail("__v:jp")[4])
+            print("PASS A2C structured addresses: shape-bound fields, normalized input, old references and source extensions retained, scoped projection and exact replay")
+
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -1019,6 +1119,9 @@ def check_hosted_candidate(admin,connect,pwd):
         with auth_request(db,SECOND):
             assert not db.execute("select * from public.wf_rev_read_record_editor('unsupported','__v:restore')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_layout('mixed-due')").fetchall()
+            assert not db.execute("select * from public.wf_rev_read_record_editor('mixed-address','__v:jp')").fetchall()
+            assert db.execute("select * from public.wf_rev_change_ancillary('mixed-address',%s,%s,8,%s::jsonb)",
+                (EPOCH,UUID(int=4830),json.dumps(dict(kind="edit_record",id="__v:jp",field="addr_postal_code",value="123-4567")))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('mixed-due',%s,%s,15,%s::jsonb)",(EPOCH,UUID(int=283),json.dumps(folder))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('mixed-due',%s,%s,7,%s::jsonb)",(EPOCH,UUID(int=243),json.dumps(new_chat))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,59,%s::jsonb)",(EPOCH,UUID(int=229),json.dumps({"kind":"trash_record","id":"__v:restore"}))).fetchone()==("refused",None)
@@ -1052,7 +1155,8 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(77,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(84,)
+    assert admin.execute("select retained->>'previous' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=4820),)).fetchone()==("100-0000",)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=276),)).fetchone()==({"field":"cord","previous":["old-chat",reserved_order_id,chat_id],"previousPresent":True},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=236),)).fetchone()==({"id":new_chat["id"],"orderField":"cord","previousOrder":["old-chat",reserved_order_id],"previousPresent":True},)
     assert admin.execute("select retained->>'previousPresent' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=222),)).fetchone()==("false",)

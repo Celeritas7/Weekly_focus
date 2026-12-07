@@ -333,9 +333,36 @@ const recordKey=id=>typeof id==="string"&&Array.from(id).length<=256&&/^(__v|__c
 const chatTags=Object.freeze({"":"No tag",ca:"Claude AI",cd:"Claude Design",cw:"Cowork",td:"3D Model"});
 const chatHues=Object.freeze({"":"Folder colour","20":"20°","45":"45°","85":"85°","145":"145°","175":"175°","210":"210°","255":"255°","290":"290°","320":"320°"});
 const recordChoices=field=>field==="tag"?chatTags:field==="hue"?chatHues:null;
-const recordFields=id=>id.startsWith("__c:")?["title","folder","url","tag","hue"]:["title","folder","url","note","body"];
+const addressFields=Object.freeze({"JP":["addr_last","addr_first","addr_last_kana","addr_first_kana","addr_name","addr_postal_code","addr_prefecture","addr_city","addr_street","addr_building","addr_romaji","addr_ph","addr_note"],"IN":["addr_name","addr_house","addr_street","addr_city","addr_district","addr_state","addr_pin","addr_ph","addr_note"],"_":["addr_name","addr_a1","addr_city","addr_ph","addr_note"],"held":[]});
+const addressNames=Object.freeze({"addr_last":"surname (姓)","addr_first":"given name (名)","addr_last_kana":"surname kana (セイ)","addr_first_kana":"given name kana (メイ)","addr_name":"name (one box)","addr_postal_code":"postal code (郵便番号)","addr_prefecture":"prefecture (都道府県)","addr_city":"city / ward","addr_street":"street / block","addr_building":"building / room","addr_romaji":"romaji address","addr_ph":"phone","addr_note":"address notes","addr_house":"house / flat / building","addr_district":"district","addr_state":"state","addr_pin":"PIN code","addr_a1":"legacy street / building"});
+const addressField=field=>Object.hasOwn(addressNames,field);
+const addressMultiline=field=>["addr_note","addr_a1","addr_romaji"].includes(field);
+const recordFields=id=>id.startsWith("__c:")?["title","folder","url","tag","hue"]:["title","folder","url","note","body",...Object.keys(addressNames)];
+// Same half-width, kana and postal-code conventions as the original
+// Vault editor, applied only to the user's explicitly entered field.
+export function normalizeAddressField(field,value){
+  if(!addressField(field)||typeof value!=="string")throw Error("Invalid address field");
+  let v=value.normalize("NFKC").trim();
+  if(["addr_last_kana","addr_first_kana"].includes(field))
+    v=v.replace(/[\u3041-\u3096]/g,c=>String.fromCharCode(c.charCodeAt(0)+0x60));
+  if(field==="addr_postal_code"){
+    v=v.replace(/^〒\s*/,"").replace(/\s+/g,"");
+    if(/^\d{7}$/.test(v))v=v.slice(0,3)+"-"+v.slice(3);
+  }
+  return v;
+}
+function recordAddressValueOk(field,v){
+  if(!addressField(field)||typeof v!=="string")return false;
+  const n=Array.from(v).length,max=field==="addr_note"?16000:addressMultiline(field)?4000:400;
+  if(n>max||v!==normalizeAddressField(field,v))return false;
+  if(addressMultiline(field)?/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(v):/[\u0000-\u001f\u007f-\u009f]/.test(v))return false;
+  if(field==="addr_postal_code")return v===""||/^\d{3}-\d{4}$/.test(v);
+  if(field==="addr_pin")return v===""||/^\d{6}$/.test(v);
+  return true;
+}
 const recordValueOk=(field,v)=>{
   if(typeof v!=="string")return false;
+  if(addressField(field))return recordAddressValueOk(field,v);
   const choices=recordChoices(field);
   if(choices)return Object.hasOwn(choices,v);
   const n=Array.from(v).length;
@@ -439,9 +466,15 @@ export function validateRecordEditor(rows,{owner,board,epoch},ancillary,id){
   const p=row?.payload;
   if(!recordKey(id)||!record||record.trashed||record.revision>=Number.MAX_SAFE_INTEGER||
      !object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||row.revision!==ancillary.revision||
-     !object(p)||Object.keys(p).sort().join(",")!=="fields,id,revision"||p.id!==id||p.revision!==record.revision||
-     !object(p.fields)||!Object.keys(p.fields).every(k=>recordFields(id).includes(k)&&typeof p.fields[k]==="string"&&
-       (!recordChoices(k)||recordValueOk(k,p.fields[k]))))
+     !object(p)||p.id!==id||p.revision!==record.revision||!object(p.fields))
+    throw Error("Record editor could not be verified");
+  const address=Object.hasOwn(p,"addressShape");
+  if(Object.keys(p).sort().join(",")!==(address?"addressShape,fields,id,revision":"fields,id,revision")||
+     address&&(!id.startsWith("__v:")||typeof p.addressShape!=="string"||!Object.hasOwn(addressFields,p.addressShape)))
+    throw Error("Record editor could not be verified");
+  const fields=address?["title","folder",...addressFields[p.addressShape]]:recordFields(id).filter(k=>!addressField(k));
+  if(!Object.keys(p.fields).every(k=>fields.includes(k)&&typeof p.fields[k]==="string"&&
+     (!recordChoices(k)||recordValueOk(k,p.fields[k]))))
     throw Error("Record editor could not be verified");
   return copy(p);
 }
@@ -816,7 +849,8 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // outbox lock). Never advertise a ready board while that is pending.
     // Keep the form attached until the write is confirmed so a storage
     // refusal cannot erase the user's input.
-    status.textContent=newRecordKinds.includes(change.kind)?"Retaining new record draft…":"Retaining record layout draft…";
+    status.textContent=newRecordKinds.includes(change.kind)?"Retaining new record draft…":
+      change.kind==="edit_record"?"Retaining record edit draft…":"Retaining record layout draft…";
     sync.disabled=true;
     const controls=Array.from(message.parentElement.querySelectorAll("input,select,textarea,button")).filter(el=>!el.disabled);
     for(const el of controls)el.disabled=true;
@@ -1026,12 +1060,20 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
           const editor=document.createElement("section");editor.setAttribute("aria-label","Selected record editor");
           const caption=document.createElement("p");caption.textContent="Edit one field at a time. Existing values are visible online only. Submitted new values are retained on this device until resolved. Do not enter passwords, keys, or other secrets here.";editor.append(caption);
           const fields=recordEditor.details.fields,id=recordEditor.details.id,observed=ancillary;
-          const names={title:"title",folder:"folder",url:"link",note:"notes",body:"prompt",tag:"tag",hue:"colour"};
+          const shape=recordEditor.details.addressShape;
+          const names={title:"title",folder:"folder",url:"link",note:"notes",body:"prompt",tag:"tag",hue:"colour",...addressNames};
+          const message=document.createElement("p");message.setAttribute("role","status");editor.append(message);
+          if(shape!==undefined){
+            const description=document.createElement("p");
+            const shapeLabel={JP:"Japan (日本)",IN:"India",_:"Legacy one-box address",held:"Unverified address format — structured fields held"};
+            description.textContent="Address format: "+shapeLabel[shape]+". Country and older address/source fields are retained. Submit only on a trusted device: the new field value is kept locally until resolved.";
+            editor.append(description);
+          }
           if(!Object.keys(fields).length){const p=document.createElement("p");p.textContent="No editable fields could be verified.";editor.append(p);}
-          for(const field of recordFields(id)){
+          for(const field of shape===undefined?recordFields(id):["title","folder",...addressFields[shape]]){
             if(!Object.hasOwn(fields,field))continue;
             const choices=recordChoices(field);
-            const wrap=document.createElement("div"),label=document.createElement("label"),input=document.createElement(choices?"select":["note","body"].includes(field)?"textarea":"input");
+            const wrap=document.createElement("div"),label=document.createElement("label"),input=document.createElement(choices?"select":["note","body"].includes(field)||addressMultiline(field)?"textarea":"input");
             const labelText="Record "+names[field];label.textContent=labelText;input.setAttribute("aria-label",labelText);
             if(choices){
               for(const value of ["",...Object.keys(choices).filter(k=>k!=="")]){
@@ -1047,11 +1089,18 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
             }
             label.append(input);wrap.append(label);
             taskControl(wrap,"Save "+names[field],ready(),()=>{
-              const value=["note","body"].includes(field)?input.value:input.value.trim();
+              const value=addressField(field)?normalizeAddressField(field,input.value):
+                shape!==undefined&&field==="title"?input.value.normalize("NFKC").trim():
+                ["note","body"].includes(field)?input.value:input.value.trim();
               if(value===fields[field])return;
               const change={kind:"edit_record",id,field,value};
-              if(!validAncillaryChange(change)){alert("Invalid field value. Use a valid HTTP(S) link or a supported text length.");return;}
-              submitAncillary(observed,change);
+              if(!validAncillaryChange(change)){
+                if(shape!==undefined)message.textContent="Check the address field format and length. Use 7 digits for a Japanese postal code, 6 for an Indian PIN, or leave an optional field blank.";
+                else alert("Invalid field value. Use a valid HTTP(S) link or a supported text length.");
+                return;
+              }
+              if(shape!==undefined)retainNewRecord(observed,change,message);
+              else submitAncillary(observed,change);
             });
             editor.append(wrap);
           }
