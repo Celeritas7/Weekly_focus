@@ -51,6 +51,7 @@ def check_mounted_revision(connect,browser):
                        "recordState":{"held":0,"records":[
                          {"id":"__c:star","revision":1,"trashed":False,"starred":False},
                          {"id":"__v:address","revision":1,"trashed":False,"starred":None},
+                         {"id":"__v:credential","revision":1,"trashed":False,"starred":None},
                          {"id":"__v:restore","revision":1,"trashed":True,"starred":None}]},
                        "assignments":[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}],
                        "specialState":{"timeline":{"revision":1,"items":[{"id":"note-old","done":False}]},
@@ -60,12 +61,13 @@ def check_mounted_revision(connect,browser):
     record_editors={"__c:star":{"title":"SYNTHETIC Chat label","folder":"Original folder","url":"https://example.invalid/private-original","tag":"","hue":""},
                     "__v:restore":{"title":"SYNTHETIC Vault label","folder":"","body":"SYNTHETIC Private original prompt","note":""},
                     "__v:address":{"title":"SYNTHETIC Japan address","folder":"","addr_last":"SYNTHETIC Original surname",
-                                   "addr_postal_code":"100-0000","addr_last_kana":"","addr_name":"SYNTHETIC Old name"}}
-    record_order={"chat":["star"],"vault":["address","restore"]}
+                                   "addr_postal_code":"100-0000","addr_last_kana":"","addr_name":"SYNTHETIC Old name"},
+                    "__v:credential":{"title":"SYNTHETIC Login fixture","folder":""}}
+    record_order={"chat":["star"],"vault":["credential","address","restore"]}
     address_shapes={"__v:address":"JP"}
     # Synthetic private fields attached to the existing Vault fixture;
     # no values in the ordinary editor or ancillary read response.
-    private_values={"__v:restore":{"cred_pw":"SYNTHETIC_ORIGINAL_PASSWORD","custom:0:value":"SYNTHETIC_ORIGINAL_CUSTOM",
+    private_values={"__v:credential":{"cred_pw":"SYNTHETIC_ORIGINAL_PASSWORD","custom:0:value":"SYNTHETIC_ORIGINAL_CUSTOM",
                                     "custom:0:label":"Synthetic extra"}}
     private_receipts={}
     private_drop_before=set()
@@ -956,7 +958,7 @@ def check_mounted_revision(connect,browser):
         assert saved(board=MIXED)==final and saved()==old_revision
         # The browser never persists the separately fetched record labels.
         records_panel=pc.locator("#mixed-records")
-        expect(records_panel.get_by_text("3 verified records · 0 held for review.",exact=False)).to_be_visible()
+        expect(records_panel.get_by_text("4 verified records · 0 held for review.",exact=False)).to_be_visible()
         assert not any(c[1]=="read_record_labels" for c in calls)
         click(pc,"Load record labels")
         status(pc,"Mixed checklist ready · other records retained")
@@ -1218,7 +1220,7 @@ def check_mounted_revision(connect,browser):
         status(pc,"Mixed checklist ready · other records retained")
         click(pc,"Move Vault up: Browser prompt")
         status(pc,"Mixed checklist ready · other records retained")
-        assert record_order["vault"]==["address",new_vault["id"][4:],"restore"]
+        assert record_order["vault"]==["credential","address",new_vault["id"][4:],"restore"]
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         assert "SYNTHETIC New folder" not in pc.evaluate("JSON.stringify(localStorage)")
         click(pc,"Load folders and ordering")
@@ -1343,7 +1345,7 @@ def check_mounted_revision(connect,browser):
         # browser. Lost acknowledgements retain only a field reference.
         click(pc,"Load record labels")
         status(pc,"Mixed checklist ready · other records retained")
-        click(pc,"Replace private fields: SYNTHETIC Vault label")
+        click(pc,"Replace private fields: SYNTHETIC Login fixture")
         status(pc,"Mixed checklist ready · other records retained")
         password=pc.get_by_label("New Password",exact=True)
         expect(password).to_have_value("")
@@ -1356,18 +1358,18 @@ def check_mounted_revision(connect,browser):
         click(pc,"Replace Password")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Private replacement not confirmed")
         marker=json.loads(read_key(pc,mixed_key))["operations"]
-        assert len(marker)==1 and marker[0]["intent"]==dict(field="private_receipt",record="__v:restore",slot="cred_pw")
+        assert len(marker)==1 and marker[0]["intent"]==dict(field="private_receipt",record="__v:credential",slot="cred_pw")
         assert "SYNTHETIC_REPLACEMENT_PASSWORD" not in pc.evaluate("JSON.stringify(localStorage)")
         assert pc.get_by_label("New Password",exact=True).count()==0
         click(pc,"Sync checklists")
         status(pc,"Mixed checklist ready · other records retained")
         resolution=[c for c in calls if c[1]=="private_record"][-1][2]
         assert resolution["p_value"] is None and resolution["p_operation"]==marker[0]["id"]
-        assert private_values["__v:restore"]["cred_pw"]=="SYNTHETIC_REPLACEMENT_PASSWORD"
+        assert private_values["__v:credential"]["cred_pw"]=="SYNTHETIC_REPLACEMENT_PASSWORD"
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         click(pc,"Load record labels")
         status(pc,"Mixed checklist ready · other records retained")
-        click(pc,"Replace private fields: SYNTHETIC Vault label")
+        click(pc,"Replace private fields: SYNTHETIC Login fixture")
         status(pc,"Mixed checklist ready · other records retained")
         pc.get_by_label("New Custom 1 value (Synthetic extra)",exact=True).fill("SYNTHETIC_UNCOMMITTED_CUSTOM")
         private_drop_before.add("custom:0:value")
@@ -1377,7 +1379,7 @@ def check_mounted_revision(connect,browser):
         assert "SYNTHETIC_UNCOMMITTED_CUSTOM" not in pc.evaluate("JSON.stringify(localStorage)")
         click(pc,"Sync checklists")
         status(pc,"Private replacement not saved · acknowledge and re-enter if needed")
-        assert private_values["__v:restore"]["custom:0:value"]=="SYNTHETIC_ORIGINAL_CUSTOM"
+        assert private_values["__v:credential"]["custom:0:value"]=="SYNTHETIC_ORIGINAL_CUSTOM"
         assert json.loads(read_key(pc,mixed_key))["operations"][0]["status"]=="review"
         pc.once("dialog",lambda d:d.accept())
         click(pc,"Keep saved task")
@@ -1385,17 +1387,17 @@ def check_mounted_revision(connect,browser):
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         click(pc,"Load record labels")
         status(pc,"Mixed checklist ready · other records retained")
-        click(pc,"Replace private fields: SYNTHETIC Vault label")
+        click(pc,"Replace private fields: SYNTHETIC Login fixture")
         status(pc,"Mixed checklist ready · other records retained")
         pc.get_by_label("New Custom 1 value (Synthetic extra)",exact=True).fill("SYNTHETIC_REPLACEMENT_CUSTOM")
         pc.once("dialog",lambda d:d.accept())
         click(pc,"Replace Custom 1 value (Synthetic extra)")
         status(pc,"Mixed checklist ready · other records retained")
-        assert private_values["__v:restore"]["custom:0:value"]=="SYNTHETIC_REPLACEMENT_CUSTOM"
+        assert private_values["__v:credential"]["custom:0:value"]=="SYNTHETIC_REPLACEMENT_CUSTOM"
         assert "SYNTHETIC_REPLACEMENT_CUSTOM" not in pc.evaluate("JSON.stringify(localStorage)")
         click(pc,"Load record labels")
         status(pc,"Mixed checklist ready · other records retained")
-        click(pc,"Replace private fields: SYNTHETIC Vault label")
+        click(pc,"Replace private fields: SYNTHETIC Login fixture")
         status(pc,"Mixed checklist ready · other records retained")
         pc.get_by_label("New Password",exact=True).fill("SYNTHETIC_UNSUBMITTED")
         desktop.set_offline(True)
