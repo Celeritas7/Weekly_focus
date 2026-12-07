@@ -61,7 +61,12 @@ BEGIN
    FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='auth' AND p.proname IN ('uid','jwt') AND p.pronargs=0)
  )::text));
  IF actual IS DISTINCT FROM expected THEN RAISE EXCEPTION 'Target catalog fingerprint differs; stop and review'; END IF;
- IF EXISTS(SELECT FROM pg_class WHERE oid IN ('public.weekly_focus_entries'::regclass,'public.weekly_focus_inventory'::regclass) AND NOT relrowsecurity)
+ IF EXISTS(SELECT FROM pg_class WHERE oid IN ('public.weekly_focus_entries'::regclass,'public.weekly_focus_inventory'::regclass,'public.weekly_focus_groups'::regclass) AND NOT relrowsecurity)
+   OR (SELECT array_agg(a.attname::text ORDER BY x.ord) FROM pg_constraint c
+      CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY x(num,ord)
+      JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=x.num
+      WHERE c.conrelid='public.weekly_focus_groups'::regclass AND c.contype='p')
+       IS DISTINCT FROM ARRAY['user_id','board_id','id']
    OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='public.weekly_focus_entries'::regclass AND attname IN ('revision','removed') AND NOT attisdropped)
    OR (SELECT array_agg(a.attname::text ORDER BY x.ord) FROM pg_constraint c
       CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY x(num,ord)
@@ -184,7 +189,11 @@ CREATE POLICY wf_revision_writer_entries ON public.weekly_focus_entries TO wf_re
 CREATE POLICY wf_revision_writer_inventory ON public.weekly_focus_inventory TO wf_revision_writer
  USING(user_id=wf_revision_private.subject() AND wf_revision_private.enrolled(user_id,board_id))
  WITH CHECK(user_id=wf_revision_private.subject() AND wf_revision_private.enrolled(user_id,board_id));
-GRANT SELECT ON public.weekly_focus_entries,public.weekly_focus_inventory TO wf_revision_writer;
+CREATE POLICY wf_revision_writer_groups ON public.weekly_focus_groups TO wf_revision_writer
+ USING(user_id=wf_revision_private.subject() AND wf_revision_private.enrolled(user_id,board_id))
+ WITH CHECK(user_id=wf_revision_private.subject() AND wf_revision_private.enrolled(user_id,board_id));
+GRANT SELECT ON public.weekly_focus_entries,public.weekly_focus_inventory,public.weekly_focus_groups TO wf_revision_writer;
+GRANT UPDATE(name,updated_at) ON public.weekly_focus_groups TO wf_revision_writer;
 GRANT INSERT(user_id,board_id,item_key,payload,updated_at),UPDATE(payload,updated_at,removed) ON public.weekly_focus_entries TO wf_revision_writer;
 GRANT INSERT(user_id,board_id,apps,study,office,updated_at),UPDATE(apps,study,office,updated_at) ON public.weekly_focus_inventory TO wf_revision_writer;
 CREATE FUNCTION wf_revision_private.unsupported(p_owner uuid,p_board text) RETURNS boolean
@@ -249,15 +258,37 @@ BEGIN
  END IF;
  IF old_enrolled OR new_enrolled THEN
    IF current_user<>'wf_revision_writer' OR TG_OP='DELETE'
-      OR TG_TABLE_NAME NOT IN ('weekly_focus_entries','weekly_focus_inventory') THEN
+      OR TG_TABLE_NAME NOT IN ('weekly_focus_entries','weekly_focus_inventory','weekly_focus_groups') THEN
      RAISE EXCEPTION 'Revision writer required; retain pending edits' USING ERRCODE='42501';
    END IF;
    IF TG_OP='UPDATE' AND (NOT(old_enrolled AND new_enrolled) OR
       (OLD.user_id,OLD.board_id) IS DISTINCT FROM (NEW.user_id,NEW.board_id)) THEN
      RAISE EXCEPTION 'Protected board identity cannot change' USING ERRCODE='42501';
    END IF;
-   IF TG_TABLE_NAME='weekly_focus_entries' THEN
-     IF NEW.item_key !~ '^(app|study|office):.+' OR (TG_OP='UPDATE' AND OLD.item_key IS DISTINCT FROM NEW.item_key) THEN
+   IF TG_TABLE_NAME='weekly_focus_groups' THEN
+     IF TG_OP<>'UPDATE' THEN
+       RAISE EXCEPTION 'Protected group creation/deletion held' USING ERRCODE='42501';
+     END IF;
+     IF (to_jsonb(NEW)-ARRAY['name','updated_at']) IS DISTINCT FROM (to_jsonb(OLD)-ARRAY['name','updated_at']) THEN
+       RAISE EXCEPTION 'Only protected group renaming is admitted' USING ERRCODE='42501';
+     END IF;
+   ELSIF TG_TABLE_NAME='weekly_focus_entries' THEN
+     IF TG_OP='UPDATE' AND OLD.item_key='__board' AND NEW.item_key='__board' THEN
+       IF OLD.removed OR NEW.removed OR
+          (NEW.payload #- '{meta,goals}') IS DISTINCT FROM (OLD.payload #- '{meta,goals}')
+          OR jsonb_typeof(OLD.payload#>'{meta,goals}') IS DISTINCT FROM 'array'
+          OR jsonb_typeof(NEW.payload#>'{meta,goals}') IS DISTINCT FROM 'array' THEN
+         RAISE EXCEPTION 'Protected board metadata outside goal names' USING ERRCODE='42501';
+       END IF;
+       IF (SELECT jsonb_agg(g-'name' ORDER BY ord) FROM jsonb_array_elements(OLD.payload#>'{meta,goals}') WITH ORDINALITY rows(g,ord))
+          IS DISTINCT FROM
+          (SELECT jsonb_agg(g-'name' ORDER BY ord) FROM jsonb_array_elements(NEW.payload#>'{meta,goals}') WITH ORDINALITY rows(g,ord))
+          OR (SELECT count(*) FROM jsonb_array_elements(OLD.payload#>'{meta,goals}') WITH ORDINALITY a(g,ord)
+                JOIN jsonb_array_elements(NEW.payload#>'{meta,goals}') WITH ORDINALITY b(g,ord) USING(ord)
+              WHERE a.g IS DISTINCT FROM b.g)<>1 THEN
+         RAISE EXCEPTION 'Goal identity, order and other fields must remain unchanged' USING ERRCODE='42501';
+       END IF;
+     ELSIF NEW.item_key !~ '^(app|study|office):.+' OR (TG_OP='UPDATE' AND OLD.item_key IS DISTINCT FROM NEW.item_key) THEN
        RAISE EXCEPTION 'Protected item identity cannot change' USING ERRCODE='42501';
      END IF;
      IF TG_OP='INSERT' THEN NEW.revision:=1;NEW.removed:=false;
@@ -1109,6 +1140,134 @@ $$;
 REVOKE ALL ON FUNCTION public.wf_rev_read_mixed(text) FROM PUBLIC,anon,authenticated,service_role;
 ALTER FUNCTION public.wf_rev_read_mixed(text) OWNER TO wf_revision_writer;
 GRANT EXECUTE ON FUNCTION public.wf_rev_read_mixed(text) TO authenticated;
+
+-- A2C: narrow rename-only ancillary projection. The board revision
+-- serializes both checklist and ancillary changes. Names are projected
+-- without copying goal links, group notes, memberships or other metadata.
+CREATE FUNCTION wf_revision_private.goal_names(p_payload jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE goals jsonb; result jsonb;
+BEGIN
+ IF jsonb_typeof(p_payload) IS DISTINCT FROM 'object'
+    OR jsonb_typeof(p_payload->'meta') IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ goals:=coalesce(p_payload#>'{meta,goals}','[]'::jsonb);
+ IF jsonb_typeof(goals) IS DISTINCT FROM 'array' THEN RETURN NULL; END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(goals) g WHERE jsonb_typeof(g) IS DISTINCT FROM 'object'
+       OR jsonb_typeof(g->'id') IS DISTINCT FROM 'string' OR nullif(btrim(g->>'id'),'') IS NULL
+       OR jsonb_typeof(g->'name') IS DISTINCT FROM 'string' OR nullif(btrim(g->>'name'),'') IS NULL)
+    OR EXISTS(SELECT FROM jsonb_array_elements(goals) g GROUP BY g->>'id' HAVING count(*)<>1) THEN RETURN NULL; END IF;
+ SELECT coalesce(jsonb_agg(jsonb_build_object('id',g->>'id','name',g->>'name') ORDER BY ord),'[]'::jsonb)
+ INTO result FROM jsonb_array_elements(goals) WITH ORDINALITY AS rows(g,ord);
+ RETURN result;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.goal_names(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.goal_names(jsonb) TO wf_revision_writer;
+
+CREATE FUNCTION wf_revision_private.read_ancillary(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,i.revision,jsonb_build_object(
+   'goals',wf_revision_private.goal_names((SELECT e.payload FROM public.weekly_focus_entries e
+      WHERE e.user_id=s.owner_id AND e.board_id=s.board_id AND e.item_key='__board' AND NOT e.removed)),
+   'groups',coalesce((SELECT jsonb_agg(jsonb_build_object('id',g.id,'name',g.name) ORDER BY g.id)
+      FROM public.weekly_focus_groups g WHERE g.user_id=s.owner_id AND g.board_id=s.board_id),'[]'::jsonb))
+ FROM wf_revision_private.read_scope(p_board) s
+ JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
+ WHERE s.mode='mixed'
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.read_ancillary(text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.read_ancillary(text) TO wf_revision_writer;
+
+CREATE FUNCTION wf_revision_private.change_ancillary(p_board text,p_epoch uuid,p_operation uuid,p_base bigint,p_change jsonb)
+RETURNS TABLE(status text,version bigint) LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE actor uuid:=wf_revision_private.subject(); b wf_revision_private.inventory%ROWTYPE;
+ saved wf_revision_private.receipts%ROWTYPE; e public.weekly_focus_entries%ROWTYPE;
+ g public.weekly_focus_groups%ROWTYPE; kind text:=p_change->>'kind'; target_id text:=p_change->>'id';
+ new_name text:=p_change->>'name'; names jsonb; pos integer; changed jsonb; actual jsonb; next_version bigint;
+ intent jsonb:=jsonb_build_array('ancillary-v1',p_base,p_change);
+BEGIN
+ IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
+    OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
+    OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
+    OR (p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group')
+    OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
+    OR jsonb_typeof(p_change->'name') IS DISTINCT FROM 'string' OR new_name<>btrim(new_name)
+    OR length(new_name) NOT BETWEEN 1 AND 80 OR new_name ~ '[[:cntrl:]]' THEN
+   RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+ END IF;
+ -- Same lock order as the typed checklist writer and maintenance.
+ UPDATE public.weekly_focus_entries SET updated_at=updated_at WHERE false;
+ IF NOT EXISTS(SELECT FROM wf_revision_private.enrollment n WHERE n.user_id=actor AND n.board_id=p_board AND n.epoch=p_epoch) THEN
+   RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN;
+ END IF;
+ PERFORM wf_revision_private.lock_board(actor,p_board);
+ SELECT * INTO b FROM wf_revision_private.inventory i WHERE i.user_id=actor AND i.board_id=p_board FOR UPDATE;
+ IF NOT FOUND THEN RETURN QUERY SELECT 'refused'::text,NULL::bigint; RETURN; END IF;
+ SELECT * INTO saved FROM wf_revision_private.receipts x WHERE x.user_id=actor AND x.board_id=p_board
+   AND x.epoch=p_epoch AND x.item_key='__ancillary' AND x.operation=p_operation;
+ IF FOUND THEN
+   RETURN QUERY SELECT CASE WHEN saved.intent=intent THEN 'replayed' ELSE 'id-reused' END,
+     CASE WHEN saved.intent=intent THEN saved.applied_revision ELSE b.revision END; RETURN;
+ END IF;
+ IF b.revision<>p_base THEN RETURN QUERY SELECT 'conflict'::text,b.revision; RETURN; END IF;
+ IF b.closed OR NOT EXISTS(SELECT FROM wf_revision_private.read_scope(p_board) sc WHERE sc.mode='mixed' AND sc.epoch=p_epoch) THEN
+   RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+ END IF;
+ IF kind='rename_goal' THEN
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
+   IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   names:=wf_revision_private.goal_names(e.payload);
+   IF names IS NULL OR EXISTS(SELECT FROM jsonb_array_elements(names) x
+       WHERE x->>'id'<>target_id AND lower(x->>'name')=lower(new_name)) THEN
+     RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+   END IF;
+   SELECT (ord-1)::integer INTO pos FROM jsonb_array_elements(names) WITH ORDINALITY AS rows(x,ord)
+     WHERE x->>'id'=target_id AND x->>'name'<>new_name;
+   IF NOT FOUND THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   changed:=jsonb_set(e.payload,ARRAY['meta','goals',pos::text,'name'],to_jsonb(new_name),false);
+   UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+     WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board'
+     RETURNING x.payload,x.revision INTO actual,next_version;
+   IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Goal rename not confirmed'; END IF;
+ ELSE
+   SELECT * INTO g FROM public.weekly_focus_groups x WHERE x.user_id=actor AND x.board_id=p_board AND x.id=target_id FOR UPDATE;
+   IF NOT FOUND OR g.name=new_name OR EXISTS(SELECT FROM public.weekly_focus_groups x WHERE x.user_id=actor
+       AND x.board_id=p_board AND x.id<>target_id AND lower(x.name)=lower(new_name)) THEN
+     RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+   END IF;
+   changed:=to_jsonb(g)||jsonb_build_object('name',new_name,'updated_at',statement_timestamp());
+   UPDATE public.weekly_focus_groups x SET name=new_name,updated_at=statement_timestamp()
+     WHERE x.user_id=actor AND x.board_id=p_board AND x.id=target_id RETURNING to_jsonb(x) INTO actual;
+   IF actual IS DISTINCT FROM changed THEN RAISE EXCEPTION 'Group rename not confirmed'; END IF;
+ END IF;
+ UPDATE wf_revision_private.inventory i SET revision=i.revision+1
+   WHERE i.user_id=actor AND i.board_id=p_board RETURNING i.revision INTO next_version;
+ IF next_version IS DISTINCT FROM p_base+1 THEN RAISE EXCEPTION 'Ancillary revision not confirmed'; END IF;
+ INSERT INTO wf_revision_private.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision)
+   VALUES(actor,p_board,p_epoch,'__ancillary',p_operation,intent,next_version);
+ RETURN QUERY SELECT 'applied'::text,next_version;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.change_ancillary(text,uuid,uuid,bigint,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION wf_revision_private.change_ancillary(text,uuid,uuid,bigint,jsonb) OWNER TO wf_revision_writer;
+
+CREATE FUNCTION public.wf_rev_read_ancillary(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.read_ancillary(p_board)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_ancillary(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_ancillary(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_ancillary(text) TO authenticated;
+
+CREATE FUNCTION public.wf_rev_change_ancillary(p_board text,p_epoch uuid,p_operation uuid,p_base bigint,p_change jsonb)
+RETURNS TABLE(status text,version bigint) LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT * FROM wf_revision_private.change_ancillary(p_board,p_epoch,p_operation,p_base,p_change)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_change_ancillary(text,uuid,uuid,bigint,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_change_ancillary(text,uuid,uuid,bigint,jsonb) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_change_ancillary(text,uuid,uuid,bigint,jsonb) TO authenticated;
 
 CREATE FUNCTION public.wf_rev_read_scope(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,protocol integer,mode text) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$

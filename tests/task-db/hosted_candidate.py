@@ -68,9 +68,13 @@ def check_hosted_candidate(admin,connect,pwd):
         PRIMARY KEY(user_id,board_id));
       CREATE TABLE public.weekly_focus_groups(
         user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,board_id text NOT NULL,
-        id text NOT NULL,PRIMARY KEY(user_id,board_id,id));
+        id text NOT NULL,name text NOT NULL,note text,hue int CHECK(hue BETWEEN 0 AND 359),
+        ord int NOT NULL DEFAULT 0,focus boolean NOT NULL DEFAULT false,archived_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY(user_id,board_id,id));
       CREATE TABLE public.weekly_focus_group_apps(
         user_id uuid NOT NULL,board_id text NOT NULL,item_key text NOT NULL,group_id text NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(),
         PRIMARY KEY(user_id,board_id,item_key,group_id),
         FOREIGN KEY(user_id,board_id,group_id) REFERENCES public.weekly_focus_groups ON DELETE CASCADE);
       CREATE TABLE public.weekly_focus_history(
@@ -121,9 +125,12 @@ def check_hosted_candidate(admin,connect,pwd):
         for key in (ITEM,OTHER):
             admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,%s,%s::jsonb)",
                           (owner,board,key,json.dumps(original)))
-    admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported','__board','{\"meta\":{}}')",(FIRST,))
-    admin.execute("insert into public.weekly_focus_groups values(%s,'unsupported','g')",(FIRST,))
-    admin.execute("insert into public.weekly_focus_group_apps values(%s,'unsupported',%s,'g')",(FIRST,ITEM))
+    goal={"id":"go_first","name":"Original goal","ord":3,"links":[{"id":"keep-link","url":"https://example.invalid/goal"}],"extension":{"keep":True}}
+    second_goal={"id":"go_second","name":"Other goal","ord":5}
+    original_meta={"targetOrder":[ITEM,OTHER],"meta":{"goals":[goal,second_goal],"fgLead":{"go_first":ITEM},"wish":[{"id":"keep","done":False}]},"u":7,"b":"fixture"}
+    admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported','__board',%s::jsonb)",(FIRST,json.dumps(original_meta)))
+    admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,note,hue,ord,focus) values(%s,'unsupported','g','Original group','Retain note',90,2,true),(%s,'unsupported','g2','Other group','Keep other',30,4,false)",(FIRST,FIRST))
+    admin.execute("insert into public.weekly_focus_group_apps(user_id,board_id,item_key,group_id) values(%s,'unsupported',%s,'g'),(%s,'unsupported',%s,'g2')",(FIRST,ITEM,FIRST,ITEM))
     for key in ("__timeline","__inbox","__v:one","__c:one","__week_review:2026-12-07"):
         admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported',%s,%s::jsonb)",
                       (FIRST,key,json.dumps({"retain":key})))
@@ -270,7 +277,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==13
+    assert len(endpoints)==15
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -497,9 +504,57 @@ def check_hosted_candidate(admin,connect,pwd):
             assert db.execute("select * from public.weekly_focus_inventory where board_id='mixed-due'").fetchall()==due_inv
             assert db.execute("select * from public.weekly_focus_entries where board_id='mixed-due' and item_key='__board'").fetchall()==due_meta
             print("PASS A2C mixed advanced: nested completion guard, archive/restore, cycle refusal, recurring run history, due weekly replay, unchanged sibling and ancillary rows")
+            # Renames advance the same board revision, but retain all identities,
+            # membership, links, rank/order and unrelated fields.
+            def ancillary(board="unsupported"):
+                return db.execute("select * from public.wf_rev_read_ancillary(%s)",(board,)).fetchone()
+            def rename_meta(n,base,change,board="unsupported",epoch=EPOCH):
+                return db.execute("select * from public.wf_rev_change_ancillary(%s,%s,%s,%s,%s::jsonb)",
+                                  (board,epoch,UUID(int=n),base,json.dumps(change))).fetchone()
+            before_names={"goals":[{"id":"go_first","name":"Original goal"},{"id":"go_second","name":"Other goal"}],
+                          "groups":[{"id":"g","name":"Original group"},{"id":"g2","name":"Other group"}]}
+            assert ancillary()==(UUID(FIRST),"unsupported",EPOCH,19,before_names)
+            assert ancillary(BOARD) is None and ancillary("unknown") is None
+            goal_rename={"kind":"rename_goal","id":"go_first","name":"Renamed goal"}
+            group_rename={"kind":"rename_group","id":"g","name":"Renamed group"}
+            denied(db,"update public.weekly_focus_groups set name='Direct' where board_id='unsupported'")
+            denied(db,"delete from public.weekly_focus_group_apps where board_id='unsupported'")
+            denied(db,"select * from wf_revision_private.read_ancillary('unsupported')")
+            assert rename_meta(93,19,{**goal_rename,"name":"Other goal"})==("blocked",19)
+            assert rename_meta(94,19,{**group_rename,"name":"Other group"})==("blocked",19)
+            assert rename_meta(95,19,{**goal_rename,"id":"missing"})==("blocked",19)
+            assert rename_meta(96,19,{**group_rename,"focus":False})==("refused",None)
+            assert rename_meta(97,19,goal_rename,epoch=UUID(int=999))==("refused",None)
+            assert rename_meta(98,1,goal_rename,board=BOARD)==("blocked",1)
+            old_records=db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key<>'__board' order by item_key").fetchall()
+            old_inventory=db.execute("select * from public.weekly_focus_inventory where board_id='unsupported'").fetchall()
+            old_members=db.execute("select * from public.weekly_focus_group_apps where board_id='unsupported' order by item_key,group_id").fetchall()
+            old_groups=db.execute("select to_jsonb(g) from public.weekly_focus_groups g where board_id='unsupported' order by id").fetchall()
+            assert rename_meta(110,19,goal_rename)==("applied",20)
+            assert rename_meta(110,19,goal_rename)==("replayed",20)
+            assert rename_meta(110,19,{**goal_rename,"name":"Reused ID"})==("id-reused",20)
+            assert rename_meta(111,19,group_rename)==("conflict",20)
+            assert rename_meta(112,20,group_rename)==("applied",21)
+            assert rename_meta(112,20,group_rename)==("replayed",21)
+            expected_meta=json.loads(json.dumps(original_meta))
+            expected_meta["meta"]["goals"][0]["name"]="Renamed goal"
+            assert db.execute("select payload,revision from public.weekly_focus_entries where board_id='unsupported' and item_key='__board'").fetchone()==(expected_meta,2)
+            after_groups=db.execute("select to_jsonb(g) from public.weekly_focus_groups g where board_id='unsupported' order by id").fetchall()
+            assert after_groups[1]==old_groups[1]
+            assert {k:v for k,v in after_groups[0][0].items() if k not in ("name","updated_at")}=={k:v for k,v in old_groups[0][0].items() if k not in ("name","updated_at")}
+            assert after_groups[0][0]["name"]=="Renamed group"
+            assert db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key<>'__board' order by item_key").fetchall()==old_records
+            assert db.execute("select * from public.weekly_focus_inventory where board_id='unsupported'").fetchall()==old_inventory
+            assert db.execute("select * from public.weekly_focus_group_apps where board_id='unsupported' order by item_key,group_id").fetchall()==old_members
+            assert ancillary()==(UUID(FIRST),"unsupported",EPOCH,21,{"goals":[{"id":"go_first","name":"Renamed goal"},before_names["goals"][1]],
+                "groups":[{"id":"g","name":"Renamed group"},before_names["groups"][1]]})
+            assert rename_meta(113,21,goal_rename)==("blocked",21)
+            assert db.execute("select * from public.wf_rev_change_lifecycle('unsupported',%s,%s,21,%s::jsonb)",
+                              (EPOCH,UUID(int=114),json.dumps({"kind":"close_board"}))).fetchone()==("blocked",21)
+            print("PASS A2C mixed goal/group rename: exact CAS, replay, no raw writes, links, fields, order, members and other entries retained")
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
-            denied(db,"insert into public.weekly_focus_groups values(%s,%s,'new')",(FIRST,BOARD))
+            denied(db,"insert into public.weekly_focus_groups(user_id,board_id,id,name) values(%s,%s,'new','New')",(FIRST,BOARD))
             denied(db,"truncate public.weekly_focus_entries")
             denied(db,"select * from wf_revision_private.receipts")
             assert db.execute("select * from public.wf_rev_complete(%s,%s,%s,%s,1,'leaf',true)",(BOARD,ITEM,EPOCH,UUID(int=3))).fetchone()==("applied",2)
@@ -520,6 +575,9 @@ def check_hosted_candidate(admin,connect,pwd):
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
+            assert not db.execute("select * from public.wf_rev_read_ancillary('unsupported')").fetchall()
+            assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,21,%s::jsonb)",
+                              (EPOCH,UUID(int=115),json.dumps({"kind":"rename_group","id":"g","name":"Foreign"}))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_edit_advanced('unsupported',%s,%s,%s,19,'leaf',%s::jsonb)",
                               (ITEM,EPOCH,UUID(int=92),json.dumps({"kind":"archive"}))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_edit_task('unsupported',%s,%s,%s,8,'leaf',%s::jsonb)",
@@ -540,7 +598,7 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(24,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(26,)
     print("PASS A2C authoritative scope disposition: owner-isolated legacy/revision/held, incomplete enrollment and retained private evidence holds")
     check_ordinary_lifecycle(admin,connect)
     try:
@@ -623,7 +681,7 @@ def check_ordinary_lifecycle(admin,connect):
             denied(db,"insert into public.weekly_focus_entries(user_id,board_id,item_key) values(%s,%s,'app:stale')",(FIRST,new))
             denied(db,"update public.weekly_focus_inventory set apps='[]' where board_id=%s",(new,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(new,))
-            denied(db,"insert into public.weekly_focus_groups(user_id,board_id,id) values(%s,%s,'g')",(FIRST,new))
+            denied(db,"insert into public.weekly_focus_groups(user_id,board_id,id,name) values(%s,%s,'g','Group')",(FIRST,new))
         with auth_request(db,SECOND):
             assert new in names(db)
             assert db.execute("select * from public.wf_rev_read_scope(%s)",(new,)).fetchone()==(UUID(SECOND),new,None,1,"legacy")
@@ -641,7 +699,7 @@ def check_ordinary_lifecycle(admin,connect):
             for n,label in enumerate(("entry","group","history","inventory"),start=310):
                 result(db,"ordinary-"+label,"create",UUID(int=n),"created")
         admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key) values(%s,'ordinary-entry','app:keep')",(FIRST,))
-        admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id) values(%s,'ordinary-group','keep')",(FIRST,))
+        admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name) values(%s,'ordinary-group','keep','Keep group')",(FIRST,))
         admin.execute("insert into public.weekly_focus_history(tbl,user_id,board_id,item_key,old_payload) values('weekly_focus_entries',%s,'ordinary-history','app:keep','{}')",(FIRST,))
         admin.execute("update public.weekly_focus_inventory set apps='[{\"id\":\"app:keep\"}]' where user_id=%s and board_id='ordinary-inventory'",(FIRST,))
         with auth_request(db):
