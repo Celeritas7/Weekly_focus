@@ -766,3 +766,46 @@ test("folder and order layout is scoped, content-free except requested folder na
   assert.equal(eligibleAncillaryChange(observed,{...swap,peer:"__c:trash"}),false);
   assert.equal(eligibleAncillaryChange(held,folder),false);
 });
+
+
+test("structured Vault address edits preserve the original shape and validate canonical input",async()=>{
+  const {normalizeAddressField,validateRecordEditor,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const records=[{id:"__v:jp",revision:2,trashed:false,starred:null},{id:"__v:old",revision:1,trashed:false,starred:null},
+    {id:"__v:trash",revision:1,trashed:true,starred:null},{id:"__c:chat",revision:1,trashed:false,starred:false}];
+  const observed={revision:7,payload:{recordState:{records,held:0}}};
+  const detail={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{id:"__v:jp",revision:2,addressShape:"JP",
+    fields:{title:"Synthetic address",folder:"",addr_postal_code:"１００００００",addr_last_kana:"やまだ",addr_name:"Old name"}}};
+  assert.deepEqual(validateRecordEditor([detail],scope,observed,"__v:jp"),detail.payload);
+  assert.equal(normalizeAddressField("addr_postal_code"," 〒１２３ ４５６７ "), "123-4567");
+  assert.equal(normalizeAddressField("addr_last_kana","やまだ"),"ヤマダ");
+  assert.equal(normalizeAddressField("addr_pin","１２３４５６"),"123456");
+  assert.equal(normalizeAddressField("addr_street","　ＡＢＣ１２３　"),"ABC123");
+  assert.equal(normalizeAddressField("addr_a1"," old\nline "),"old\nline");
+  assert.throws(()=>normalizeAddressField("pw","not admitted"),/Invalid address field/);
+  for(const bad of [{...detail,owner_id:OTHER},{...detail,revision:8},
+    {...detail,payload:{...detail.payload,addressShape:"IN"}},
+    {...detail,payload:{...detail.payload,addressShape:"US"}},
+    {...detail,payload:{...detail.payload,fields:{...detail.payload.fields,addr_pin:"123456"}}},
+    {...detail,payload:{...detail.payload,fields:{...detail.payload.fields,old:{a1:"private"}}}},
+    {...detail,payload:{...detail.payload,fields:{...detail.payload.fields,addr_postal_code:1234567}}}])
+    assert.throws(()=>validateRecordEditor([bad],scope,observed,"__v:jp"),/Record editor could not be verified/);
+  const {addressShape,...withoutShape}=detail.payload;
+  assert.throws(()=>validateRecordEditor([{...detail,payload:withoutShape}],scope,observed,"__v:jp"),/Record editor/);
+  assert.deepEqual(validateRecordEditor([{...detail,payload:{id:"__v:old",revision:1,addressShape:"held",fields:{title:"Held",folder:""}}}],scope,observed,"__v:old").addressShape,"held");
+  assert.throws(()=>validateRecordEditor([{...detail,payload:{id:"__c:chat",revision:1,addressShape:"JP",fields:{}}}],scope,observed,"__c:chat"),/Record editor/);
+  const edit={kind:"edit_record",id:"__v:jp",field:"addr_postal_code",value:"123-4567"};
+  for(const x of [edit,{...edit,field:"addr_last_kana",value:"ヤマダ"},{...edit,field:"addr_pin",value:"123456"},
+    {...edit,field:"addr_a1",value:"first\nsecond"},{...edit,field:"addr_ph",value:""},{...edit,field:"addr_note",value:"note\nline"}]){
+    assert.equal(validAncillaryChange(x),true);
+    assert.equal(eligibleAncillaryChange(observed,x),true);
+  }
+  for(const x of [{...edit,value:"１２３４５６７"},{...edit,value:"1234567"},{...edit,value:"123-456"},
+    {...edit,field:"addr_pin",value:"12345"},{...edit,field:"addr_last_kana",value:"やまだ"},
+    {...edit,field:"addr_street",value:"first\nsecond"},{...edit,field:"addr_note",value:"\u0000"},
+    {...edit,field:"addr_ctry",value:"IN"},{...edit,field:"addr_old",value:"private"},{...edit,field:"addr_x",value:"private"},
+    {...edit,id:"__c:chat"},{...edit,value:1234567},{...edit,old:"private"}])
+    assert.equal(validAncillaryChange(x),false);
+  assert.equal(eligibleAncillaryChange(observed,{...edit,id:"__v:trash"}),false);
+  assert(!JSON.stringify(observed).includes("Old name"));
+});

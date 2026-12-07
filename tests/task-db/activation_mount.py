@@ -50,6 +50,7 @@ def check_mounted_revision(connect,browser):
                        "recordCreate":{"chat":True,"vault":True},
                        "recordState":{"held":0,"records":[
                          {"id":"__c:star","revision":1,"trashed":False,"starred":False},
+                         {"id":"__v:address","revision":1,"trashed":False,"starred":None},
                          {"id":"__v:restore","revision":1,"trashed":True,"starred":None}]},
                        "assignments":[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}],
                        "specialState":{"timeline":{"revision":1,"items":[{"id":"note-old","done":False}]},
@@ -57,8 +58,10 @@ def check_mounted_revision(connect,browser):
     special_details={"timeline":[{"id":"note-old","text":"SYNTHETIC Timeline note","ts":"2026-12-07T10:00","loc":"Home","done":False}],
                      "inbox":[{"id":"inbox-old","text":"SYNTHETIC Inbox item","day":"","loc":""}]}
     record_editors={"__c:star":{"title":"SYNTHETIC Chat label","folder":"Original folder","url":"https://example.invalid/private-original","tag":"","hue":""},
-                    "__v:restore":{"title":"SYNTHETIC Vault label","folder":"","body":"SYNTHETIC Private original prompt","note":""}}
-    record_order={"chat":["star"],"vault":["restore"]}
+                    "__v:restore":{"title":"SYNTHETIC Vault label","folder":"","body":"SYNTHETIC Private original prompt","note":""},
+                    "__v:address":{"title":"SYNTHETIC Japan address","folder":"","addr_last":"SYNTHETIC Original surname",
+                                   "addr_postal_code":"100-0000","addr_last_kana":"","addr_name":"SYNTHETIC Old name"}}
+    record_order={"chat":["star"],"vault":["address","restore"]}
     custom_folders=["SYNTHETIC Existing folder"]
     folder_hues={"synthetic existing folder":"45"}
     ancillary_receipts={}
@@ -227,8 +230,9 @@ def check_mounted_revision(connect,browser):
                         key=args["p_record"]
                         record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==key)
                         assert not record["trashed"]
-                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
-                          payload=dict(id=key,revision=record["revision"],fields=dict(record_editors[key])))],"error":None}
+                        detail=dict(id=key,revision=record["revision"],fields=dict(record_editors[key]))
+                        if key=="__v:address": detail["addressShape"]="JP"
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=detail)],"error":None}
                     if name=="read_record_labels":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
                           payload=[{"id":key,"label":record_editors[key]["title"]} for key in sorted(record_editors)])],"error":None}
@@ -903,7 +907,7 @@ def check_mounted_revision(connect,browser):
         assert saved(board=MIXED)==final and saved()==old_revision
         # The browser never persists the separately fetched record labels.
         records_panel=pc.locator("#mixed-records")
-        expect(records_panel.get_by_text("2 verified records · 0 held for review.",exact=False)).to_be_visible()
+        expect(records_panel.get_by_text("3 verified records · 0 held for review.",exact=False)).to_be_visible()
         assert not any(c[1]=="read_record_labels" for c in calls)
         click(pc,"Load record labels")
         status(pc,"Mixed checklist ready · other records retained")
@@ -1165,13 +1169,62 @@ def check_mounted_revision(connect,browser):
         status(pc,"Mixed checklist ready · other records retained")
         click(pc,"Move Vault up: Browser prompt")
         status(pc,"Mixed checklist ready · other records retained")
-        assert record_order["vault"]==[new_vault["id"][4:],"restore"]
+        assert record_order["vault"]==["address",new_vault["id"][4:],"restore"]
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         assert "SYNTHETIC New folder" not in pc.evaluate("JSON.stringify(localStorage)")
         click(pc,"Load folders and ordering")
         status(pc,"Mixed checklist ready · other records retained")
         desktop.set_offline(True)
         expect(pc.get_by_label("New folder name",exact=True)).to_have_count(0)
+        desktop.set_offline(False)
+        status(pc,"Mixed checklist ready · other records retained")
+        # Selected structured address editor: canonical Japanese input,
+        # exactly one submitted value and original-operation replay.
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Edit record: SYNTHETIC Japan address")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(pc.get_by_text("Address format: Japan (日本).",exact=False)).to_be_visible()
+        expect(pc.get_by_label("Record surname (姓)",exact=True)).to_have_value("SYNTHETIC Original surname")
+        expect(pc.get_by_label("Record name (one box)",exact=True)).to_have_value("SYNTHETIC Old name")
+        expect(pc.get_by_label("Record PIN code",exact=True)).to_have_count(0)
+        assert "SYNTHETIC Original surname" not in pc.evaluate("JSON.stringify(localStorage)")
+        assert "SYNTHETIC Old name" not in pc.evaluate("JSON.stringify(localStorage)")
+        postal=pc.get_by_label("Record postal code (郵便番号)",exact=True)
+        postal.fill("123")
+        before_address_calls=len([c for c in calls if c[1]=="change_ancillary"])
+        click(pc,"Save postal code (郵便番号)")
+        expect(pc.get_by_text("Check the address field format and length.",exact=False)).to_be_visible()
+        assert len([c for c in calls if c[1]=="change_ancillary"])==before_address_calls
+        postal.fill("〒１２３４５６７")
+        ancillary_drop_reply.add("edit_record")
+        click(pc,"Save postal code (郵便番号)")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending)==1 and pending[0]["intent"]==dict(field="ancillary",change=dict(kind="edit_record",
+            id="__v:address",field="addr_postal_code",value="123-4567"))
+        original_address=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_address
+        assert record_editors["__v:address"]["addr_postal_code"]=="123-4567"
+        assert record_editors["__v:address"]["addr_name"]=="SYNTHETIC Old name"
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert "123-4567" not in pc.evaluate("JSON.stringify(localStorage)")
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Edit record: SYNTHETIC Japan address")
+        status(pc,"Mixed checklist ready · other records retained")
+        pc.get_by_label("Record surname kana (セイ)",exact=True).fill("やまだ")
+        click(pc,"Save surname kana (セイ)")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert record_editors["__v:address"]["addr_last_kana"]=="ヤマダ"
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Edit record: SYNTHETIC Japan address")
+        status(pc,"Mixed checklist ready · other records retained")
+        desktop.set_offline(True)
+        expect(pc.get_by_label("Record postal code (郵便番号)",exact=True)).to_have_count(0)
         desktop.set_offline(False)
         status(pc,"Mixed checklist ready · other records retained")
         held_scopes.add((FIRST,MIXED))
