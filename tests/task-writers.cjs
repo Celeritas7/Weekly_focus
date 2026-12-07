@@ -880,7 +880,9 @@ test("private creation and custom management use exact template values and value
   const login={title:"Synthetic login",folder:"",fields:{user:"SYNTHETIC_USER",pw:"  SYNTHETIC_PASSWORD  ",url:"https://example.invalid",note:""}};
   const key={title:"Synthetic key",folder:"",fields:{kind:"API key",val:"SYNTHETIC_KEY\nline",acct:"",exp:"",note:""}};
   const bank={title:"Synthetic bank",folder:"",fields:{ctry:"JP",bank:"Example",bcode:"",branch:"",brcode:"",type:"",acc:"SYNTHETIC_ACCOUNT",holder:"",note:""}};
-  for(const [slot,value] of [["create:login",login],["create:keys",key],["create:bank",bank]]){
+  const multi={title:"Integration",folder:"",fields:{kind:"API / integration (multi‑field)",url:"",appid:"",akey:"SYNTHETIC_MULTI",affid:"",acct:"",exp:"",note:""}};
+  const india={title:"India bank",folder:"",fields:{ctry:"IN",holder:"",acc:"SYNTHETIC_IN",ifsc:"",branch:"",note:""}};
+  for(const [slot,value] of [["create:login",login],["create:keys",key],["create:bank",bank],["create:keys",multi],["create:bank",india]]){
     assert(validPrivateCreation(slot,value));
     assert(validPrivateOperationValue(slot,JSON.stringify(value)));
     assert(validPrivateMarker({field:"private_receipt",record:id,slot}));
@@ -892,7 +894,10 @@ test("private creation and custom management use exact template values and value
   assert(!validPrivateCreation("create:bank",{...bank,fields:{...bank.fields,ctry:"IN"}}));
   assert(!validPrivateCreation("create:login",{...login,fields:{...login.fields,x:[]}}));
   assert(!validPrivateCreation("create:login",{...login,fields:{...login.fields,pw:1}}));
-  assert(!validPrivateOperationValue("create:login","{bad"));
+  for(const malformed of ["{bad","null","123",'"scalar"',"[]"]){
+    assert(!validPrivateOperationValue("create:login",malformed));
+    assert(!validPrivateOperationValue("custom:add",malformed));
+  }
   assert(!validPrivateOperationValue("create:login",JSON.stringify({...login,src:{app:"tapal"}})));
   assert(validPrivateOperationValue("custom:add",JSON.stringify({l:"Extra",v:"SYNTHETIC",s:1})));
   assert(validPrivateOperationValue("custom:0:remove","remove"));

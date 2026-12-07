@@ -794,8 +794,9 @@ non-secret field secret, or remove one confirmed field. New custom
 fields default to secret; existing secret flags cannot be downgraded.
 Malformed arrays and unknown categories hold structural changes.
 The exact transition preserves every other custom row, field and
-extension. Removal preserves the prior full record in the original
-database history; no new raw values are stored in receipts. Existing
+extension. Removal is captured by the existing history trigger, subject to its
+unchanged 30-day retention and 100-snapshot-per-record cap. No new raw
+values are stored in receipts. Existing
 history/storage behavior remains unchanged.
 
 The UI is online-only for these operations, with blank masked

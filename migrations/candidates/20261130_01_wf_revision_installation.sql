@@ -2010,9 +2010,9 @@ CREATE FUNCTION wf_revision_private.private_new_payload(p_key text,p_slot text,p
 RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE fields jsonb:=p_value->'fields'; keys text[]; k text; folder jsonb;
 BEGIN
+ IF jsonb_typeof(p_value) IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
  IF p_key IS NULL OR p_key !~ '^__v:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
    OR p_clock IS NULL OR p_clock NOT BETWEEN 1 AND 9007199254740990
-   OR jsonb_typeof(p_value) IS DISTINCT FROM 'object'
    OR p_value-ARRAY['title','folder','fields']<>'{}'::jsonb
    OR NOT wf_revision_private.record_edit_value_ok('title',p_value->'title')
    OR jsonb_typeof(p_value->'folder') IS DISTINCT FROM 'string'
@@ -2020,7 +2020,8 @@ BEGIN
  folder:=wf_revision_private.record_edit_value('folder',p_value->'folder');
  IF NOT wf_revision_private.record_edit_value_ok('folder',folder) THEN RETURN NULL; END IF;
  keys:=wf_revision_private.private_template_keys(p_slot,fields);
- IF keys IS NULL OR fields-keys<>'{}'::jsonb THEN RETURN NULL; END IF;
+ IF keys IS NULL THEN RETURN NULL; END IF;
+ IF fields-keys<>'{}'::jsonb THEN RETURN NULL; END IF;
  FOREACH k IN ARRAY keys LOOP
    IF jsonb_typeof(fields->k) IS DISTINCT FROM 'string' THEN RETURN NULL; END IF;
    IF k NOT IN ('kind','ctry') AND NOT wf_revision_private.private_record_value_ok('cred_'||k,fields->k)
@@ -2035,7 +2036,7 @@ DECLARE fields jsonb:=p_payload#>'{r,f}'; r jsonb:=p_payload->'r'; expected json
 BEGIN
  IF NOT wf_revision_private.record_ready(p_key,p_payload,NULL) OR left(p_key,4)<>'__v:'
    OR p_payload->>'u' !~ '^[0-9]{1,16}$' OR r->>'cat' NOT IN ('login','keys','bank') THEN RETURN false; END IF;
- expected:=wf_revision_private.private_new_payload(p_key,'create:'||r->>'cat',
+ expected:=wf_revision_private.private_new_payload(p_key,'create:'||(r->>'cat'),
    jsonb_build_object('title',fields->'t','folder',coalesce(r->>'fold',''),'fields',fields-'t'),(p_payload->>'u')::bigint);
  RETURN expected IS NOT NULL AND expected=p_payload;
 END $$;
@@ -2062,10 +2063,10 @@ BEGIN
 END $$;
 CREATE FUNCTION wf_revision_private.private_custom_new_ok(p_value jsonb)
 RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
- SELECT coalesce(jsonb_typeof(p_value)='object' AND p_value-ARRAY['l','v','s']='{}'::jsonb
+ SELECT CASE WHEN jsonb_typeof(p_value)='object' THEN coalesce(p_value-ARRAY['l','v','s']='{}'::jsonb
    AND wf_revision_private.private_record_value_ok('custom:0:label',p_value->'l')
    AND wf_revision_private.private_record_value_ok('custom:0:value',p_value->'v')
-   AND p_value->'s' IN ('0'::jsonb,'1'::jsonb),false)
+   AND p_value->'s' IN ('0'::jsonb,'1'::jsonb),false) ELSE false END
 $$;
 CREATE FUNCTION wf_revision_private.private_custom_state(p_key text,p_payload jsonb)
 RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
