@@ -110,7 +110,7 @@ export function advancedGraph(snapshot,engine,allowEmpty=false) {
   const graph=engine.analyze(tasks);
   return graph.issues.length ? null : graph;
 }
-function validAdvanced(sub,c) {
+export function validAdvanced(sub,c) {
   if (validEdit(sub,c)) return true;
   if (!object(c)) return false;
   switch(c.kind) {

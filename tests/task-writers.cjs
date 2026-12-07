@@ -409,7 +409,7 @@ test("mixed flat intent grammar and stale-base receipt recovery stay narrowly ty
   assert.equal(eligibleMixedIntent(row,order),true);
   assert.equal(eligibleMixedIntent(row,{...order,value:{kind:"reorder",ids:["new","old"]}}),false);
   for(const intent of [
-    {field:"advanced",sub:"old",value:{kind:"archive"}},
+    {field:"advanced",sub:"old",value:{kind:"archive",extra:true}},
     {field:"lifecycle",sub:null,value:{kind:"close_board"}},
     {field:"edit",sub:"old",value:{kind:"edit",fields:{id:"foreign"}}},
     {field:"edit",sub:"old",value:{kind:"edit",fields:{done:false}}},
@@ -422,4 +422,53 @@ test("mixed flat intent grammar and stale-base receipt recovery stay narrowly ty
   assert.equal(mixedDispatchEligible(row,0,rename),false);
   const nested={...row,payload:{subtasks:[{id:"old",t:"Child",done:false,parentId:"root"}]}};
   assert.equal(mixedDispatchEligible(nested,4,rename),false);
+});
+
+
+test("mixed nested and recurring commands reuse the exact task engine and original receipt base",async()=>{
+  const {validMixedIntent,eligibleMixedIntent,mixedDispatchEligible}=await import("../js/wf-revision-mount.mjs");
+  const engine=require("../js/wf-task-engine.js");
+  const row={item:"app:one",revision:5,payload:{subtasks:[
+    {id:"parent",t:"Parent",done:false,u:3},
+    {id:"child",t:"Child",done:false,parentId:"parent",u:4},
+    {id:"archived",t:"Archived",done:false,archived:true,u:4}
+  ]}};
+  const command=(sub,value)=>({field:"advanced",sub,value});
+  const finishParent=command("parent",{kind:"done",value:true});
+  assert.equal(eligibleMixedIntent(row,finishParent,engine),false);
+  assert.equal(eligibleMixedIntent(row,command("child",{kind:"done",value:true}),engine),true);
+  assert.equal(eligibleMixedIntent(row,command("parent",{kind:"reparent",parentId:"child"}),engine),false);
+  assert.equal(eligibleMixedIntent(row,command("child",{kind:"reparent",parentId:null}),engine),true);
+  assert.equal(eligibleMixedIntent(row,command("archived",{kind:"restore"}),engine),true);
+  assert.equal(eligibleMixedIntent(row,command("new",{kind:"addChild",title:"New",parentId:"parent"}),engine),true);
+  assert.equal(eligibleMixedIntent(row,command("new",{kind:"addChild",title:"New",parentId:"missing"}),engine),false);
+  assert.equal(eligibleMixedIntent(row,{field:"done",sub:"child",value:true},engine),false);
+  const malformed={...row,payload:{subtasks:[{id:"child",parentId:"missing",t:"Broken",done:false}]}};
+  assert.equal(eligibleMixedIntent(malformed,command("child",{kind:"archive"}),engine),false);
+  const shared={...row,payload:{subtasks:[{id:"child",src:"other",t:"Shared",done:false}]}};
+  assert.equal(eligibleMixedIntent(shared,command("child",{kind:"archive"}),engine),false);
+  const done={...row,revision:6,payload:{...row.payload,repeatChecklist:true,
+    nextWeeklyRun:1,checklistRuns:[],
+    subtasks:row.payload.subtasks.map(t=>t.archived?t:{...t,done:true})}};
+  for(const kind of ["nextRun","scheduledRun"]){
+    const intent=command(null,{kind});
+    assert.equal(validMixedIntent(intent),true);
+    assert.equal(eligibleMixedIntent(done,intent,engine),true);
+    const reset={...done,revision:7,payload:{...done.payload,nextWeeklyRun:Date.now()+86400000,
+      subtasks:done.payload.subtasks.map(t=>({...t,done:false}))}};
+    assert.equal(eligibleMixedIntent(reset,intent,engine),false);
+    assert.equal(mixedDispatchEligible(reset,6,intent,engine),true);
+    assert.equal(mixedDispatchEligible(reset,7,intent,engine),false);
+  }
+  for(const intent of [
+    command("child",{kind:"reparent",parentId:123}),
+    command(null,{kind:"weeklySchedule",value:"true"}),
+    command("child",{kind:"scheduledRun"}),
+    command(null,{kind:"nextRun",base:5}),
+    command("child",{kind:"edit",fields:{src:"other"}}),
+    {field:"lifecycle",sub:null,value:{kind:"close_board"}}
+  ]){
+    assert.equal(validMixedIntent(intent),false);
+    assert.equal(mixedDispatchEligible(done,5,intent,engine),false);
+  }
 });

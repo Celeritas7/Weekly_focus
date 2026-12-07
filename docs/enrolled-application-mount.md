@@ -246,3 +246,42 @@ Offline mixed edits, the full mixed board UI, ancillary record writers,
 nested/recurring operations, Code sharing and CC qualification remain
 pending. Both installation guards remain UNQUALIFIED and the production
 revision switch remains false. No hosted data or permissions are changed.
+
+
+## A2C — Mixed-board nested and recurring checklist writers
+
+This candidate supersedes the flat-only restriction for exact mapped mixed
+checklist targets. It reuses the existing advanced command grammar, pure task
+engine, graph validation and revision-bound transaction. No new public RPC,
+role grant or legacy mutation authority is added. The server still excludes
+Cost requests, unknown/shared/occurrence scopes, missing or mismapped
+inventory, and Roadmap dispatch on mixed boards.
+
+The limited mixed pane now supports nested task creation, eligible parent
+selection, sibling reordering, parent completion only after its active
+descendants are complete, archive/restore and retained task identities.
+Branch tombstoning is deliberately disabled in this pane; branch archive is
+the supported reversible action. Malformed or cyclic checklist graphs hold
+editing rather than being normalized into replacement records.
+
+Repeat, weekly schedule enable/disable, next completed run and explicit due
+weekly run use the existing server transaction. Completed-run history and
+inactive/tombstoned tasks are preserved. The due-time decision remains
+server-authoritative with its existing Japan-time weekly boundary. A weekly
+run uses the existing deterministic operation identity. The mixed pane does
+not start a new automatic scheduler; a user must explicitly request the due
+rollover online. Receipt recovery resends only the original durable identity,
+intent and base; newer observations never turn it into a fresh edit.
+
+Disposable PostgreSQL assertions exercise nested graph guards, archive/restore,
+repeat and due run history, original receipt replay, stale conflicts,
+foreign epochs and unchanged sibling/ancillary/inventory rows. Mounted
+Chromium assertions cover actual mixed controls with the isolated writer,
+including lost child-add and next-run acknowledgments. These are candidate
+tests, not hosted or physical-device acceptance.
+
+The full mixed board editor, ancillary record writers, full settings UI,
+offline mixed edits, automatic mixed weekly rollover, Code sharing and
+trusted CC qualification remain pending. Both UNQUALIFIED guards and
+the disabled production revision switch remain unchanged. No hosted SQL,
+permissions, enrollment or production records are changed.
