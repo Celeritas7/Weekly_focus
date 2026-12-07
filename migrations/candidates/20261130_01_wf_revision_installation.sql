@@ -275,8 +275,18 @@ BEGIN
    ELSIF TG_TABLE_NAME='weekly_focus_entries' THEN
      IF TG_OP='UPDATE' AND OLD.item_key='__board' AND NEW.item_key='__board' THEN
        IF OLD.removed OR NEW.removed OR
-          (NEW.payload #- '{meta,goals}') IS DISTINCT FROM (OLD.payload #- '{meta,goals}') THEN
+          (NEW.payload #- '{meta,goals}') IS DISTINCT FROM (OLD.payload #- '{meta,goals}')
+          OR jsonb_typeof(OLD.payload#>'{meta,goals}') IS DISTINCT FROM 'array'
+          OR jsonb_typeof(NEW.payload#>'{meta,goals}') IS DISTINCT FROM 'array' THEN
          RAISE EXCEPTION 'Protected board metadata outside goal names' USING ERRCODE='42501';
+       END IF;
+       IF (SELECT jsonb_agg(g-'name' ORDER BY ord) FROM jsonb_array_elements(OLD.payload#>'{meta,goals}') WITH ORDINALITY rows(g,ord))
+          IS DISTINCT FROM
+          (SELECT jsonb_agg(g-'name' ORDER BY ord) FROM jsonb_array_elements(NEW.payload#>'{meta,goals}') WITH ORDINALITY rows(g,ord))
+          OR (SELECT count(*) FROM jsonb_array_elements(OLD.payload#>'{meta,goals}') WITH ORDINALITY a(g,ord)
+                JOIN jsonb_array_elements(NEW.payload#>'{meta,goals}') WITH ORDINALITY b(g,ord) USING(ord)
+              WHERE a.g IS DISTINCT FROM b.g)<>1 THEN
+         RAISE EXCEPTION 'Goal identity, order and other fields must remain unchanged' USING ERRCODE='42501';
        END IF;
      ELSIF NEW.item_key !~ '^(app|study|office):.+' OR (TG_OP='UPDATE' AND OLD.item_key IS DISTINCT FROM NEW.item_key) THEN
        RAISE EXCEPTION 'Protected item identity cannot change' USING ERRCODE='42501';
