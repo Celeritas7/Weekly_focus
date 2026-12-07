@@ -677,3 +677,30 @@ test("selected record editor is scoped, field-limited and keeps original values 
   assert.equal(eligibleAncillaryChange(observed,{...edit,id:"__v:missing"}),false);
   assert(!JSON.stringify(observed).includes("Original prompt"));
 });
+
+
+test("Vault/Chats Trash and original chat tag/colour controls preserve exact typed boundaries",async()=>{
+  const {validateRecordEditor,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const records=[{id:"__c:chat",revision:2,trashed:false,starred:true},{id:"__v:vault",revision:3,trashed:false,starred:null},
+    {id:"__v:trash",revision:1,trashed:true,starred:null},{id:"__c:max",revision:Number.MAX_SAFE_INTEGER,trashed:false,starred:false}];
+  const row={revision:7,payload:{recordState:{records,held:1}}};
+  const trash={kind:"trash_record",id:"__v:vault"};
+  assert.equal(validAncillaryChange(trash),true);
+  assert.equal(eligibleAncillaryChange(row,trash),true);
+  assert.equal(eligibleAncillaryChange(row,{...trash,id:"__c:chat"}),true);
+  for(const id of ["__v:trash","__v:missing","__c:max"])assert.equal(eligibleAncillaryChange(row,{...trash,id}),false);
+  for(const x of [{...trash,id:"__board"},{...trash,del:1},{...trash,record:{}},{...trash,kind:"purge_record"},{...trash,kind:"delete_record"}])
+    assert.equal(validAncillaryChange(x),false);
+  const edit={kind:"edit_record",id:"__c:chat",field:"tag",value:"ca"};
+  for(const value of ["","ca","cd","cw","td"])assert.equal(validAncillaryChange({...edit,value}),true);
+  for(const value of ["","20","45","85","145","175","210","255","290","320"])assert.equal(validAncillaryChange({...edit,field:"hue",value}),true);
+  for(const x of [{...edit,value:"arbitrary"},{...edit,value:null},{...edit,field:"hue",value:"360"},
+    {...edit,field:"hue",value:20},{...edit,field:"hue",value:"020"},{...edit,id:"__v:vault"},{...edit,field:"hue",id:"__v:vault"}])
+    assert.equal(validAncillaryChange(x),false);
+  const details={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{id:"__c:chat",revision:2,fields:{tag:"td",hue:"290"}}};
+  assert.deepEqual(validateRecordEditor([details],scope,row,"__c:chat"),details.payload);
+  for(const fields of [{tag:"unknown"},{hue:"360"},{hue:20},{tag:"ca",star:true}])
+    assert.throws(()=>validateRecordEditor([{...details,payload:{...details.payload,fields}}],scope,row,"__c:chat"),/Record editor/);
+  assert.throws(()=>validateRecordEditor([{...details,payload:{id:"__v:vault",revision:3,fields:{tag:"ca"}}}],scope,row,"__v:vault"),/Record editor/);
+});

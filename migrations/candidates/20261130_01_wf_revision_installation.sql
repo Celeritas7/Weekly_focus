@@ -346,7 +346,7 @@ BEGIN
        END IF;
      ELSIF TG_OP='UPDATE' AND OLD.item_key=NEW.item_key AND OLD.item_key ~ '^(__v|__c):.+$' THEN
        IF OLD.removed OR NEW.removed OR NOT wf_revision_private.record_change_ok(OLD.item_key,OLD.payload,NEW.payload) THEN
-         RAISE EXCEPTION 'Only typed retained record restore, star or exact field edit is admitted' USING ERRCODE='42501';
+         RAISE EXCEPTION 'Only typed retained record trash, restore, star or exact field edit is admitted' USING ERRCODE='42501';
        END IF;
      ELSIF NEW.item_key !~ '^(app|study|office):.+' OR (TG_OP='UPDATE' AND OLD.item_key IS DISTINCT FROM NEW.item_key) THEN
        RAISE EXCEPTION 'Protected item identity cannot change' USING ERRCODE='42501';
@@ -1392,6 +1392,15 @@ BEGIN
  IF p_field='title' THEN
    path:=CASE WHEN left(p_key,4)='__v:' THEN ARRAY['r','f','t'] ELSE ARRAY['r','t'] END;
  ELSIF p_field='folder' THEN path:=ARRAY['r','fold'];
+ ELSIF left(p_key,4)='__c:' AND p_field='tag' THEN
+   IF p_payload#>'{r,tag}' IS NOT NULL AND p_payload#>'{r,tag}' NOT IN
+     ('null'::jsonb,'""'::jsonb,'"ca"'::jsonb,'"cd"'::jsonb,'"cw"'::jsonb,'"td"'::jsonb) THEN RETURN NULL; END IF;
+   RETURN ARRAY['r','tag'];
+ ELSIF left(p_key,4)='__c:' AND p_field='hue' THEN
+   IF p_payload#>'{r,hue}' IS NOT NULL AND p_payload#>'{r,hue}' NOT IN
+     ('null'::jsonb,'20'::jsonb,'45'::jsonb,'85'::jsonb,'145'::jsonb,'175'::jsonb,'210'::jsonb,'255'::jsonb,'290'::jsonb,'320'::jsonb)
+     THEN RETURN NULL; END IF;
+   RETURN ARRAY['r','hue'];
  ELSIF p_field='url' THEN
    IF left(p_key,4)='__c:' THEN path:=ARRAY['r','url'];
    ELSIF cat IN ('vchat','link','implink') THEN path:=ARRAY['r','f','url']; END IF;
@@ -1405,6 +1414,12 @@ CREATE FUNCTION wf_revision_private.record_edit_value_ok(p_field text,p_value js
 RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE v text:=p_value#>>'{}';
 BEGIN
+ IF p_field='hue' THEN
+   RETURN coalesce(p_value IN ('null'::jsonb,'20'::jsonb,'45'::jsonb,'85'::jsonb,'145'::jsonb,'175'::jsonb,'210'::jsonb,'255'::jsonb,'290'::jsonb,'320'::jsonb),false);
+ END IF;
+ IF p_field='tag' THEN
+   RETURN coalesce(p_value IN ('null'::jsonb,'"ca"'::jsonb,'"cd"'::jsonb,'"cw"'::jsonb,'"td"'::jsonb),false);
+ END IF;
  IF p_field='folder' AND p_value='null'::jsonb THEN RETURN true; END IF;
  IF jsonb_typeof(p_value) IS DISTINCT FROM 'string' THEN RETURN false; END IF;
  RETURN coalesce(CASE p_field
@@ -1415,33 +1430,55 @@ BEGIN
    WHEN 'body' THEN length(v)<=50000 AND translate(v,E'\n\r\t','') !~ '[[:cntrl:]]'
    ELSE false END,false);
 END $$;
+-- Convert only typed editor inputs, preserving the original tag/hue
+-- representations (null tag; numeric or absent hue).
+CREATE FUNCTION wf_revision_private.record_edit_value(p_field text,p_input jsonb)
+RETURNS jsonb LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT CASE WHEN jsonb_typeof(p_input) IS DISTINCT FROM 'string' THEN NULL
+   WHEN p_field IN ('folder','tag','hue') AND p_input='""'::jsonb THEN 'null'::jsonb
+   WHEN p_field='hue' AND p_input#>>'{}' IN ('20','45','85','145','175','210','255','290','320')
+     THEN to_jsonb((p_input#>>'{}')::int)
+   ELSE p_input END
+$$;
 REVOKE ALL ON FUNCTION wf_revision_private.record_edit_path(text,jsonb,text),
- wf_revision_private.record_edit_value_ok(text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+ wf_revision_private.record_edit_value_ok(text,jsonb),wf_revision_private.record_edit_value(text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION wf_revision_private.record_edit_path(text,jsonb,text),
- wf_revision_private.record_edit_value_ok(text,jsonb) TO wf_revision_writer;
+ wf_revision_private.record_edit_value_ok(text,jsonb),wf_revision_private.record_edit_value(text,jsonb) TO wf_revision_writer;
 
 CREATE FUNCTION wf_revision_private.record_change_ok(p_key text,p_old jsonb,p_new jsonb) RETURNS boolean
 LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
-DECLARE field text; path text[]; v jsonb;
+DECLARE field text; path text[]; v jsonb; expected jsonb;
 BEGIN
  IF NOT wf_revision_private.record_ready(p_key,p_old,NULL) OR NOT wf_revision_private.record_ready(p_key,p_new,NULL)
     OR p_new->'u'<=p_old->'u' THEN RETURN false; END IF;
  IF wf_revision_private.record_trashed(p_old) THEN
    RETURN NOT (p_new ? 'del') AND (p_new-'u')=(p_old-ARRAY['u','del']);
  END IF;
- IF wf_revision_private.record_trashed(p_new) THEN RETURN false; END IF;
+ -- Trash is a reversible marker only. Neither embedded content nor
+ -- any extension, source reference or ordering field may be changed.
+ IF wf_revision_private.record_trashed(p_new) THEN
+   RETURN coalesce(jsonb_typeof(p_new->'del')='number' AND p_new->'del'=p_new->'u'
+     AND p_new->'del'>'0'::jsonb AND (p_new-ARRAY['u','del'])=(p_old-ARRAY['u','del']),false);
+ END IF;
  IF left(p_key,4)='__c:' AND coalesce(jsonb_typeof(p_new#>'{r,star}')='boolean' AND
    coalesce(p_old#>'{r,star}','false'::jsonb) IS DISTINCT FROM p_new#>'{r,star}' AND
    ((p_old-'u') #- '{r,star}')=((p_new-'u') #- '{r,star}'),false) THEN RETURN true; END IF;
  -- An edit updates exactly one allowed field plus both edit clocks.
  IF p_new#>'{r,u}' IS DISTINCT FROM p_new->'u' OR
     (p_old#>'{r,u}' IS NOT NULL AND p_new->'u'<=p_old#>'{r,u}') THEN RETURN false; END IF;
- FOREACH field IN ARRAY ARRAY['title','folder','url','note','body'] LOOP
+ FOREACH field IN ARRAY ARRAY['title','folder','url','note','body','tag','hue'] LOOP
    path:=wf_revision_private.record_edit_path(p_key,p_old,field);
    IF path IS NULL THEN CONTINUE; END IF;
    v:=p_new#>path;
-   IF v IS NOT DISTINCT FROM p_old#>path OR NOT wf_revision_private.record_edit_value_ok(field,v) THEN CONTINUE; END IF;
-   IF p_new=jsonb_set(jsonb_set(jsonb_set(p_old,path,v,true),'{u}',p_new->'u',true),'{r,u}',p_new->'u',true)
+   IF v IS NOT DISTINCT FROM p_old#>path THEN CONTINUE; END IF;
+   IF field='hue' AND v IS NULL THEN
+     expected:=p_old#-path;
+   ELSE
+     IF field='hue' AND v='null'::jsonb THEN CONTINUE; END IF;
+     IF NOT wf_revision_private.record_edit_value_ok(field,v) THEN CONTINUE; END IF;
+     expected:=jsonb_set(p_old,path,v,true);
+   END IF;
+   IF p_new=jsonb_set(jsonb_set(expected,'{u}',p_new->'u',true),'{r,u}',p_new->'u',true)
       THEN RETURN true; END IF;
  END LOOP;
  RETURN false;
@@ -1504,7 +1541,7 @@ RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jso
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
  SELECT s.owner_id,s.board_id,s.epoch,s.revision,jsonb_build_object('id',e.item_key,'revision',e.revision,
    'fields',coalesce((SELECT jsonb_object_agg(f.field,coalesce(e.payload#>>p.path,''))
-     FROM unnest(ARRAY['title','folder','url','note','body']) f(field)
+     FROM unnest(ARRAY['title','folder','url','note','body','tag','hue']) f(field)
      CROSS JOIN LATERAL (SELECT wf_revision_private.record_edit_path(e.item_key,e.payload,f.field) AS path) p
      WHERE p.path IS NOT NULL),'{}'::jsonb))
  FROM wf_revision_private.read_record_states(p_board) s
@@ -1696,7 +1733,7 @@ BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','set_chat_star','edit_record','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
@@ -1722,7 +1759,7 @@ BEGIN
        OR jsonb_typeof(p_change->'off') IS DISTINCT FROM 'boolean'))
     OR (kind='set_group_archived' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb
        OR jsonb_typeof(p_change->'on') IS DISTINCT FROM 'boolean'))
-    OR (kind='restore_record' AND ((p_change-ARRAY['kind','id'])<>'{}'::jsonb
+    OR (kind IN ('restore_record','trash_record') AND ((p_change-ARRAY['kind','id'])<>'{}'::jsonb
        OR target_id !~ '^(__v|__c):[^[:cntrl:]]+$' OR length(target_id)>256))
     OR (kind='set_chat_star' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb
        OR target_id !~ '^__c:[^[:cntrl:]]+$' OR length(target_id)>256
@@ -1731,8 +1768,9 @@ BEGIN
        OR target_id !~ '^(__v|__c):[^[:cntrl:]]+$' OR length(target_id)>256
        OR jsonb_typeof(p_change->'field') IS DISTINCT FROM 'string'
        OR jsonb_typeof(p_change->'value') IS DISTINCT FROM 'string'
-       OR (left(target_id,4)='__c:' AND edit_field NOT IN ('title','folder','url'))
-       OR NOT wf_revision_private.record_edit_value_ok(edit_field,CASE WHEN edit_field='folder' AND p_change->>'value'='' THEN 'null'::jsonb ELSE p_change->'value' END)))
+       OR (left(target_id,4)='__c:' AND edit_field NOT IN ('title','folder','url','tag','hue'))
+       OR (left(target_id,4)='__v:' AND edit_field IN ('tag','hue'))
+       OR NOT wf_revision_private.record_edit_value_ok(edit_field,wf_revision_private.record_edit_value(edit_field,p_change->'value'))))
     OR (kind IN ('append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
        AND (length(target_id)>256 OR target_id ~ '[[:cntrl:]]'))
     OR (kind IN ('append_timeline','append_inbox') AND
@@ -1824,7 +1862,7 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=special_key RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Timeline/Inbox record change not confirmed'; END IF;
- ELSIF kind IN ('restore_record','set_chat_star','edit_record') THEN
+ ELSIF kind IN ('restore_record','trash_record','set_chat_star','edit_record') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key=target_id AND NOT x.removed FOR UPDATE;
    IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
@@ -1837,18 +1875,26 @@ BEGIN
      IF NOT wf_revision_private.record_trashed(e.payload) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
      retained:=jsonb_build_object('id',target_id,'del',e.payload->'del','u',e.payload->'u');
      changed:=e.payload-'del';
+   ELSIF kind='trash_record' THEN
+     IF wf_revision_private.record_trashed(e.payload) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     edit_clock:=greatest((e.payload->>'u')::bigint+1,floor(extract(epoch FROM statement_timestamp())*1000)::bigint);
+     IF edit_clock>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     retained:=jsonb_build_object('id',target_id,'previousDel',e.payload->'del','previousPresent',(e.payload ? 'del'),'u',e.payload->'u');
+     changed:=jsonb_set(e.payload,'{del}',to_jsonb(edit_clock),true);
    ELSIF kind='edit_record' THEN
      edit_path:=wf_revision_private.record_edit_path(target_id,e.payload,edit_field);
      IF edit_path IS NULL OR coalesce(e.payload#>>edit_path,'')=p_change->>'value' THEN
        RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
      END IF;
-     edit_value:=CASE WHEN edit_field='folder' AND p_change->>'value'='' THEN 'null'::jsonb ELSE p_change->'value' END;
+     edit_value:=wf_revision_private.record_edit_value(edit_field,p_change->'value');
      edit_clock:=greatest((e.payload->>'u')::bigint+1,coalesce((e.payload#>>'{r,u}')::bigint+1,1),
        floor(extract(epoch FROM statement_timestamp())*1000)::bigint);
      IF edit_clock>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
      retained:=jsonb_build_object('id',target_id,'field',edit_field,'previous',e.payload#>edit_path,
        'previousPresent',(e.payload#>edit_path IS NOT NULL),'u',e.payload->'u','recordU',e.payload#>'{r,u}');
-     changed:=jsonb_set(jsonb_set(e.payload,edit_path,edit_value,true),'{r,u}',to_jsonb(edit_clock),true);
+     changed:=CASE WHEN edit_field='hue' AND edit_value='null'::jsonb THEN e.payload#-edit_path
+       ELSE jsonb_set(e.payload,edit_path,edit_value,true) END;
+     changed:=jsonb_set(changed,'{r,u}',to_jsonb(edit_clock),true);
    ELSE
      IF wf_revision_private.record_trashed(e.payload) OR coalesce(e.payload#>'{r,star}','false'::jsonb)=p_change->'on' THEN
        RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
@@ -1856,7 +1902,7 @@ BEGIN
      retained:=jsonb_build_object('id',target_id,'star',e.payload#>'{r,star}','u',e.payload->'u');
      changed:=jsonb_set(e.payload,'{r,star}',p_change->'on',true);
    END IF;
-   changed:=jsonb_set(changed,'{u}',to_jsonb(CASE WHEN kind='edit_record' THEN edit_clock ELSE greatest((e.payload->>'u')::bigint+1,
+   changed:=jsonb_set(changed,'{u}',to_jsonb(CASE WHEN kind IN ('edit_record','trash_record') THEN edit_clock ELSE greatest((e.payload->>'u')::bigint+1,
       floor(extract(epoch FROM statement_timestamp())*1000)::bigint) END),true);
    IF NOT wf_revision_private.record_change_ok(target_id,e.payload,changed) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
