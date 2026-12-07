@@ -55,6 +55,8 @@ def check_mounted_revision(connect,browser):
                                        "inbox":{"revision":1,"items":[{"id":"inbox-old"}]}}}
     special_details={"timeline":[{"id":"note-old","text":"SYNTHETIC Timeline note","ts":"2026-12-07T10:00","loc":"Home","done":False}],
                      "inbox":[{"id":"inbox-old","text":"SYNTHETIC Inbox item","day":"","loc":""}]}
+    record_editors={"__c:star":{"title":"SYNTHETIC Chat label","folder":"Original folder","url":"https://example.invalid/private-original"},
+                    "__v:restore":{"title":"SYNTHETIC Vault label","folder":"","body":"SYNTHETIC Private original prompt","note":""}}
     ancillary_receipts={}
     ancillary_drop_reply=set()
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
@@ -203,13 +205,19 @@ def check_mounted_revision(connect,browser):
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
-                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details"):
+                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor"):
                     assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
                     current=v+len(ancillary_receipts)
                     if name=="read_special_details":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
                                              payload=json.loads(json.dumps(special_details)))],"error":None}
+                    if name=="read_record_editor":
+                        key=args["p_record"]
+                        record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==key)
+                        assert not record["trashed"]
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
+                          payload=dict(id=key,revision=record["revision"],fields=dict(record_editors[key])))],"error":None}
                     if name=="read_record_labels":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
                           payload=[{"id":"__c:star","label":"SYNTHETIC Chat label"},{"id":"__v:restore","label":"SYNTHETIC Vault label"}])],"error":None}
@@ -255,11 +263,15 @@ def check_mounted_revision(connect,browser):
                                 t["items"]=[dict(id=x["id"],done=x["done"]) for x in special_details["timeline"]]
                         state["revision"]+=1
                         state["items"]=[dict(id=x["id"],done=x["done"]) if k=="timeline" else dict(id=x["id"]) for x in details]
-                    elif c["kind"] in ("restore_record","set_chat_star"):
+                    elif c["kind"] in ("restore_record","set_chat_star","edit_record"):
                         record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==c["id"])
                         if c["kind"]=="restore_record":
                             assert set(c)=={"kind","id"} and record["trashed"]
                             record["trashed"]=False
+                        elif c["kind"]=="edit_record":
+                            assert set(c)=={"kind","id","field","value"} and not record["trashed"]
+                            assert c["field"] in record_editors[c["id"]]
+                            record_editors[c["id"]][c["field"]]=c["value"]
                         else:
                             assert set(c)=={"kind","id","on"} and not record["trashed"] and record["starred"]!=c["on"]
                             record["starred"]=c["on"]
@@ -932,6 +944,37 @@ def check_mounted_revision(connect,browser):
         assert "SYNTHETIC Chat label" not in pc.evaluate("JSON.stringify(localStorage)")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Offline")
         expect(metadata.get_by_role("button",name="Rename goal: Renamed mixed goal",exact=True)).to_be_disabled()
+        desktop.set_offline(False)
+        status(pc,"Mixed checklist ready · other records retained")
+        # The selected editor never copies old field values into the
+        # queue, and lost response replays the exact submitted edit.
+        assert not any(c[1]=="read_record_editor" for c in calls)
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Edit record: SYNTHETIC Chat label")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(records_panel.get_by_label("Record link",exact=True)).to_have_value("https://example.invalid/private-original")
+        assert "private-original" not in pc.evaluate("JSON.stringify(localStorage)")
+        records_panel.get_by_label("Record folder",exact=True).fill("Updated folder")
+        ancillary_drop_reply.add("edit_record")
+        click(pc,"Save folder")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending_edit=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending_edit)==1 and pending_edit[0]["intent"]==dict(field="ancillary",change=dict(kind="edit_record",id="__c:star",field="folder",value="Updated folder"))
+        original_edit=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_edit
+        assert record_editors["__c:star"]["folder"]=="Updated folder"
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        click(pc,"Edit record: SYNTHETIC Vault label")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(records_panel.get_by_label("Record prompt",exact=True)).to_have_value("SYNTHETIC Private original prompt")
+        assert "SYNTHETIC Private original prompt" not in pc.evaluate("JSON.stringify(localStorage)")
+        desktop.set_offline(True)
+        expect(records_panel.get_by_label("Record prompt",exact=True)).to_have_count(0)
         desktop.set_offline(False)
         status(pc,"Mixed checklist ready · other records retained")
         held_scopes.add((FIRST,MIXED))

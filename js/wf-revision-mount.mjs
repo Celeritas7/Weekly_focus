@@ -22,7 +22,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({rpc(name,args){
@@ -330,6 +330,15 @@ const ANCILLARY="__ancillary";
 const safeGoalUrl=url=>typeof url==="string"&&url.length<=2048&&
   /^https?:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?(?:[/?#][^\s\u0000-\u001f\u007f-\u009f]*)?$/.test(url)&&!url.includes("\\");
 const recordKey=id=>typeof id==="string"&&Array.from(id).length<=256&&/^(__v|__c):[^\u0000-\u001f\u007f-\u009f]+$/.test(id);
+const recordFields=id=>id.startsWith("__c:")?["title","folder","url"]:["title","folder","url","note","body"];
+const recordValueOk=(field,v)=>{
+  if(typeof v!=="string")return false;
+  const n=Array.from(v).length;
+  if(field==="url")return v===""||safeGoalUrl(v);
+  if(field==="title"||field==="folder")return v.trim()===v&&
+    (field==="title"?n>0&&n<=400:n<=80)&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
+  return (field==="note"?n<=16000:field==="body"&&n<=50000)&&!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(v);
+};
 const specialId=id=>typeof id==="string"&&id.trim().length>0&&Array.from(id).length<=256&&!/[\u0000-\u001f\u007f-\u009f]/.test(id);
 const validDay=day=>{
   if(day==="")return true;
@@ -355,6 +364,8 @@ export function validAncillaryChange(change){
       case "move_inbox_to_timeline":return keys==="id,kind";
     }
   }
+  if(change.kind==="edit_record")return keys==="field,id,kind,value"&&recordKey(change.id)&&
+    recordFields(change.id).includes(change.field)&&recordValueOk(change.field,change.value);
   if(change.kind==="restore_record")return keys==="id,kind"&&recordKey(change.id);
   if(change.kind==="set_chat_star")return keys==="id,kind,on"&&recordKey(change.id)&&change.id.startsWith("__c:")&&typeof change.on==="boolean";
   if(change.kind==="set_lead")return keys==="id,item,kind"&&
@@ -395,6 +406,19 @@ export function validateRecordLabels(rows,{owner,board,epoch},ancillary){
      canonical(row.payload.map(x=>x.id).sort())!==canonical(ancillary.payload.recordState.records.map(x=>x.id).sort()))
     throw Error("Record labels could not be verified");
   return new Map(row.payload.map(x=>[x.id,x.label]));
+}
+// Only an explicitly selected active record is revealed; no old values
+// are inserted into the new persistent outbox or ancillary projection.
+export function validateRecordEditor(rows,{owner,board,epoch},ancillary,id){
+  const row=Array.isArray(rows)&&rows.length===1?rows[0]:null;
+  const record=ancillary?.payload?.recordState?.records.find(x=>x.id===id);
+  const p=row?.payload;
+  if(!recordKey(id)||!record||record.trashed||record.revision>=Number.MAX_SAFE_INTEGER||
+     !object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||row.revision!==ancillary.revision||
+     !object(p)||Object.keys(p).sort().join(",")!=="fields,id,revision"||p.id!==id||p.revision!==record.revision||
+     !object(p.fields)||!Object.keys(p.fields).every(k=>recordFields(id).includes(k)&&typeof p.fields[k]==="string"))
+    throw Error("Record editor could not be verified");
+  return copy(p);
 }
 export function validSpecialState(p){
   return object(p)&&Object.keys(p).sort().join(",")==="inbox,timeline"&&
@@ -466,10 +490,10 @@ export function eligibleAncillaryChange(row,change){
     // The server compares the actual existing day/place, not cached details.
     return true;
   }
-  if(["restore_record","set_chat_star"].includes(change.kind)){
+  if(["restore_record","set_chat_star","edit_record"].includes(change.kind)){
     const record=p?.recordState?.records.find(x=>x.id===change.id);
     return !!record&&record.revision<Number.MAX_SAFE_INTEGER&&
-      (change.kind==="restore_record"?record.trashed:!record.trashed&&record.starred!==change.on);
+      (change.kind==="restore_record"?record.trashed:!record.trashed&&(change.kind==="edit_record"||record.starred!==change.on));
   }
   if(change.kind==="set_group_archived")
     return (change.on?p?.archiveReady:p?.restoreReady)?.includes(change.id)===true;
@@ -505,7 +529,7 @@ export function eligibleAncillaryChange(row,change){
 export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
     throw Error("Verified mixed-board scope required");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,specialDetails=null,operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,specialDetails=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -538,6 +562,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       throw Error("Ancillary observation differs; retained work kept");
     await queue.observe(ANCILLARY,observed.revision,observed.payload);guard();
     if(recordLabels&&recordLabels.revision!==observed.revision)recordLabels=null;
+    if(recordEditor&&recordEditor.revision!==observed.revision)recordEditor=null;
     if(specialDetails&&specialDetails.revision!==observed.revision)specialDetails=null;
     ancillary=observed;return observed;
   }
@@ -603,7 +628,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";recordLabels=null;specialDetails=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;specialDetails=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
@@ -658,6 +683,16 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       guard();recordLabels={revision:ancillary.revision,labels};
     });
   }
+  function revealRecordEditor(record){
+    if(!ready())return;
+    const base=ancillary.revision;
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary||ancillary.revision!==base)throw Error("Record changed; reload labels");
+      await admitMixed();
+      const details=validateRecordEditor(await scopedRead(scope,"read_record_editor",{p_board:board,p_record:record.id}),scope,ancillary,record.id);
+      guard();recordEditor={revision:ancillary.revision,details};
+    });
+  }
   function submitAncillary(row,change){
     if(!ready()||!eligibleAncillaryChange(row,change))return;
     const retained=copy(change);
@@ -706,7 +741,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
     list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();
-    if(!online()||busy||error){recordLabels=null;specialDetails=null;}
+    if(!online()||busy||error){recordLabels=null;recordEditor=null;specialDetails=null;}
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Timeline and Inbox";specialPanel.append(heading);
       const state=ancillary.payload.specialState;
@@ -749,7 +784,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       }
     }
     if(ancillary){
-      const recordHeading=document.createElement("strong");recordHeading.textContent="Vault and Chats record recovery";recordsPanel.append(recordHeading);
+      const recordHeading=document.createElement("strong");recordHeading.textContent="Vault and Chats record recovery and editing";recordsPanel.append(recordHeading);
       const state=ancillary.payload.recordState;
       const count=document.createElement("p");count.textContent=state.records.length+" verified records · "+state.held+" held for review. Labels are not saved to this device.";
       recordsPanel.append(count);
@@ -772,8 +807,33 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
               taskControl(line,(record.starred?"Unstar chat: ":"Star chat: ")+label,
                 ready()&&eligibleAncillaryChange(ancillary,change),()=>submitAncillary(ancillary,change));
             }
+            if(!record.trashed)taskControl(line,"Edit record: "+label,ready()&&record.revision<Number.MAX_SAFE_INTEGER,()=>revealRecordEditor(record));
             recordsPanel.append(line);
           }
+        }
+        if(recordEditor&&recordEditor.revision===ancillary.revision){
+          const editor=document.createElement("section");editor.setAttribute("aria-label","Selected record editor");
+          const caption=document.createElement("p");caption.textContent="Edit one field at a time. Existing values are visible online only. Submitted new values are retained on this device until resolved. Do not enter passwords, keys, or other secrets here.";editor.append(caption);
+          const fields=recordEditor.details.fields,id=recordEditor.details.id,observed=ancillary;
+          const names={title:"title",folder:"folder",url:"link",note:"notes",body:"prompt"};
+          if(!Object.keys(fields).length){const p=document.createElement("p");p.textContent="No editable fields could be verified.";editor.append(p);}
+          for(const field of recordFields(id)){
+            if(!Object.hasOwn(fields,field))continue;
+            const wrap=document.createElement("div"),label=document.createElement("label"),input=document.createElement(["note","body"].includes(field)?"textarea":"input");
+            const labelText="Record "+names[field];label.textContent=labelText;input.setAttribute("aria-label",labelText);
+            input.setAttribute("autocomplete","off");input.value=fields[field];if(input.tagName==="TEXTAREA")input.rows=4;
+            label.append(input);wrap.append(label);
+            taskControl(wrap,"Save "+names[field],ready(),()=>{
+              const value=["note","body"].includes(field)?input.value:input.value.trim();
+              if(value===fields[field])return;
+              const change={kind:"edit_record",id,field,value};
+              if(!validAncillaryChange(change)){alert("Invalid field value. Use a valid HTTP(S) link or a supported text length.");return;}
+              submitAncillary(observed,change);
+            });
+            editor.append(wrap);
+          }
+          taskControl(editor,"Close record editor",ready(),()=>{recordEditor=null;paint();});
+          recordsPanel.append(editor);
         }
       }
     }
@@ -984,7 +1044,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     else if(busy)status.textContent="Synchronizing mixed checklists…";
     else if(error)status.textContent="Mixed checklist held: "+error;
     else if(!handoffState.clear)status.textContent="Review retained legacy evidence before editing.";
-    else if(operations.length)status.textContent=(op.status==="review"?"Review needed: ":"Pending: ")+JSON.stringify(op);
+    else if(operations.length)status.textContent=(op.status==="review"?"Review needed: ":"Pending: ")+(op?.intent?.change?.kind==="edit_record"?"Private record edit retained; sync or review before continuing.":JSON.stringify(op));
     else status.textContent="Mixed checklist ready · other records retained";
   }
   sync.onclick=()=>run();
@@ -1001,11 +1061,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){recordLabels=null;specialDetails=null;if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;specialDetails=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;recordLabels=null;specialDetails=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;recordEditor=null;specialDetails=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,

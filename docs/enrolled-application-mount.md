@@ -481,3 +481,41 @@ deletion, missing-row initialization, and integrated original views,
 remains pending alongside broader Vault/Chats and offline editing.
 No hosted database operations, permissions, enrollment or activation
 are authorized by this change.
+
+
+## A2C — Selected existing Vault and Chats field editing
+
+The dormant mixed-board mount adds a separately requested editor for
+one verified active separated record. The online projection is bound
+to the exact owner, board, epoch, board revision and record revision;
+old values are displayed in memory only. It never includes arbitrary
+record bodies, credentials, custom secret fields, imported source
+data or other extensions. Vault title/folder, Chat title/folder/link,
+Vault link/notes for the link and discussion categories, and Vault
+prompt text/notes are the admitted fields. Unknown categories retain
+only title/folder support. Blank folder clears to the original null
+convention. Existing malformed values, malformed clocks, trash,
+inline duplicates, stale revisions, invalid values and scope changes
+are held, not repaired.
+
+Each typed field replacement advances the outer and embedded record
+edit clocks and changes exactly the selected JSON path. The protected
+row fence independently checks the exact transition. A private receipt
+retains the previous field (including presence) and clocks. Siblings,
+record identity, ordering, custom fields, secrets, source references
+and unknown extensions are unchanged. Existing history remains intact.
+Only explicitly submitted new values use the existing durable queue;
+the UI warns not to enter credentials or secrets. Old values are not
+inserted into new snapshots or intents, and private pending edit text
+is not echoed in the general status message. The editor clears on
+refresh, offline transition or scope disposal. Unsubmitted input is
+not an offline draft; submitted intents retain their original identity
+for replay and conflict review.
+
+The candidate adds exact disposable database, Node and synthetic
+mounted Chromium tests. Credential/structured address/bank/card
+editing, category/shape changes, custom fields, record creation,
+tag/colour and folder-definition management, deletion, legacy inline
+migration, Tapal compatibility and full offline editing are deferred.
+Both UNQUALIFIED guards and the false production release switch remain.
+No hosted SQL, permission changes, enrollment or activation are authorized.

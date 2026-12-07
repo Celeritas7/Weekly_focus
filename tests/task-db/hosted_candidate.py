@@ -145,7 +145,7 @@ def check_hosted_candidate(admin,connect,pwd):
         admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported',%s,%s::jsonb)",(FIRST,key,json.dumps(value)))
     initial_special={"timeline":{"revision":1,"items":[{"id":"note-old","done":False}]},
                      "inbox":{"revision":1,"items":[{"id":"inbox-old"},{"id":"inbox-sibling"}]}}
-    vault_trash={"r":{"id":"restore","cat":"note","f":{"t":"Vault recovery","body":"SYNTHETIC_VAULT_PRIVATE","x":[{"l":"extra","v":"SYNTHETIC_EXTRA","s":1}]},"src":{"app":"tapal","id":"source"},"extension":{"keep":True}},"del":14,"u":15,"extension":{"retain":True}}
+    vault_trash={"r":{"id":"restore","cat":"prompt","f":{"t":"Vault recovery","body":"SYNTHETIC_VAULT_PRIVATE","pw":"SYNTHETIC_HIDDEN_EXTENSION","x":[{"l":"extra","v":"SYNTHETIC_EXTRA","s":1}]},"src":{"app":"tapal","id":"source"},"extension":{"keep":True}},"del":14,"u":15,"extension":{"retain":True}}
     chat_trash={"r":{"id":"restore","t":"Chat recovery","url":"https://example.invalid/private-chat","fold":"Keep","u":10,"extension":{"keep":True}},"del":True,"u":15}
     chat_star={"r":{"id":"star","t":"Chat favourite","url":"https://example.invalid/private-star","star":False,"u":11,"fold":"Keep","extension":{"keep":True}},"u":16}
     for key,value in (("__v:restore",vault_trash),("__c:restore",chat_trash),("__c:star",chat_star),
@@ -298,7 +298,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==17
+    assert len(endpoints)==18
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -778,6 +778,52 @@ def check_hosted_candidate(admin,connect,pwd):
             assert db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key not in ('__timeline','__inbox') order by item_key").fetchall()==before_special
             print("PASS A2C Timeline/Inbox exact appends, status/day/place changes and atomic transfer: sibling rows and original source retained, replay idempotent")
 
+            # Selected record editor: original text and URL only on demand,
+            # no secret/extension/source fields in the projection.
+            def editor(key,board="unsupported"):
+                return db.execute("select * from public.wf_rev_read_record_editor(%s,%s)",(board,key)).fetchone()
+            assert editor("__v:restore")== (UUID(FIRST),"unsupported",EPOCH,46,{"id":"__v:restore","revision":2,
+                "fields":{"title":"Vault recovery","folder":"","note":"","body":"SYNTHETIC_VAULT_PRIVATE"}})
+            assert editor("__c:star")[4]=={"id":"__c:star","revision":3,"fields":{"title":"Chat favourite","folder":"Keep","url":"https://example.invalid/private-star"}}
+            assert editor("__v:inline") is None and editor("__v:one") is None and editor("__v:restore","legacy") is None
+            denied(db,"select * from wf_revision_private.read_record_editor('unsupported','__v:restore')")
+            edit={"kind":"edit_record","id":"__v:restore","field":"body","value":"New prompt body"}
+            assert rename_meta(184,46,{**edit,"field":"pw"})==("refused",None)
+            assert rename_meta(185,46,{**edit,"field":"url","value":"https://example.invalid/not-applicable"})==("blocked",46)
+            assert rename_meta(186,46,{**edit,"id":"__v:inline"})==("blocked",46)
+            assert rename_meta(187,46,{**edit,"old":"do not admit"})==("refused",None)
+            assert rename_meta(188,46,{**edit,"id":"__c:star","field":"url","value":"javascript:alert(1)"})==("refused",None)
+            assert rename_meta(189,46,{**edit,"value":"SYNTHETIC_VAULT_PRIVATE"})==("blocked",46)
+            vault_before=saved_record("__v:restore")[1]
+            chat_before=saved_record("__c:star")[1]
+            before_others=db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key not in ('__v:restore','__c:star') order by item_key").fetchall()
+            assert rename_meta(190,46,edit)==("applied",47)
+            assert rename_meta(190,46,edit)==("replayed",47)
+            assert rename_meta(190,46,{**edit,"value":"different"})==("id-reused",47)
+            assert rename_meta(191,46,{**edit,"field":"title","value":"Renamed vault"})==("conflict",47)
+            assert rename_meta(192,47,{**edit,"field":"title","value":"Renamed vault"})==("applied",48)
+            chat_edit={"kind":"edit_record","id":"__c:star","field":"url","value":"https://example.invalid/updated"}
+            assert rename_meta(193,48,chat_edit)==("applied",49)
+            assert rename_meta(194,49,{**chat_edit,"field":"folder","value":""})==("applied",50)
+            assert rename_meta(195,50,{**edit,"field":"note","value":"New note"})==("applied",51)
+            rev,vault_after=saved_record("__v:restore")
+            expected_vault=json.loads(json.dumps(vault_before))
+            expected_vault["u"]=vault_after["u"]
+            expected_vault["r"].update(u=vault_after["u"])
+            expected_vault["r"]["f"].update(t="Renamed vault",body="New prompt body",note="New note")
+            assert rev==5 and vault_after==expected_vault and vault_after["u"]>vault_before["u"]
+            rev,chat_after=saved_record("__c:star")
+            expected_chat=json.loads(json.dumps(chat_before))
+            expected_chat["u"]=chat_after["u"]
+            expected_chat["r"].update(u=chat_after["u"],url=chat_edit["value"],fold=None)
+            assert rev==5 and chat_after==expected_chat and chat_after["u"]>chat_before["r"]["u"]
+            assert editor("__c:star")[4]["fields"]["folder"]==""
+            assert editor("__v:restore")[4]["fields"]["body"]==edit["value"]
+            assert "SYNTHETIC_HIDDEN_EXTENSION" not in json.dumps(editor("__v:restore")[4])
+            assert "New prompt body" not in json.dumps(ancillary()[4])
+            assert db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key not in ('__v:restore','__c:star') order by item_key").fetchall()==before_others
+            print("PASS A2C selected Vault/Chats edits: field and clock fences, isolated projection, exact old values, no-op, replay, stale and identity holds")
+
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -802,6 +848,8 @@ def check_hosted_candidate(admin,connect,pwd):
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
+            assert not db.execute("select * from public.wf_rev_read_record_editor('unsupported','__v:restore')").fetchall()
+            assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,51,%s::jsonb)",(EPOCH,UUID(int=196),json.dumps({"kind":"edit_record","id":"__v:restore","field":"title","value":"Foreign"}))).fetchone()==("refused",None)
             assert not db.execute("select * from public.wf_rev_read_special_details('unsupported')").fetchall()
             assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,46,%s::jsonb)",
                 (EPOCH,UUID(int=183),json.dumps({"kind":"move_inbox_to_timeline","id":"inbox-sibling"}))).fetchone()==("refused",None)
@@ -831,7 +879,8 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(51,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(56,)
+    assert admin.execute("select retained->>'previous' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=190),)).fetchone()==("SYNTHETIC_VAULT_PRIVATE",)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=181),)).fetchone()==(
       {"key":"__inbox","record":{**inbox_note,"day":"2026-12-09","loc":"Office"},"destination":str(UUID(int=181))},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=160),)).fetchone()==({"id":"__v:restore","del":14,"u":15},)
