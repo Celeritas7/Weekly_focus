@@ -558,3 +558,50 @@ and full mixed-board offline editing remain separate pending work.
 Both UNQUALIFIED guards and the false production revision release
 switch remain. No hosted SQL, permissions, enrollment, activation
 or additional expenditure is authorized.
+
+
+## A2C — New separated Chat and ordinary Vault record creation
+
+The candidate adds explicitly typed creation for a Chat and the
+existing Vault link, important-link, discussion-link and prompt
+templates. The original storage shapes are used, with a fresh UUID
+under the existing row-key namespace and server-supplied edit clocks.
+The client cannot supply arbitrary record JSON, credentials, custom
+secret fields, source references, deletion flags or clocks. The
+protected row fence independently reconstructs and compares the exact
+allowed shape.
+
+The existing board's record-order array must be valid, unique and
+contain every live separated record of the selected category.
+Existing stale/reserved order IDs are preserved and cannot be reused.
+Inline records, malformed rows, malformed ordering or unknown order
+hold creation for that category. An absent order can be initialized
+only if there is no live record of that category. The new row and
+single append to the original order are committed atomically, with
+an independently checked order-only board fence, existing board
+revision and durable operation ID. Original rows, the rest of board
+metadata and the history trigger are unchanged. The receipt retains
+the prior order and its presence flag. No ordering repair or
+migration is attempted.
+
+The ancillary projection adds only Chat/Vault creation-readiness
+booleans; existing record identity snapshots remain content-free.
+The mounted editor validates explicit template input, keeps unsubmitted
+values in memory and retains the typed new-record draft before its
+first network refresh. A stale or interrupted submission keeps its
+original operation and record IDs; replay cannot append twice.
+A successful receipt must be followed by a verified projection
+containing the new record. Existing content and prior pending
+operations remain untouched. New submitted content is retained on
+device until resolved; this is not a credential store.
+
+Disposable PostgreSQL, Node and mounted Chromium tests cover
+template validation, collision and reserved-ID refusal, old order and
+sibling preservation, private projection, scope, replay and held
+creation. Folder definitions and ordering changes, structured Vault
+and credential entry, custom fields, Tapal compatibility, legacy
+inline migration and offline mixed editing remain separate.
+Legacy board-clock/order compatibility and physical-device tests
+remain activation gates. Both UNQUALIFIED installation guards and
+the false production release switch remain; no hosted installation,
+enrollment, activation or additional expenditure is authorized.
