@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the nineteen namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the twenty-one namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,19);assert.equal(client.from,undefined);
+  assert.equal(calls.length,21);assert.equal(client.from,undefined);
 });
 
 
@@ -840,4 +840,35 @@ test("new Vault addresses have an explicit country and exact canonical field set
   assert.equal(eligibleAncillaryChange({...observed,payload:{...observed.payload,recordState:{held:0,records:[{id,revision:1,trashed:true,starred:null}]}}},jp),false);
   assert.equal(normalizeAddressField("addr_postal_code","〒１２３４５６７"),jp.address.postal_code);
   assert.equal(normalizeAddressField("addr_pin","１２３４５６"),india.address.pin);
+});
+
+
+test("private replacement references and value-free receipt markers cannot enter ordinary edit grammar",async()=>{
+  const {validPrivateValue,validPrivateMarker,validatePrivateFields,validAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH},id="__v:login";
+  const observed={revision:7,payload:{recordState:{held:0,records:[{id,revision:2,trashed:false,starred:null}]}}};
+  const slots=[{slot:"cred_pw",label:null,filled:true},{slot:"custom:0:value",label:"Extra",filled:true}];
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{id,revision:2,slots}};
+  assert.deepEqual(validatePrivateFields([row],scope,observed,id),row.payload);
+  for(const bad of [{...row,owner_id:OTHER},{...row,revision:8},{...row,payload:{...row.payload,secret:"SYNTHETIC"}},
+    {...row,payload:{...row.payload,slots:[{...slots[0],value:"SYNTHETIC"}]}},
+    {...row,payload:{...row.payload,slots:[...slots,slots[0]]}},{...row,payload:{...row.payload,slots:[{slot:"cred_cvv",label:null,filled:true}]}},
+    {...row,payload:{...row.payload,slots:[{slot:"custom:100:value",label:"Extra",filled:true}]}}])
+    assert.throws(()=>validatePrivateFields([bad],scope,observed,id),/Private field references/);
+  const marker={field:"private_receipt",record:id,slot:"cred_pw"};
+  assert(validPrivateMarker(marker));
+  assert(!validPrivateMarker({...marker,value:"SYNTHETIC"}));
+  assert(!validPrivateMarker({...marker,record:"__c:login"}));
+  assert(!validPrivateMarker({...marker,slot:"custom:01:value"}));
+  assert(validPrivateValue("cred_pw","  SYNTHETIC value  "));
+  assert(validPrivateValue("cred_val","SYNTHETIC\nmultiline"));
+  assert(validPrivateValue("custom:0:value",""));
+  assert(validPrivateValue("custom:0:label","Updated label"));
+  assert(!validPrivateValue("custom:0:label",""));
+  assert(!validPrivateValue("cred_pw","line\nbreak"));
+  assert(!validPrivateValue("cred_cvv","123"));
+  assert(!validPrivateValue("cred_url","javascript:alert(1)"));
+  assert(!validAncillaryChange({kind:"edit_record",id,field:"cred_pw",value:"SYNTHETIC"}));
+  assert(!validAncillaryChange({kind:"edit_record",id,field:"custom:0:value",value:"SYNTHETIC"}));
+  assert(!JSON.stringify(marker).includes("SYNTHETIC"));
 });

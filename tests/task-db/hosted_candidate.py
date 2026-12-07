@@ -298,7 +298,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==19
+    assert len(endpoints)==21
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -380,7 +380,14 @@ def check_hosted_candidate(admin,connect,pwd):
                 "__v:unknown":{"r":{"id":"unknown","cat":"addr","f":{"ctry":"US","t":"Unverified fixture","street":"Keep"},"u":23},"u":23},
                 "__v:trash":{"r":{"id":"trash","cat":"addr","f":{"ctry":"JP","t":"Trashed fixture","postal_code":"100-0000"},"u":24},"u":25,"del":25},
                 "__v:credential":{"r":{"id":"credential","cat":"login","f":{"t":"Credential fixture",
-                    "pw":"SYNTHETIC_LOGIN_SECRET","postal_code":"100-0000"},"u":26},"u":26}}
+                     "pw":"SYNTHETIC_LOGIN_SECRET","postal_code":"100-0000","user":"SYNTHETIC_LOGIN_USER",
+                    "x":[{"l":"Custom credential","v":"SYNTHETIC_OLD_CUSTOM","s":1,"extension":{"keep":True}}]},"u":26},"u":26},
+                "__v:key":{"r":{"id":"key","cat":"keys","f":{"t":"Key fixture","kind":"API / integration (multi‑field)",
+                    "akey":"SYNTHETIC_OLD_KEY","appid":"SYNTHETIC_APP_ID","val":"SYNTHETIC_LEGACY_KEY"},"u":27},"u":27},
+                "__v:bank":{"r":{"id":"bank","cat":"bank","f":{"t":"Bank fixture","ctry":"JP","acc":"SYNTHETIC_OLD_ACCOUNT",
+                    "holder":"SYNTHETIC_ACCOUNT_HOLDER","type":"普通 Futsu (ordinary)"},"u":28},"u":28},
+                "__v:card":{"r":{"id":"card","cat":"card","f":{"t":"Card fixture","num":"SYNTHETIC_CARD","cvv":"SYNTHETIC_CVV",
+                    "x":[{"l":"card extra","v":"SYNTHETIC_CARD_EXTRA","s":1}]},"u":29},"u":29}}
             address_board={"meta":{"cord":[],"vord":[k[4:] for k in address_rows],"retain":"address fixture"},"u":10}
             admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps) values(%s,'mixed-address',%s::jsonb)",(FIRST,json.dumps([card])))
             for key,value in [(ITEM,original),("__board",address_board),*address_rows.items()]:
@@ -1156,6 +1163,71 @@ def check_hosted_candidate(admin,connect,pwd):
             assert address_saved("__board")==(3,board_after)
             print("PASS A2C structured address creation: exact original JP/IN templates, atomic append, replay and validation, existing private records preserved")
 
+            # Value-free private receipts, one-time application and sealed
+            # cancellation. Existing record values never enter the selected
+            # private metadata response or the new receipt.
+            def private_fields(key,board=address_scope):
+                return db.execute("select * from public.wf_rev_read_private_fields(%s,%s)",(board,key)).fetchone()
+            def private_change(n,base,key,slot,value,board=address_scope,epoch=EPOCH):
+                return db.execute("select * from public.wf_rev_private_record(%s,%s,%s,%s,%s,%s,%s)",
+                                  (board,epoch,UUID(int=n),base,key,slot,value)).fetchone()
+            private_before=private_fields("__v:credential")
+            assert private_before[:4]==(UUID(FIRST),address_scope,EPOCH,11)
+            assert private_before[4]["id"]=="__v:credential"
+            slots={r["slot"]:r for r in private_before[4]["slots"]}
+            assert set(slots)=={"cred_user","cred_pw","cred_url","cred_note","custom:0:label","custom:0:value"}
+            assert slots["cred_pw"]=={"slot":"cred_pw","label":None,"filled":True}
+            assert slots["custom:0:value"]=={"slot":"custom:0:value","label":"Custom credential","filled":True}
+            for value in ("SYNTHETIC_LOGIN_SECRET","SYNTHETIC_LOGIN_USER","SYNTHETIC_OLD_CUSTOM"):
+                assert value not in json.dumps(private_before[4]) and value not in json.dumps(ancillary(address_scope)[4])
+            key_slots={r["slot"] for r in private_fields("__v:key")[4]["slots"]}
+            assert "cred_akey" in key_slots and "cred_val" not in key_slots
+            bank_slots={r["slot"] for r in private_fields("__v:bank")[4]["slots"]}
+            assert "cred_acc" in bank_slots and "cred_ifsc" not in bank_slots
+            assert private_fields("__v:card")[4]["slots"]==[]
+            assert private_fields("__v:trash") is None
+            assert private_fields("__c:restore","unsupported") is None
+            denied(db,"select * from wf_revision_private.private_record_slots('__v:credential','{}')")
+            assert address_edit(4900,11,"__v:credential","cred_pw","SYNTHETIC_NEW_PASSWORD")==("refused",None)
+            assert private_change(4901,11,"__v:card","cred_pw","SYNTHETIC")==("blocked",11)
+            assert private_change(4902,11,"__v:key","cred_val","SYNTHETIC")==("blocked",11)
+            assert private_change(4903,11,"__v:bank","cred_ifsc","SYNTHETIC")==("blocked",11)
+            assert private_change(4904,11,"__v:credential","custom:1:value","SYNTHETIC")==("blocked",11)
+            assert private_change(4905,11,"__v:credential","cred_cvv","SYNTHETIC")==("refused",None)
+            assert private_change(4906,11,"__v:credential","cred_url","javascript:alert(1)")==("refused",None)
+            assert private_change(4907,11,"__v:credential","cred_pw","SYNTHETIC_LOGIN_SECRET")==("blocked",11)
+            assert private_change(4908,11,"__v:credential","cred_pw","SYNTHETIC_NEW_PASSWORD",epoch=UUID(int=999))==("refused",None)
+            before_private_rows=db.execute("select * from public.weekly_focus_entries where board_id=%s and item_key not in ('__v:credential','__v:key','__v:bank') order by item_key",(address_scope,)).fetchall()
+            assert private_change(4910,11,"__v:credential","cred_pw","SYNTHETIC_NEW_PASSWORD")==("applied",12)
+            assert private_change(4910,11,"__v:credential","cred_pw","SYNTHETIC_DIFFERENT_PASSWORD")==("id-reused",12)
+            assert private_change(4910,11,"__v:credential","cred_pw",None)==("replayed",12)
+            assert private_change(4910,11,"__v:credential","cred_user",None)==("id-reused",12)
+            assert private_change(4911,11,"__v:credential","cred_user","SYNTHETIC_STALE")==("conflict",12)
+            # A value-free resolver seals an absent operation even if the
+            # original request is delayed until after the resolution.
+            assert private_change(4912,12,"__v:credential","cred_user",None)==("blocked",12)
+            assert private_change(4912,12,"__v:credential","cred_user","SYNTHETIC_DELAYED")==("id-reused",12)
+            assert private_change(4912,12,"__v:credential","cred_user",None)==("blocked",12)
+            assert private_change(4913,12,"__v:credential","custom:0:value","SYNTHETIC_NEW_CUSTOM")==("applied",13)
+            assert private_change(4914,13,"__v:credential","custom:0:label","Renamed custom")==("applied",14)
+            assert private_change(4915,14,"__v:key","cred_akey","SYNTHETIC_NEW_KEY\nline two")==("applied",15)
+            assert private_change(4916,15,"__v:bank","cred_acc","SYNTHETIC_NEW_ACCOUNT")==("applied",16)
+            assert private_change(4917,16,"__v:credential","cred_pw","")==("applied",17)
+            for key,expected_fields,rev in (
+                ("__v:credential",{"pw":"","x":[{"l":"Renamed custom","v":"SYNTHETIC_NEW_CUSTOM","s":1,"extension":{"keep":True}}]},5),
+                ("__v:key",{"akey":"SYNTHETIC_NEW_KEY\nline two"},2),
+                ("__v:bank",{"acc":"SYNTHETIC_NEW_ACCOUNT"},2)):
+                actual_rev,actual_row=address_saved(key)
+                expected=json.loads(json.dumps(address_rows[key]))
+                expected["r"]["f"].update(expected_fields)
+                expected["u"]=actual_row["u"]
+                expected["r"]["u"]=actual_row["u"]
+                assert actual_rev==rev and actual_row==expected
+            assert db.execute("select * from public.weekly_focus_entries where board_id=%s and item_key not in ('__v:credential','__v:key','__v:bank') order by item_key",(address_scope,)).fetchall()==before_private_rows
+            assert private_fields("__v:credential")[4]["revision"]==5
+            assert "SYNTHETIC_NEW_CUSTOM" not in json.dumps(private_fields("__v:credential")[4])
+            print("PASS A2C private fields: one-time replacement, sealed cancellation, no value in projection or receipt, exact private/custom preservation")
+
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -1183,6 +1255,9 @@ def check_hosted_candidate(admin,connect,pwd):
             assert not db.execute("select * from public.wf_rev_read_record_editor('unsupported','__v:restore')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_layout('mixed-due')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_editor('mixed-address','__v:jp')").fetchall()
+            assert not db.execute("select * from public.wf_rev_read_private_fields('mixed-address','__v:credential')").fetchall()
+            assert db.execute("select * from public.wf_rev_private_record('mixed-address',%s,%s,17,'__v:credential','cred_pw',%s)",
+                (EPOCH,UUID(int=4920),"SYNTHETIC_FOREIGN")).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('mixed-address',%s,%s,11,%s::jsonb)",
                 (EPOCH,UUID(int=4865),json.dumps(jp_new))).fetchone()==("refused",None)
             assert db.execute("select * from public.wf_rev_change_ancillary('mixed-address',%s,%s,8,%s::jsonb)",
@@ -1220,7 +1295,13 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(87,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(94,)
+    assert admin.execute("select intent,retained,applied_revision from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=4910),)).fetchone()==(
+      ["private-record-v1",11,"__v:credential","cred_pw"],None,12)
+    assert admin.execute("select intent,retained,applied_revision from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=4912),)).fetchone()==(
+      ["private-record-cancelled-v1",12,"__v:credential","cred_user"],None,12)
+    assert all("SYNTHETIC_NEW_" not in json.dumps(row) for row in admin.execute(
+      "select intent,retained from wf_revision_private.receipts where intent->>0 in ('private-record-v1','private-record-cancelled-v1')").fetchall())
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=4860),)).fetchone()==(
       {"id":jp_new["id"],"orderField":"vord","previousOrder":address_board["meta"]["vord"],"previousPresent":True},)
     assert admin.execute("select retained->>'previous' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=4820),)).fetchone()==("100-0000",)
