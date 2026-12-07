@@ -47,7 +47,8 @@ def check_mounted_revision(connect,browser):
                        "groups":[{"id":"g_test","name":"Mixed group"}],
                        "liveGroups":["g_test"],"archiveReady":["g_test"],"restoreReady":[],
                        "leads":{},"goalDetails":[{"id":"go_test","links":[]}],
-                       "recordState":{"held":1,"records":[
+                       "recordCreate":{"chat":True,"vault":True},
+                       "recordState":{"held":0,"records":[
                          {"id":"__c:star","revision":1,"trashed":False,"starred":False},
                          {"id":"__v:restore","revision":1,"trashed":True,"starred":None}]},
                        "assignments":[{"item":ITEM,"goals":[],"groups":[],"leadGoals":[]}],
@@ -57,6 +58,7 @@ def check_mounted_revision(connect,browser):
                      "inbox":[{"id":"inbox-old","text":"SYNTHETIC Inbox item","day":"","loc":""}]}
     record_editors={"__c:star":{"title":"SYNTHETIC Chat label","folder":"Original folder","url":"https://example.invalid/private-original","tag":"","hue":""},
                     "__v:restore":{"title":"SYNTHETIC Vault label","folder":"","body":"SYNTHETIC Private original prompt","note":""}}
+    record_order={"chat":["star"],"vault":["restore"]}
     ancillary_receipts={}
     ancillary_drop_reply=set()
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
@@ -220,7 +222,7 @@ def check_mounted_revision(connect,browser):
                           payload=dict(id=key,revision=record["revision"],fields=dict(record_editors[key])))],"error":None}
                     if name=="read_record_labels":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
-                          payload=[{"id":"__c:star","label":"SYNTHETIC Chat label"},{"id":"__v:restore","label":"SYNTHETIC Vault label"}])],"error":None}
+                          payload=[{"id":key,"label":record_editors[key]["title"]} for key in sorted(record_editors)])],"error":None}
                     if name=="read_ancillary":
                         live=ancillary_records["liveGroups"]
                         memberships=ancillary_records["assignments"][0]["groups"]
@@ -263,6 +265,26 @@ def check_mounted_revision(connect,browser):
                                 t["items"]=[dict(id=x["id"],done=x["done"]) for x in special_details["timeline"]]
                         state["revision"]+=1
                         state["items"]=[dict(id=x["id"],done=x["done"]) if k=="timeline" else dict(id=x["id"]) for x in details]
+                    elif c["kind"] in ("create_chat","create_vault"):
+                        kind="chat" if c["kind"]=="create_chat" else "vault"
+                        assert ancillary_records["recordCreate"][kind] and c["id"] not in record_editors
+                        assert c["id"].startswith("__c:" if kind=="chat" else "__v:")
+                        UUID(c["id"][4:])
+                        assert c["id"][4:] not in record_order[kind]
+                        record_order[kind].append(c["id"][4:])
+                        entry={"title":c["title"],"folder":c["folder"]}
+                        if kind=="chat":
+                            assert set(c)=={"kind","id","title","folder","url"}
+                            entry.update(url=c["url"],tag="",hue="")
+                        elif c["category"]=="prompt":
+                            assert set(c)=={"kind","id","category","title","folder","note","tool","body"}
+                            entry.update(note=c["note"],body=c["body"])
+                        else:
+                            assert set(c)=={"kind","id","category","title","folder","note","url"}
+                            entry.update(note=c["note"],url=c["url"])
+                        record_editors[c["id"]]=entry
+                        ancillary_records["recordState"]["records"].append(dict(id=c["id"],revision=1,trashed=False,starred=False if kind=="chat" else None))
+                        ancillary_records["recordState"]["records"].sort(key=lambda r:r["id"])
                     elif c["kind"] in ("restore_record","trash_record","set_chat_star","edit_record"):
                         record=next(x for x in ancillary_records["recordState"]["records"] if x["id"]==c["id"])
                         if c["kind"]=="restore_record":
@@ -856,7 +878,7 @@ def check_mounted_revision(connect,browser):
         assert saved(board=MIXED)==final and saved()==old_revision
         # The browser never persists the separately fetched record labels.
         records_panel=pc.locator("#mixed-records")
-        expect(records_panel.get_by_text("2 verified records · 1 held for review.",exact=False)).to_be_visible()
+        expect(records_panel.get_by_text("2 verified records · 0 held for review.",exact=False)).to_be_visible()
         assert not any(c[1]=="read_record_labels" for c in calls)
         click(pc,"Load record labels")
         status(pc,"Mixed checklist ready · other records retained")
@@ -1023,6 +1045,41 @@ def check_mounted_revision(connect,browser):
         status(pc,"Mixed checklist ready · other records retained")
         assert record_editors["__v:restore"]==before_trash
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        # Create from the actual mounted editor, retaining the ID and
+        # intent when the acknowledgement is lost. Labels stay on demand.
+        original_order=json.loads(json.dumps(record_order))
+        click(pc,"New Chat")
+        pc.get_by_label("New record title",exact=True).fill("SYNTHETIC Browser new chat")
+        pc.get_by_label("New record URL",exact=True).fill("https://example.invalid/browser-new")
+        ancillary_drop_reply.add("create_chat")
+        click(pc,"Create record")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending)==1
+        new_chat=pending[0]["intent"]["change"]
+        assert new_chat["kind"]=="create_chat" and new_chat["title"]=="SYNTHETIC Browser new chat"
+        old_request=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==old_request
+        assert record_order["chat"]==original_order["chat"]+[new_chat["id"][4:]]
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert "SYNTHETIC Browser new chat" not in pc.evaluate("JSON.stringify(localStorage)")
+        click(pc,"New Vault record")
+        pc.get_by_label("New record category",exact=True).select_option("prompt")
+        pc.get_by_label("New record title",exact=True).fill("Browser prompt")
+        pc.get_by_label("New record prompt",exact=True).fill("SYNTHETIC_NEW_BODY")
+        pc.get_by_label("New record tool",exact=True).select_option("Other")
+        click(pc,"Create record")
+        status(pc,"Mixed checklist ready · other records retained")
+        new_vault=[c for c in calls if c[1]=="change_ancillary"][-1][2]["p_change"]
+        assert new_vault["kind"]=="create_vault" and new_vault["category"]=="prompt"
+        assert record_order["vault"]==original_order["vault"]+[new_vault["id"][4:]]
+        assert record_editors[new_vault["id"]]["body"]=="SYNTHETIC_NEW_BODY"
+        assert "SYNTHETIC_NEW_BODY" not in pc.evaluate("JSON.stringify(localStorage)")
+        click(pc,"Load record labels")
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(pc.get_by_role("button",name="Edit record: Browser prompt",exact=True)).to_be_enabled()
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")

@@ -253,7 +253,7 @@ GRANT EXECUTE ON FUNCTION wf_revision_private.mixed_completion_ready(uuid,text,t
 
 CREATE FUNCTION wf_revision_private.fence() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog AS $$
-DECLARE old_enrolled boolean:=false;new_enrolled boolean:=false; old_goals jsonb; new_goals jsonb; appended jsonb;
+DECLARE old_enrolled boolean:=false;new_enrolled boolean:=false; old_goals jsonb; new_goals jsonb; appended jsonb; record_board jsonb; record_order jsonb;
 BEGIN
  IF TG_OP<>'INSERT' THEN
    IF wf_revision_private.ordinary_retired(OLD.user_id,OLD.board_id) THEN
@@ -312,7 +312,10 @@ BEGIN
        IF OLD.removed OR NEW.removed THEN
          RAISE EXCEPTION 'Protected board cannot be removed' USING ERRCODE='42501';
        END IF;
-       IF wf_revision_private.goal_aux_change_ok(OLD.payload,NEW.payload) THEN
+       IF wf_revision_private.record_order_append_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
+         -- The exact order append is paired with the new separated row.
+         NULL;
+       ELSIF wf_revision_private.goal_aux_change_ok(OLD.payload,NEW.payload) THEN
          -- Exact one-link or one-lead transition; no unrelated field change.
          NULL;
        ELSE
@@ -343,6 +346,15 @@ BEGIN
      ELSIF TG_OP='UPDATE' AND OLD.item_key=NEW.item_key AND OLD.item_key IN ('__timeline','__inbox') THEN
        IF OLD.removed OR NEW.removed OR NOT wf_revision_private.timeline_inbox_change_ok(OLD.item_key,OLD.payload,NEW.payload) THEN
          RAISE EXCEPTION 'Only exact Timeline/Inbox record edits are admitted' USING ERRCODE='42501';
+       END IF;
+     ELSIF TG_OP='INSERT' AND NEW.item_key ~ '^(__v|__c):.+$' THEN
+       SELECT b.payload INTO record_board FROM public.weekly_focus_entries b
+         WHERE b.user_id=NEW.user_id AND b.board_id=NEW.board_id AND b.item_key='__board'
+           AND NOT b.removed AND b.revision<9007199254740991;
+       record_order:=wf_revision_private.record_create_order(NEW.user_id,NEW.board_id,left(NEW.item_key,4),record_board,NULL);
+       IF NEW.removed OR record_order IS NULL OR record_order ? substr(NEW.item_key,5)
+          OR NOT wf_revision_private.record_new_ok(NEW.item_key,NEW.payload) THEN
+         RAISE EXCEPTION 'Only exact new separated record creation is admitted' USING ERRCODE='42501';
        END IF;
      ELSIF TG_OP='UPDATE' AND OLD.item_key=NEW.item_key AND OLD.item_key ~ '^(__v|__c):.+$' THEN
        IF OLD.removed OR NEW.removed OR NOT wf_revision_private.record_change_ok(OLD.item_key,OLD.payload,NEW.payload) THEN
@@ -1445,6 +1457,125 @@ REVOKE ALL ON FUNCTION wf_revision_private.record_edit_path(text,jsonb,text),
 GRANT EXECUTE ON FUNCTION wf_revision_private.record_edit_path(text,jsonb,text),
  wf_revision_private.record_edit_value_ok(text,jsonb),wf_revision_private.record_edit_value(text,jsonb) TO wf_revision_writer;
 
+-- Exact new-record grammar. The server supplies the clocks; clients can
+-- submit only the ordinary non-credential templates, not raw records.
+CREATE FUNCTION wf_revision_private.record_new_payload(p_change jsonb,p_clock bigint)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE kind text:=p_change->>'kind'; k text:=p_change->>'id'; cat text:=p_change->>'category';
+ folder jsonb; fields jsonb; r jsonb;
+BEGIN
+ IF p_clock IS NULL OR p_clock NOT BETWEEN 1 AND 9007199254740990
+    OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
+    OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string'
+    OR k !~ '^(__c|__v):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    OR NOT wf_revision_private.record_edit_value_ok('title',p_change->'title')
+    OR jsonb_typeof(p_change->'folder') IS DISTINCT FROM 'string' THEN RETURN NULL; END IF;
+ folder:=wf_revision_private.record_edit_value('folder',p_change->'folder');
+ IF NOT wf_revision_private.record_edit_value_ok('folder',folder) THEN RETURN NULL; END IF;
+ IF kind='create_chat' AND left(k,4)='__c:' THEN
+   IF p_change-ARRAY['kind','id','title','folder','url']<>'{}'::jsonb
+      OR NOT wf_revision_private.record_edit_value_ok('url',p_change->'url') THEN RETURN NULL; END IF;
+   r:=jsonb_build_object('id',substr(k,5),'t',p_change->'title','url',p_change->'url','fold',folder,'u',p_clock);
+ ELSIF kind='create_vault' AND left(k,4)='__v:' THEN
+   IF jsonb_typeof(p_change->'category') IS DISTINCT FROM 'string'
+      OR NOT wf_revision_private.record_edit_value_ok('note',p_change->'note') THEN RETURN NULL; END IF;
+   IF cat IN ('vchat','link','implink') THEN
+     IF p_change-ARRAY['kind','id','category','title','folder','url','note']<>'{}'::jsonb
+        OR NOT wf_revision_private.record_edit_value_ok('url',p_change->'url') THEN RETURN NULL; END IF;
+     fields:=jsonb_build_object('t',p_change->'title','url',p_change->'url','note',p_change->'note');
+   ELSIF cat='prompt' THEN
+     IF p_change-ARRAY['kind','id','category','title','folder','tool','body','note']<>'{}'::jsonb
+        OR jsonb_typeof(p_change->'tool') IS DISTINCT FROM 'string'
+        OR p_change->>'tool' NOT IN ('Claude Chat','Claude Code','Other')
+        OR NOT wf_revision_private.record_edit_value_ok('body',p_change->'body') THEN RETURN NULL; END IF;
+     fields:=jsonb_build_object('t',p_change->'title','tool',p_change->'tool','body',p_change->'body','note',p_change->'note');
+   ELSE RETURN NULL; END IF;
+   r:=jsonb_build_object('id',substr(k,5),'cat',cat,'f',fields,'fold',folder,'u',p_clock);
+ ELSE RETURN NULL; END IF;
+ RETURN jsonb_build_object('r',r,'u',p_clock);
+END $$;
+
+-- Independently reconstruct the exact admitted shape in the row fence.
+-- No source, credential, custom field, trash marker or arbitrary extension
+-- can arrive through the new-record path.
+CREATE FUNCTION wf_revision_private.record_new_ok(p_key text,p_payload jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE r jsonb:=p_payload->'r'; fields jsonb:=r->'f'; change jsonb; expected jsonb;
+BEGIN
+ IF NOT wf_revision_private.record_ready(p_key,p_payload,NULL)
+    OR p_payload->>'u' !~ '^[0-9]{1,16}$' THEN RETURN false; END IF;
+ IF left(p_key,4)='__c:' THEN
+   change:=jsonb_build_object('kind','create_chat','id',p_key,'title',r->'t','url',r->'url',
+      'folder',coalesce(r->>'fold',''));
+ ELSE
+   change:=jsonb_build_object('kind','create_vault','id',p_key,'category',r->'cat','title',fields->'t',
+     'folder',coalesce(r->>'fold',''),'note',fields->'note');
+   IF r->>'cat'='prompt' THEN change:=change||jsonb_build_object('tool',fields->'tool','body',fields->'body');
+   ELSE change:=change||jsonb_build_object('url',fields->'url'); END IF;
+ END IF;
+ expected:=wf_revision_private.record_new_payload(change,(p_payload->>'u')::bigint);
+ RETURN expected IS NOT NULL AND p_payload=expected;
+END $$;
+
+-- An absent order is safe only when there are no live rows of that
+-- category. Preserve every valid existing order ID, including reserved
+-- or stale IDs; never guess the order of an unmapped live record.
+CREATE FUNCTION wf_revision_private.record_create_order(p_owner uuid,p_board text,p_prefix text,p_meta jsonb,p_skip text)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE order_field text; inline_field text; result jsonb; inline_rows jsonb;
+BEGIN
+ IF p_prefix NOT IN ('__c:','__v:') OR p_prefix IS NULL
+    OR jsonb_typeof(p_meta) IS DISTINCT FROM 'object'
+    OR jsonb_typeof(p_meta->'meta') IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ order_field:=CASE WHEN p_prefix='__c:' THEN 'cord' ELSE 'vord' END;
+ inline_field:=CASE WHEN p_prefix='__c:' THEN 'cchats' ELSE 'cvault' END;
+ inline_rows:=coalesce(p_meta#>ARRAY['meta',inline_field],'[]'::jsonb);
+ IF inline_rows IS DISTINCT FROM '[]'::jsonb THEN RETURN NULL; END IF;
+ result:=coalesce(p_meta#>ARRAY['meta',order_field],'[]'::jsonb);
+ IF jsonb_typeof(result) IS DISTINCT FROM 'array' THEN RETURN NULL; END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(result) x
+     WHERE jsonb_typeof(x) IS DISTINCT FROM 'string' OR nullif(btrim(x#>>'{}'),'') IS NULL
+       OR length(x#>>'{}')>252 OR x#>>'{}' ~ '[[:cntrl:]]')
+    OR (SELECT count(DISTINCT x) FROM jsonb_array_elements(result) x)<>jsonb_array_length(result)
+    OR EXISTS(SELECT FROM public.weekly_focus_entries e
+       WHERE e.user_id=p_owner AND e.board_id=p_board AND left(e.item_key,4)=p_prefix
+         AND e.item_key IS DISTINCT FROM p_skip
+         AND (e.removed OR NOT wf_revision_private.record_ready(e.item_key,e.payload,p_meta)
+           OR (NOT wf_revision_private.record_trashed(e.payload) AND NOT (result ? substr(e.item_key,5)))))
+    THEN RETURN NULL; END IF;
+ RETURN result;
+END $$;
+
+-- The board fence allows only one exact order append for a newly
+-- inserted valid record. The two writes run in the same transaction.
+CREATE FUNCTION wf_revision_private.record_order_append_ok(p_owner uuid,p_board text,p_old jsonb,p_new jsonb)
+RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE field text; prefix text; suffix text; k text; previous_order jsonb; next_order jsonb;
+BEGIN
+ FOREACH field IN ARRAY ARRAY['cord','vord'] LOOP
+   IF (p_old#-ARRAY['meta',field]) IS DISTINCT FROM (p_new#-ARRAY['meta',field]) THEN CONTINUE; END IF;
+   next_order:=p_new#>ARRAY['meta',field];
+   IF jsonb_typeof(next_order) IS DISTINCT FROM 'array' THEN CONTINUE; END IF;
+   IF jsonb_array_length(next_order)=0 THEN CONTINUE; END IF;
+   suffix:=next_order->>(jsonb_array_length(next_order)-1);
+   prefix:=CASE WHEN field='cord' THEN '__c:' ELSE '__v:' END;
+   k:=prefix||suffix;
+   previous_order:=wf_revision_private.record_create_order(p_owner,p_board,prefix,p_old,k);
+   IF previous_order IS NULL OR previous_order ? suffix
+      OR next_order IS DISTINCT FROM (previous_order||jsonb_build_array(suffix)) THEN CONTINUE; END IF;
+   IF EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=p_owner AND e.board_id=p_board
+       AND e.item_key=k AND e.revision=1 AND NOT e.removed AND wf_revision_private.record_new_ok(k,e.payload))
+      THEN RETURN true; END IF;
+ END LOOP;
+ RETURN false;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.record_new_payload(jsonb,bigint),
+ wf_revision_private.record_new_ok(text,jsonb),wf_revision_private.record_create_order(uuid,text,text,jsonb,text),
+ wf_revision_private.record_order_append_ok(uuid,text,jsonb,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.record_new_payload(jsonb,bigint),
+ wf_revision_private.record_new_ok(text,jsonb),wf_revision_private.record_create_order(uuid,text,text,jsonb,text),
+ wf_revision_private.record_order_append_ok(uuid,text,jsonb,jsonb) TO wf_revision_writer;
+
 CREATE FUNCTION wf_revision_private.record_change_ok(p_key text,p_old jsonb,p_new jsonb) RETURNS boolean
 LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE field text; path text[]; v jsonb; expected jsonb;
@@ -1690,6 +1821,9 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
    'liveGroups',coalesce((SELECT jsonb_agg(g.id ORDER BY g.id) FROM public.weekly_focus_groups g
       WHERE g.user_id=s.owner_id AND g.board_id=s.board_id AND g.archived_at IS NULL),'[]'::jsonb),
    'recordState',(SELECT rs.payload FROM wf_revision_private.read_record_states(p_board) rs),
+   'recordCreate',jsonb_build_object(
+      'chat',coalesce(board.revision<9007199254740991 AND wf_revision_private.record_create_order(s.owner_id,s.board_id,'__c:',board.payload,NULL) IS NOT NULL,false),
+      'vault',coalesce(board.revision<9007199254740991 AND wf_revision_private.record_create_order(s.owner_id,s.board_id,'__v:',board.payload,NULL) IS NOT NULL,false)),
    'specialState',(SELECT ss.payload FROM wf_revision_private.read_special_state(p_board) ss),
    'goalDetails',coalesce((SELECT jsonb_agg(jsonb_build_object('id',g->>'id','links',wf_revision_private.goal_links(g->'links')) ORDER BY ord)
       FROM jsonb_array_elements(CASE WHEN wf_revision_private.goal_names(board.payload) IS NOT NULL
@@ -1728,12 +1862,13 @@ DECLARE actor uuid:=wf_revision_private.subject(); b wf_revision_private.invento
  special_other public.weekly_focus_entries%ROWTYPE; other_rows jsonb; other_changed jsonb;
  note_text text:=p_change->>'text'; note_day text:=p_change->>'day'; note_loc text:=p_change->>'loc';
  edit_field text:=p_change->>'field'; edit_path text[]; edit_value jsonb; edit_clock bigint;
+ record_list jsonb; new_record jsonb; order_field text; record_prefix text; record_clock bigint;
  intent jsonb:=jsonb_build_array('ancillary-v1',p_base,p_change);
 BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
@@ -1759,6 +1894,7 @@ BEGIN
        OR jsonb_typeof(p_change->'off') IS DISTINCT FROM 'boolean'))
     OR (kind='set_group_archived' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb
        OR jsonb_typeof(p_change->'on') IS DISTINCT FROM 'boolean'))
+    OR (kind IN ('create_chat','create_vault') AND wf_revision_private.record_new_payload(p_change,1) IS NULL)
     OR (kind IN ('restore_record','trash_record') AND ((p_change-ARRAY['kind','id'])<>'{}'::jsonb
        OR target_id !~ '^(__v|__c):[^[:cntrl:]]+$' OR length(target_id)>256))
     OR (kind='set_chat_star' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb
@@ -1862,6 +1998,28 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=special_key RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Timeline/Inbox record change not confirmed'; END IF;
+ ELSIF kind IN ('create_chat','create_vault') THEN
+   record_prefix:=left(target_id,4);
+   order_field:=CASE WHEN record_prefix='__c:' THEN 'cord' ELSE 'vord' END;
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
+   IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   record_list:=wf_revision_private.record_create_order(actor,p_board,record_prefix,e.payload,NULL);
+   IF record_list IS NULL OR record_list ? substr(target_id,5)
+      OR EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=target_id)
+      THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   record_clock:=floor(extract(epoch FROM statement_timestamp())*1000)::bigint;
+   new_record:=wf_revision_private.record_new_payload(p_change,record_clock);
+   IF new_record IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   changed:=jsonb_set(e.payload,ARRAY['meta',order_field],record_list||jsonb_build_array(substr(target_id,5)),true);
+   retained:=jsonb_build_object('id',target_id,'orderField',order_field,'previousOrder',record_list,
+     'previousPresent',(e.payload#>ARRAY['meta',order_field] IS NOT NULL));
+   INSERT INTO public.weekly_focus_entries AS x(user_id,board_id,item_key,payload,updated_at)
+     VALUES(actor,p_board,target_id,new_record,statement_timestamp()) RETURNING x.payload,x.revision INTO actual,next_version;
+   IF actual IS DISTINCT FROM new_record OR next_version IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'New record not confirmed'; END IF;
+   UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+     WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
+   IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'New record order not confirmed'; END IF;
  ELSIF kind IN ('restore_record','trash_record','set_chat_star','edit_record') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key=target_id AND NOT x.removed FOR UPDATE;

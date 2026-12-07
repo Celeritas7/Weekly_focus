@@ -344,6 +344,16 @@ const recordValueOk=(field,v)=>{
     (field==="title"?n>0&&n<=400:n<=80)&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
   return (field==="note"?n<=16000:field==="body"&&n<=50000)&&!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(v);
 };
+const newRecordKinds=["create_chat","create_vault"];
+const vaultRecordCategories=Object.freeze({link:"Links",implink:"Important links",vchat:"Chats in Vault",prompt:"Prompts"});
+const promptTools=["Claude Chat","Claude Code","Other"];
+function validNewRecord(change,keys){
+  if(!recordKey(change.id)||!uuid(change.id.slice(4))||!recordValueOk("title",change.title)||!recordValueOk("folder",change.folder))return false;
+  if(change.kind==="create_chat")return change.id.startsWith("__c:")&&keys==="folder,id,kind,title,url"&&recordValueOk("url",change.url);
+  if(!change.id.startsWith("__v:")||!Object.hasOwn(vaultRecordCategories,change.category)||!recordValueOk("note",change.note))return false;
+  if(change.category==="prompt")return keys==="body,category,folder,id,kind,note,title,tool"&&promptTools.includes(change.tool)&&recordValueOk("body",change.body);
+  return keys==="category,folder,id,kind,note,title,url"&&recordValueOk("url",change.url);
+}
 const specialId=id=>typeof id==="string"&&id.trim().length>0&&Array.from(id).length<=256&&!/[\u0000-\u001f\u007f-\u009f]/.test(id);
 const validDay=day=>{
   if(day==="")return true;
@@ -369,6 +379,7 @@ export function validAncillaryChange(change){
       case "move_inbox_to_timeline":return keys==="id,kind";
     }
   }
+  if(newRecordKinds.includes(change.kind))return validNewRecord(change,keys);
   if(change.kind==="edit_record")return keys==="field,id,kind,value"&&recordKey(change.id)&&
     recordFields(change.id).includes(change.field)&&recordValueOk(change.field,change.value);
   if(["restore_record","trash_record"].includes(change.kind))return keys==="id,kind"&&recordKey(change.id);
@@ -466,7 +477,9 @@ export function validateAncillaryRows(rows,{owner,board,epoch}){
     new Set(values.map(l=>l.id)).size===values.length;
   if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||
      !version(row.revision)||row.revision<1||!object(row.payload)||
-     Object.keys(row.payload).sort().join(",")!=="archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady,specialState"||
+     Object.keys(row.payload).sort().join(",")!=="archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordCreate,recordState,restoreReady,specialState"||
+     !object(row.payload.recordCreate)||Object.keys(row.payload.recordCreate).sort().join(",")!=="chat,vault"||
+     typeof row.payload.recordCreate.chat!=="boolean"||typeof row.payload.recordCreate.vault!=="boolean"||
      !validRecordState(row.payload.recordState)||!validSpecialState(row.payload.specialState)||
      !(row.payload.goals===null||list(row.payload.goals))||!list(row.payload.groups)||
      !ids(row.payload.liveGroups)||row.payload.liveGroups.some(id=>!row.payload.groups.some(g=>g.id===id))||
@@ -495,6 +508,10 @@ export function eligibleAncillaryChange(row,change){
     if(change.kind==="move_inbox_to_timeline")return !!p.specialState.timeline&&p.specialState.timeline.revision<Number.MAX_SAFE_INTEGER;
     // The server compares the actual existing day/place, not cached details.
     return true;
+  }
+  if(newRecordKinds.includes(change.kind)){
+    return p?.recordCreate?.[change.kind==="create_chat"?"chat":"vault"]===true&&
+      validRecordState(p.recordState)&&!p.recordState.records.some(r=>r.id===change.id);
   }
   if(["restore_record","trash_record","set_chat_star","edit_record"].includes(change.kind)){
     const record=p?.recordState?.records.find(x=>x.id===change.id);
@@ -562,7 +579,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // the same revision accept expansion only if both original lists match.
     // Preserve that original snapshot until a newer observed revision.
     const keys=old&&object(old.payload)?Object.keys(old.payload).sort().join(","):"";
-    const oldProjection=old&&["goals,groups","assignments,goals,groups,liveGroups","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,restoreReady","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady"].includes(keys)&&
+    const oldProjection=old&&["goals,groups","assignments,goals,groups,liveGroups","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,restoreReady","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady,specialState"].includes(keys)&&
       canonical(old.payload)===canonical(Object.fromEntries(Object.keys(old.payload).map(k=>[k,observed.payload[k]])));
     if(old&&(old.revision>observed.revision||old.revision===observed.revision&&
        !oldProjection&&canonical(old.payload)!==canonical(observed.payload)))
@@ -592,7 +609,10 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     const result=response.length===1?response[0]:null;
     if(!object(result))throw Error("Ancillary receipt not confirmed");
     if(["applied","replayed"].includes(result.status)){
-      if(result.version!==op.base+1||(await pullAncillary()).revision<result.version)
+      if(result.version!==op.base+1)throw Error("Ancillary commit not confirmed");
+      const confirmed=await pullAncillary();
+      if(confirmed.revision<result.version||
+         newRecordKinds.includes(op.intent.change.kind)&&!confirmed.payload.recordState.records.some(r=>r.id===op.intent.change.id))
         throw Error("Ancillary commit not confirmed");
     }else if(!(["conflict","blocked","id-reused"].includes(result.status)&&version(result.version))&&
              !(result.status==="refused"&&result.version===null))throw Error("Unknown ancillary receipt");
@@ -737,6 +757,63 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     button.onclick=()=>{if(!button.disabled&&ready())action();};
     parent.append(button);return button;
   }
+
+  // Persist new input before the first network refresh. A remote conflict
+  // leaves the original typed draft in the queue, not a fabricated retry.
+  async function retainNewRecord(observed,change,message){
+    if(!ready()||!eligibleAncillaryChange(observed,change)||ancillary.revision!==observed.revision)return;
+    busy=true;
+    try{
+      handoff.assertClear();
+      await ancillaryQueue.enqueue(ANCILLARY,observed.revision,{field:"ancillary",change:copy(change)});
+    }catch{
+      if(inScope())message.textContent="Could not retain this draft. Your input is still here; review and retry.";
+      return;
+    }finally{busy=false;}
+    if(inScope())run();
+  }
+  function openNewRecord(parent,observed,kind){
+    if(!ready())return;
+    parent.replaceChildren();
+    const heading=document.createElement("strong");heading.textContent=kind==="create_chat"?"New Chat":"New Vault record";parent.append(heading);
+    const warning=document.createElement("p");warning.textContent="Only ordinary links and prompts are supported here. Do not enter passwords, keys or private credentials. Submitted drafts are kept on this device until resolved.";parent.append(warning);
+    function control(name,choices=null,multiline=false){
+      const label=document.createElement("label"),input=document.createElement(choices?"select":multiline?"textarea":"input");
+      label.style.display="block";label.textContent="New record "+name+" ";input.setAttribute("aria-label","New record "+name);
+      input.setAttribute("autocomplete","off");
+      if(choices)for(const [value,title] of Object.entries(choices)){
+        const option=document.createElement("option");option.value=value;option.textContent=title;input.append(option);
+      }
+      if(multiline)input.rows=4;
+      label.append(input);parent.append(label);return {label,input};
+    }
+    const category=kind==="create_vault"?control("category",vaultRecordCategories):null;
+    const title=control("title"),folder=control("folder"),url=control("URL");
+    const tool=category?control("tool",Object.fromEntries(promptTools.map(t=>[t,t]))):null;
+    const body=category?control("prompt",null,true):null;
+    const note=category?control("notes",null,true):null;
+    if(category){
+      const display=()=>{
+        const prompt=category.input.value==="prompt";
+        url.label.style.display=prompt?"none":"block";
+        tool.label.style.display=body.label.style.display=prompt?"block":"none";
+      };
+      category.input.onchange=display;display();
+    }
+    const message=document.createElement("p");message.setAttribute("role","status");parent.append(message);
+    taskControl(parent,"Create record",true,()=>{
+      const change={kind,id:(kind==="create_chat"?"__c:":"__v:")+crypto.randomUUID(),title:title.input.value.trim(),folder:folder.input.value.trim()};
+      if(category){
+        change.category=category.input.value;change.note=note.input.value;
+        if(change.category==="prompt"){change.tool=tool.input.value;change.body=body.input.value;}
+        else change.url=url.input.value.trim();
+      }else change.url=url.input.value.trim();
+      if(!validAncillaryChange(change)){message.textContent="Enter a title and supported field values; links must be HTTP(S).";return;}
+      retainNewRecord(observed,change,message);
+    });
+    taskControl(parent,"Cancel new record",true,()=>parent.replaceChildren());
+    title.input.focus();
+  }
   function paint(){
     if(!inScope())return;
     sync.disabled=busy||!online();
@@ -795,6 +872,14 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       const state=ancillary.payload.recordState;
       const count=document.createElement("p");count.textContent=state.records.length+" verified records · "+state.held+" held for review. Labels are not saved to this device.";
       recordsPanel.append(count);
+      const creation=document.createElement("section");creation.setAttribute("aria-label","New records");
+      const createForm=document.createElement("div"),observed=ancillary;
+      taskControl(creation,"New Chat",ready()&&ancillary.payload.recordCreate.chat,()=>openNewRecord(createForm,observed,"create_chat"));
+      taskControl(creation,"New Vault record",ready()&&ancillary.payload.recordCreate.vault,()=>openNewRecord(createForm,observed,"create_vault"));
+      if(!ancillary.payload.recordCreate.chat||!ancillary.payload.recordCreate.vault){
+        const held=document.createElement("p");held.textContent="New "+[!ancillary.payload.recordCreate.chat?"Chats":"",!ancillary.payload.recordCreate.vault?"Vault records":""].filter(Boolean).join(" and ")+" held until the existing order and records are verified.";creation.append(held);
+      }
+      creation.append(createForm);recordsPanel.append(creation);
       if(state.records.length){
         taskControl(recordsPanel,"Load record labels",ready(),revealRecords);
         if(recordLabels&&recordLabels.revision===ancillary.revision){
@@ -1069,7 +1154,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     else if(busy)status.textContent="Synchronizing mixed checklists…";
     else if(error)status.textContent="Mixed checklist held: "+error;
     else if(!handoffState.clear)status.textContent="Review retained legacy evidence before editing.";
-    else if(operations.length)status.textContent=(op.status==="review"?"Review needed: ":"Pending: ")+(op?.intent?.change?.kind==="edit_record"?"Private record edit retained; sync or review before continuing.":JSON.stringify(op));
+    else if(operations.length)status.textContent=(op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record",...newRecordKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
     else status.textContent="Mixed checklist ready · other records retained";
   }
   sync.onclick=()=>run();

@@ -480,7 +480,7 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
   const record={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:5,payload:{
     goals:[{id:"g1",name:"Goal one"},{id:"g2",name:"Goal two"}],
     groups:[{id:"f1",name:"Focus one"},{id:"f2",name:"Archived group"}],liveGroups:["f1"],
-    archiveReady:[],restoreReady:["f2"],leads:{g1:"app:one"},recordState:{held:0,records:[]},specialState:{timeline:null,inbox:null},goalDetails:[
+    archiveReady:[],restoreReady:["f2"],leads:{g1:"app:one"},recordCreate:{chat:true,vault:true},recordState:{held:0,records:[]},specialState:{timeline:null,inbox:null},goalDetails:[
       {id:"g1",links:[{id:"existing",title:"Original link",url:"https://example.invalid/old",kind:"chat",off:false,linked:true}]},
       {id:"g2",links:[]}],
     assignments:[{item:"app:one",goals:["g1"],groups:["f1","f2"],leadGoals:["g1"]},
@@ -561,7 +561,7 @@ test("record recovery projects only identities and state; private labels require
     {id:"__c:old",revision:1,trashed:true,starred:true}
   ]};
   const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{
-    goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],recordState:state,specialState:{timeline:null,inbox:null}}};
+    goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],recordCreate:{chat:true,vault:true},recordState:state,specialState:{timeline:null,inbox:null}}};
   const observed=validateAncillaryRows([row],scope);
   assert.equal(validRecordState(state),true);
   for(const bad of [
@@ -602,7 +602,7 @@ test("Timeline/Inbox operations are exact typed edits, with scoped details outsi
   const state={timeline:{revision:2,items:[{id:"n1",done:false}]},inbox:{revision:3,items:[{id:"i1"},{id:"i2"}]}};
   const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{
     goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],
-    recordState:{held:0,records:[]},specialState:state}};
+    recordCreate:{chat:true,vault:true},recordState:{held:0,records:[]},specialState:state}};
   const observed=validateAncillaryRows([row],scope);
   assert.equal(validSpecialState(state),true);
   assert.equal(validSpecialState({timeline:null,inbox:null}),true);
@@ -649,7 +649,7 @@ test("selected record editor is scoped, field-limited and keeps original values 
   const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
   const observed=validateAncillaryRows([{owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:9,payload:{
     goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],
-    recordState:{held:1,records:[{id:"__v:p",revision:4,trashed:false,starred:null},
+    recordCreate:{chat:true,vault:false},recordState:{held:1,records:[{id:"__v:p",revision:4,trashed:false,starred:null},
       {id:"__c:c",revision:1,trashed:false,starred:false},{id:"__v:deleted",revision:1,trashed:true,starred:null}]},
     specialState:{timeline:null,inbox:null}}}],scope);
   const detail={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:9,payload:{
@@ -703,4 +703,31 @@ test("Vault/Chats Trash and original chat tag/colour controls preserve exact typ
   for(const fields of [{tag:"unknown"},{hue:"360"},{hue:20},{tag:"ca",star:true}])
     assert.throws(()=>validateRecordEditor([{...details,payload:{...details.payload,fields}}],scope,row,"__c:chat"),/Record editor/);
   assert.throws(()=>validateRecordEditor([{...details,payload:{id:"__v:vault",revision:3,fields:{tag:"ca"}}}],scope,row,"__v:vault"),/Record editor/);
+});
+
+
+test("new separated record creation has exact template fields and verified order readiness",async()=>{
+  const {validateAncillaryRows,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const payload={goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],
+    recordCreate:{chat:true,vault:true},recordState:{held:0,records:[]},specialState:{timeline:null,inbox:null}};
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:8,payload};
+  const observed=validateAncillaryRows([row],scope);
+  const id="00000000-0000-4000-8000-000000000001";
+  const chat={kind:"create_chat",id:"__c:"+id,title:"New discussion",folder:"",url:"https://example.invalid/chat"};
+  const link={...chat,kind:"create_vault",id:"__v:"+id,category:"link",note:"Notes"};
+  const prompt={kind:"create_vault",id:"__v:"+id,category:"prompt",title:"Draft prompt",folder:"Writing",note:"",tool:"Claude Code",body:"line 1\nline 2"};
+  for(const change of [chat,link,{...link,category:"implink"},{...link,category:"vchat"},prompt]){
+    assert.equal(validAncillaryChange(change),true);
+    assert.equal(eligibleAncillaryChange(observed,change),true);
+  }
+  for(const change of [{...chat,id:"__c:old"},{...chat,id:"__v:"+id},{...chat,title:""},{...chat,url:"javascript:alert(1)"},
+    {...chat,folder:null},{...chat,star:true},{...chat,u:123},{...link,category:"login"},{...link,src:{app:"tapal"}},
+    {...link,password:"not allowed"},{...link,category:"prompt"},{...prompt,tool:"arbitrary"},{...prompt,body:"x".repeat(50001)},{...prompt,url:""}])
+    assert.equal(validAncillaryChange(change),false);
+  assert.equal(eligibleAncillaryChange({...observed,payload:{...payload,recordCreate:{chat:true,vault:false}}},link),false);
+  assert.equal(eligibleAncillaryChange({...observed,payload:{...payload,recordState:{held:0,records:[{id:chat.id,revision:1,trashed:true,starred:false}]}}},chat),false);
+  for(const readiness of [null,{chat:true},{chat:true,vault:1},{chat:true,vault:true,extra:true}])
+    assert.throws(()=>validateAncillaryRows([{...row,payload:{...payload,recordCreate:readiness}}],scope),/Ancillary projection needs review/);
+  assert(!JSON.stringify(observed).includes("New discussion"));
 });
