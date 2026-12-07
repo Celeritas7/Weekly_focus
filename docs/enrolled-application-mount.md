@@ -179,3 +179,37 @@ actual cross-app writer qualification remain prerequisites. No SQL changes,
 production enrollment, activation, new hosting or permission changes are
 made. The release switch remains false and the existing disabled production
 paths continue using their existing transports.
+
+
+## A2C — Limited mixed-board checklist editing
+
+The unqualified candidate recognizes a fourth explicit disposition,
+`mixed`, only for an enrolled, created, open board with at least one
+independent ordinary entry that passes the existing exact inventory mapping
+and mixed-completion predicate. Unknown non-project records, shared or
+occurrence markers, missing inventory and nonmatching mappings retain their
+existing hold behavior. The new `wf_rev_read_mixed` endpoint returns only
+the mapped checklist entries, bound to the verified subject, board and epoch;
+the separate full lifecycle snapshot is not used as a mixed editor.
+
+The limited candidate pane can complete or reopen eligible flat tasks using
+the existing revision-bound completion RPC, durable operation identity and
+read-before-confirmation flow. It rechecks mixed admission and the target
+projection before sending; it cannot invoke flat task editing, advanced
+checklist editing, lifecycle, Roadmap, CC or ordinary table writers. Prior
+legacy evidence and incompatible queued operations remain held for review.
+No automatic rebasing or discarding of an incompatible operation is added.
+The full board UI is held rather than populated with an incomplete snapshot.
+Offline edits in this pane are held; any already-durable operation is kept
+for subsequent verified online reconciliation. A mixed protection marker
+cannot authorize a full offline mount or legacy fallback.
+
+The actual candidate SQL is exercised against disposable PostgreSQL for
+projection scope, flat completion and preservation of co-resident records.
+The mounted browser fixture uses the isolated activation writer with a
+synthetic mixed disposition/projection to exercise the real UI route.
+This is not full mixed-board editing, deployed device or hosted acceptance.
+Metadata, focus groups, Vault, Code, Cost, shared/occurrence tasks and
+other unsupported operations still require compatible writers or explicit
+qualification. The original two UNQUALIFIED installation guards and
+production revision switch remain unchanged.
