@@ -848,7 +848,7 @@ test("private replacement references and value-free receipt markers cannot enter
   const scope={owner:OWNER,board:"weekly",epoch:EPOCH},id="__v:login";
   const observed={revision:7,payload:{recordState:{held:0,records:[{id,revision:2,trashed:false,starred:null}]}}};
   const slots=[{slot:"cred_pw",label:null,filled:true},{slot:"custom:0:value",label:"Extra",filled:true}];
-  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{id,revision:2,slots}};
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{id,revision:2,slots,custom:{add:false,remove:[],protect:[]}}};
   assert.deepEqual(validatePrivateFields([row],scope,observed,id),row.payload);
   for(const bad of [{...row,owner_id:OTHER},{...row,revision:8},{...row,payload:{...row.payload,secret:"SYNTHETIC"}},
     {...row,payload:{...row.payload,slots:[{...slots[0],value:"SYNTHETIC"}]}},
@@ -871,4 +871,47 @@ test("private replacement references and value-free receipt markers cannot enter
   assert(!validAncillaryChange({kind:"edit_record",id,field:"cred_pw",value:"SYNTHETIC"}));
   assert(!validAncillaryChange({kind:"edit_record",id,field:"custom:0:value",value:"SYNTHETIC"}));
   assert(!JSON.stringify(marker).includes("SYNTHETIC"));
+});
+
+
+test("private creation and custom management use exact template values and value-free markers",async()=>{
+  const {validPrivateMarker,validPrivateCreation,validPrivateOperationValue,validAncillaryChange,validatePrivateFields}=await import("../js/wf-revision-mount.mjs");
+  const id="__v:00000000-0000-4000-8000-000000000141";
+  const login={title:"Synthetic login",folder:"",fields:{user:"SYNTHETIC_USER",pw:"  SYNTHETIC_PASSWORD  ",url:"https://example.invalid",note:""}};
+  const key={title:"Synthetic key",folder:"",fields:{kind:"API key",val:"SYNTHETIC_KEY\nline",acct:"",exp:"",note:""}};
+  const bank={title:"Synthetic bank",folder:"",fields:{ctry:"JP",bank:"Example",bcode:"",branch:"",brcode:"",type:"",acc:"SYNTHETIC_ACCOUNT",holder:"",note:""}};
+  const multi={title:"Integration",folder:"",fields:{kind:"API / integration (multi‑field)",url:"",appid:"",akey:"SYNTHETIC_MULTI",affid:"",acct:"",exp:"",note:""}};
+  const india={title:"India bank",folder:"",fields:{ctry:"IN",holder:"",acc:"SYNTHETIC_IN",ifsc:"",branch:"",note:""}};
+  for(const [slot,value] of [["create:login",login],["create:keys",key],["create:bank",bank],["create:keys",multi],["create:bank",india]]){
+    assert(validPrivateCreation(slot,value));
+    assert(validPrivateOperationValue(slot,JSON.stringify(value)));
+    assert(validPrivateMarker({field:"private_receipt",record:id,slot}));
+    assert(!validPrivateMarker({field:"private_receipt",record:id,slot,value}));
+    assert(!validPrivateMarker({field:"private_receipt",record:"__v:old",slot}));
+  }
+  assert(!validPrivateCreation("create:card",login));
+  assert(!validPrivateCreation("create:keys",{...key,fields:{...key.fields,kind:"API / integration (multi‑field)"}}));
+  assert(!validPrivateCreation("create:bank",{...bank,fields:{...bank.fields,ctry:"IN"}}));
+  assert(!validPrivateCreation("create:login",{...login,fields:{...login.fields,x:[]}}));
+  assert(!validPrivateCreation("create:login",{...login,fields:{...login.fields,pw:1}}));
+  for(const malformed of ["{bad","null","123",'"scalar"',"[]"]){
+    assert(!validPrivateOperationValue("create:login",malformed));
+    assert(!validPrivateOperationValue("custom:add",malformed));
+  }
+  assert(!validPrivateOperationValue("create:login",JSON.stringify({...login,src:{app:"tapal"}})));
+  assert(validPrivateOperationValue("custom:add",JSON.stringify({l:"Extra",v:"SYNTHETIC",s:1})));
+  assert(validPrivateOperationValue("custom:0:remove","remove"));
+  assert(validPrivateOperationValue("custom:0:protect","protect"));
+  assert(!validPrivateOperationValue("custom:0:unprotect","unprotect"));
+  assert(!validPrivateOperationValue("custom:add",JSON.stringify({l:"Extra",v:"SYNTHETIC",s:2})));
+  assert(!validPrivateOperationValue("custom:add",JSON.stringify({l:"Extra",v:"SYNTHETIC",s:0,other:true})));
+  assert(!validAncillaryChange({kind:"create_vault",id,category:"login",...login}));
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const observed={revision:3,payload:{recordState:{records:[{id,revision:1,trashed:false,starred:null}],held:0}}};
+  const slots=[{slot:"custom:0:label",filled:true,label:"Extra"},{slot:"custom:0:value",filled:true,label:"Extra"}];
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:3,payload:{id,revision:1,slots,custom:{add:true,remove:[0],protect:[0]}}};
+  assert.deepEqual(validatePrivateFields([row],scope,observed,id),row.payload);
+  for(const custom of [{add:true,remove:[1],protect:[]},{add:true,remove:[0],protect:[1]},
+    {add:true,remove:[0,0],protect:[]},{add:1,remove:[],protect:[]},{add:true,remove:[],protect:[],value:"secret"}])
+    assert.throws(()=>validatePrivateFields([{...row,payload:{...row.payload,custom}}],scope,observed,id),/Private field references/);
 });

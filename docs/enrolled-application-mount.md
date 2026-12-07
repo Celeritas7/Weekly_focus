@@ -772,3 +772,42 @@ legacy inline migration and offline mixed editing remain separate.
 Both UNQUALIFIED guards and the disabled production release switch
 remain. No hosted SQL, permissions, enrollment, activation or additional
 expenditure is authorized.
+
+
+## A2C — New private records and custom-field management
+
+The existing one-time private writer also admits fresh Login, Keys
+and Bank records in their original templates. Login uses its existing
+four fields, Keys requires a recognized explicit type (including the
+multi-field integration shape), and Bank requires Japan or India.
+The exact selected field set is reconstructed by an independent
+record fence. The existing atomic separated-row creation and Vault
+order append are reused. No record identity is replaced. New values,
+titles, and custom labels are not persisted in local recovery markers
+or new receipts. The only durable marker is the operation and record
+identity plus a typed slot. Interrupted creation resolves or seals
+the same operation without retransmitting the value.
+
+Existing known non-card Vault templates with verified custom arrays
+can append one explicitly typed custom field, mark an existing
+non-secret field secret, or remove one confirmed field. New custom
+fields default to secret; existing secret flags cannot be downgraded.
+Malformed arrays and unknown categories hold structural changes.
+The exact transition preserves every other custom row, field and
+extension. Removal is captured by the existing history trigger, subject to its
+unchanged 30-day retention and 100-snapshot-per-record cap. No new raw
+values are stored in receipts. Existing
+history/storage behavior remains unchanged.
+
+The UI is online-only for these operations, with blank masked
+single-line private inputs, visible multiline input warnings and
+explicit confirmation. Template switching clears unsubmitted template
+fields. No new card records, payment-card value handling, existing
+country/key-type conversion, or secret declassification is introduced.
+The candidate does not introduce an encrypted credential store.
+Existing transport/log configuration, history and physical-device
+privacy remain qualification gates. Tests use synthetic values only.
+
+Both UNQUALIFIED installation guards and the disabled production
+release switch remain. No hosted SQL, enrollment, permission changes,
+activation, automatic merge or additional expenditure is authorized.
