@@ -1395,6 +1395,12 @@ BEGIN
             WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=target_item AND x.group_id<>target_id AND y.archived_at IS NULL) THEN
          RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
        END IF;
+       -- Never allow an unreviewed incoming foreign key to cascade an
+       -- association removal into another table.
+       IF EXISTS(SELECT FROM pg_constraint c WHERE c.contype='f'
+          AND c.confrelid='public.weekly_focus_group_apps'::regclass) THEN
+         RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+       END IF;
        retained:=to_jsonb(member);
        DELETE FROM public.weekly_focus_group_apps x WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=target_item AND x.group_id=target_id
          RETURNING to_jsonb(x) INTO actual;
