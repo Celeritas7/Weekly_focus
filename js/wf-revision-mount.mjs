@@ -2,7 +2,7 @@
 // Only verified existing enrollments are admitted. The caller owns the
 // Auth lifetime; this module never enrolls, changes grants or uses legacy writes.
 import {openTaskOutbox} from "./wf-revision-outbox.mjs";
-import {openRevisionCompletion,eligible,eligibleEdit,validEdit,advancedGraph,eligibleAdvanced} from "./wf-revision-completion.mjs";
+import {openRevisionCompletion,eligible,eligibleEdit,validEdit,validAdvanced,advancedGraph,eligibleAdvanced} from "./wf-revision-completion.mjs";
 import {openRevisionLifecycle,eligibleLifecycle,validLifecycleSnapshot} from "./wf-revision-lifecycle.mjs";
 import {openRevisionRoadmap,openRevisionCC} from "./wf-revision-integrations.mjs";
 import {openLegacyHandoff} from "./wf-revision-handoff.mjs";
@@ -301,28 +301,29 @@ export function validateMixedRows(rows,{owner,board,epoch}){
   });
 }
 
-// Share the existing exact flat command grammar. Only typed checklist
-// operations are permitted, never lifecycle, advanced, hub or whole-row writes.
+// Share the existing exact task command grammar. Only typed checklist
+// operations are permitted, never lifecycle, hub or whole-row writes.
 export function validMixedIntent(intent){
   return object(intent)&&Object.keys(intent).sort().join(",")==="field,sub,value"&&
     (intent.field==="done"?text(intent.sub)&&typeof intent.value==="boolean":
-      intent.field==="edit"&&validEdit(intent.sub,intent.value));
+      intent.field==="edit"?validEdit(intent.sub,intent.value):
+      intent.field==="advanced"&&validAdvanced(intent.sub,intent.value));
 }
-export function eligibleMixedIntent(row,intent){
-  return validMixedIntent(intent)&&(intent.field==="done"?
-    eligible(row,intent.sub,intent.value):eligibleEdit(row,intent.sub,intent.value));
+export function eligibleMixedIntent(row,intent,engine){
+  return validMixedIntent(intent)&&(intent.field==="done"?eligible(row,intent.sub,intent.value):
+    intent.field==="edit"?eligibleEdit(row,intent.sub,intent.value):eligibleAdvanced(row,intent.sub,intent.value,engine));
 }
-export function mixedDispatchEligible(row,base,intent){
+export function mixedDispatchEligible(row,base,intent,engine){
   // A durable operation may have committed before its reply was lost.
   // Replaying the ORIGINAL stale base is safe: SQL can return its exact
   // receipt or a conflict, not apply it as a fresh edit. In particular an
   // already-added ID or tombstone must not prevent receipt recovery.
   return object(row)&&version(row.revision)&&version(base)&&base>0&&
     base<Number.MAX_SAFE_INTEGER&&validMixedIntent(intent)&&
-    (row.revision>base||row.revision===base&&eligibleMixedIntent(row,intent));
+    (row.revision>base||row.revision===base&&eligibleMixedIntent(row,intent,engine));
 }
-export function createMixedCompletionView({client,owner,board,epoch,token,current,host,online=()=>navigator.onLine}){
-  if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||typeof current!=="function")
+export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
+  if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
     throw Error("Verified mixed-board scope required");
   let disposed=false,busy=false,error="",rows=[],operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
@@ -338,27 +339,27 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     const observed=validateMixedRows(await scopedRead(scope,"read_mixed",{p_board:board}),scope);
     guard();return observed;
   }
-  const isFlatOp=o=>object(o)&&!o.batch&&uuid(o.id)&&item(o.item)&&o.item!=="app:cost-requests"&&
+  const isChecklistOp=o=>object(o)&&!o.batch&&uuid(o.id)&&item(o.item)&&o.item!=="app:cost-requests"&&
     version(o.base)&&o.base>0&&o.base<Number.MAX_SAFE_INTEGER&&["pending","review"].includes(o.status)&&
     validMixedIntent(o.intent);
   const limited={rpc(name,args){return {async setHeader(header,value){
     guard();
     if(header!=="Authorization"||value!=="Bearer "+token||args.p_board!==board||
-       !["read_entry","complete","edit_task"].includes(name))throw Error("Unsupported mixed-board request");
+       !["read_entry","complete","edit_task","edit_advanced"].includes(name))throw Error("Unsupported mixed-board request");
     const latest=await projection(),target=latest.find(r=>r.item===args.p_item);
     guard();
     if(!target)throw Error("Checklist is no longer mapped");
     if(name!=="read_entry"){
       const intent=name==="complete"?{field:"done",sub:args.p_sub,value:args.p_done}:
-        {field:"edit",sub:args.p_sub,value:args.p_change};
-      if(args.p_epoch!==epoch||!mixedDispatchEligible(target,args.p_base,intent))
+        {field:name==="edit_advanced"?"advanced":"edit",sub:args.p_sub,value:args.p_change};
+      if(args.p_epoch!==epoch||!mixedDispatchEligible(target,args.p_base,intent,engine))
         throw Error("Mixed checklist is not eligible");
       handoff.assertClear();
     }
     const reply=await client.rpc(name,args).setHeader(header,value);
     guard();return reply;
   }};}};
-  const tasks=openRevisionCompletion({...scope,client:limited,combined:true,allowEdits:true});
+  const tasks=openRevisionCompletion({...scope,client:limited,combined:true,allowEdits:true,allowAdvanced:true,engine});
   function ready(){return inScope()&&online()&&!busy&&!error&&handoffState.clear&&!operations.length;}
   async function refreshRows(){
     const observed=await projection(),q=await queue.inspect();
@@ -381,7 +382,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       if(action){await action();guard();operations=(await queue.inspect()).operations;}
       if(handoffState.clear&&operations.length){
         const op=operations[0];
-        if(operations.length!==1||!isFlatOp(op)||!rows.some(r=>r.item===op.item))
+        if(operations.length!==1||!isChecklistOp(op)||!rows.some(r=>r.item===op.item))
           throw Error("Retained operation needs a compatible recovery view");
         if(op.status==="pending"){
           await tasks.sync(op.item);guard();await refreshRows();
@@ -396,7 +397,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(id)el.id=id;if(tag==="button")el.type="button";host.append(el);return el;
   }
   host.replaceChildren();
-  add("b","Mixed board · flat checklist editing");
+  add("b","Mixed board · checklist editing");
   const status=add("output","Verifying mixed-board access…","revision-mount-status");status.setAttribute("aria-live","polite");
   add("p","Other board records are retained and cannot be edited here.");
   const sync=add("button","Sync checklists"),review=add("button","Review retained legacy evidence"),
@@ -407,18 +408,26 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   evidence.append(summary,raw);
   const list=add("div","","mixed-completion-projects");
   function submit(row,intent){
-    if(!ready()||!eligibleMixedIntent(row,intent)||row.revision>=Number.MAX_SAFE_INTEGER)return;
+    if(!ready()||!eligibleMixedIntent(row,intent,engine)||row.revision>=Number.MAX_SAFE_INTEGER)return;
     const retained=copy(intent);
     run(async()=>{
       const latest=rows.find(x=>x.item===row.item);
       if(!handoffState.clear||operations.length||!latest||latest.revision!==row.revision||
-         !eligibleMixedIntent(latest,retained))throw Error("Checklist changed; refresh before editing");
+         !eligibleMixedIntent(latest,retained,engine))throw Error("Checklist changed; refresh before editing");
       handoff.assertClear();
       return retained.field==="done"?tasks.enqueue(row.item,row.revision,retained.sub,retained.value):
-        tasks.enqueueEdit(row.item,row.revision,retained.sub,retained.value);
+        retained.field==="edit"?tasks.enqueueEdit(row.item,row.revision,retained.sub,retained.value):
+          tasks.enqueueAdvanced(row.item,row.revision,retained.sub,retained.value);
     });
   }
-  const editIntent=(sub,value)=>({field:"edit",sub,value});
+  // Keep the existing flat transport for eligible flat edits. Nested or
+  // recurring entries use the independently validated advanced transaction.
+  const advancedIntent=(sub,value)=>({field:"advanced",sub,value});
+  function intentFor(row,sub,change){
+    if(change.kind==="done"&&eligible(row,sub,change.value))return {field:"done",sub,value:change.value};
+    if(eligibleEdit(row,sub,change))return {field:"edit",sub,value:change};
+    return advancedIntent(sub,change);
+  }
   function taskControl(parent,label,enabled,action){
     const button=document.createElement("button");button.type="button";
     button.textContent=label;button.disabled=!enabled;
@@ -431,7 +440,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     review.hidden=handoffState.clear||!handoffState.rows;
     review.disabled=busy||!online()||!!error;
     const op=operations[0],row=op&&rows.find(r=>r.item===op.item);
-    keep.hidden=!(operations.length===1&&isFlatOp(op)&&op.status==="review"&&row);
+    keep.hidden=!(operations.length===1&&isChecklistOp(op)&&op.status==="review"&&row);
     keep.disabled=busy||!online()||!!error||!handoffState.clear;
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
@@ -441,44 +450,99 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       heading.textContent=r.name;section.append(heading);
       const enabled=ready()&&r.revision<Number.MAX_SAFE_INTEGER;
       const all=Array.isArray(r.payload.subtasks)?r.payload.subtasks:[];
-      const candidates=all.filter(t=>eligible(r,t?.id,!t?.done));
-      // An empty eligible checklist may be started without inventing a base.
+      const graph=advancedGraph(r,engine,true);
+      if(!graph){
+        const note=document.createElement("p");note.textContent="Checklist structure needs review; no edits enabled.";section.append(note);list.append(section);continue;
+      }
+      const candidates=graph.order.filter(id=>graph.active.has(id)).map(id=>graph.byId.get(id));
+      const labelOf=t=>typeof t.t==="string"&&t.t?t.t:t.id;
+      const permits=(sub,change)=>enabled&&eligibleMixedIntent(r,intentFor(r,sub,change),engine);
+      const send=(sub,change)=>submit(r,intentFor(r,sub,change));
       let probe="__wf_add_probe";
-      while(all.some(t=>t?.id===probe))probe+="_";
-      taskControl(section,"Add task: "+r.name,enabled&&eligibleEdit(r,probe,{kind:"add",title:"New task"}),()=>{
+      while(graph.byId.has(probe))probe+="_";
+      taskControl(section,"Add task: "+r.name,permits(probe,{kind:"add",title:"New task"}),()=>{
         const title=prompt("New checklist task:")?.trim();
-        if(title)submit(r,editIntent(crypto.randomUUID(),{kind:"add",title}));
+        if(title)send(crypto.randomUUID(),{kind:"add",title});
       });
-      if(!candidates.length){const note=document.createElement("p");note.textContent="No supported flat checklist tasks.";section.append(note);}
-      for(const [index,t] of candidates.entries()){
-        const group=document.createElement("div");
-        group.style.margin="6px 0";
-        const label=typeof t.t==="string"&&t.t?t.t:t.id;
-        taskControl(group,(t.done?"Reopen: ":"Complete: ")+label,enabled,
-          ()=>submit(r,{field:"done",sub:t.id,value:!t.done}));
-        taskControl(group,"Rename: "+label,enabled,()=>{
+      const repeat={kind:"repeat",value:r.payload.repeatChecklist!==true};
+      taskControl(section,(repeat.value?"Enable repeat: ":"Disable repeat: ")+r.name,permits(null,repeat),()=>{
+        if(repeat.value||confirm("Disable repetition? Completed run history is retained."))send(null,repeat);
+      });
+      if(r.payload.repeatChecklist===true){
+        const weekly={kind:"weeklySchedule",value:r.payload.nextWeeklyRun==null};
+        taskControl(section,(weekly.value?"Enable weekly schedule: ":"Disable weekly schedule: ")+r.name,permits(null,weekly),()=>send(null,weekly));
+        taskControl(section,"Start next run: "+r.name,permits(null,{kind:"nextRun"}),()=>{
+          if(confirm("Archive this completed run and reopen its active tasks?"))send(null,{kind:"nextRun"});
+        });
+        if(r.payload.nextWeeklyRun!=null){
+          const schedule=document.createElement("p");
+          schedule.textContent="Next scheduled run (JST): "+new Date(r.payload.nextWeeklyRun).toLocaleString("en-GB",{timeZone:"Asia/Tokyo"});
+          section.append(schedule);
+          taskControl(section,"Run due weekly checklist: "+r.name,permits(null,{kind:"scheduledRun"}),()=>{
+            if(confirm("Archive the completed run and start the due weekly checklist?"))send(null,{kind:"scheduledRun"});
+          });
+        }
+      }
+      const runs=document.createElement("p");runs.textContent="Completed runs retained: "+(r.payload.checklistRuns?.length||0);section.append(runs);
+      if(!candidates.length){const note=document.createElement("p");note.textContent="No supported active checklist tasks.";section.append(note);}
+      const depths=new Map();
+      for(const id of graph.order){
+        const node=graph.byId.get(id);depths.set(id,node.parentId==null?0:(depths.get(String(node.parentId))||0)+1);
+      }
+      for(const t of candidates){
+        const group=document.createElement("div");group.dataset.taskId=t.id;
+        group.style.margin="6px 0";group.style.paddingInlineStart=Math.min(depths.get(t.id)||0,5)*12+"px";
+        const label=labelOf(t);
+        const done={kind:"done",value:!t.done};
+        const completion=taskControl(group,(t.done?"Reopen: ":"Complete: ")+label,permits(t.id,done),()=>send(t.id,done));
+        if(done.value&&!eligibleAdvanced(r,t.id,done,engine))completion.title="Finish nested subtasks first.";
+        taskControl(group,"Rename: "+label,permits(t.id,{kind:"edit",fields:{t:"Task"}}),()=>{
           const title=prompt("Rename checklist task:",label)?.trim();
-          if(title&&title!==label)submit(r,editIntent(t.id,{kind:"edit",fields:{t:title}}));
+          if(title&&title!==label)send(t.id,{kind:"edit",fields:{t:title}});
         });
         const park={kind:t.lat===true?"unpark":"park"};
-        taskControl(group,(t.lat===true?"Return: ":"Park: ")+label,enabled&&eligibleEdit(r,t.id,park),
-          ()=>submit(r,editIntent(t.id,park)));
-        // Swap visible neighbors in the complete ID order. Hidden tombstones
-        // keep their slots and all IDs remain present in the reorder command.
+        taskControl(group,(t.lat===true?"Return: ":"Park: ")+label,permits(t.id,park),()=>send(t.id,park));
+        taskControl(group,"Add subtask: "+label,permits(probe,{kind:"addChild",parentId:t.id,title:"New subtask"}),()=>{
+          const title=prompt("New subtask of "+label+":")?.trim();
+          if(title)send(crypto.randomUUID(),{kind:"addChild",parentId:t.id,title});
+        });
+        const parents=[null,...candidates.map(n=>n.id)].filter(parentId=>
+          parentId!==(t.parentId??null)&&eligibleAdvanced(r,t.id,{kind:"reparent",parentId},engine));
+        if(parents.length){
+          const select=document.createElement("select");select.setAttribute("aria-label","New parent for "+label);
+          for(const parentId of parents){
+            const option=document.createElement("option");option.value=parentId??"";
+            option.textContent=parentId===null?"Top level":labelOf(graph.byId.get(parentId));
+            select.append(option);
+          }
+          select.disabled=!enabled;group.append(select);
+          taskControl(group,"Move under: "+label,enabled,()=>send(t.id,{kind:"reparent",parentId:select.value||null}));
+        }
+        // Swap visible siblings only in the complete original ID order.
+        // Hidden tombstones and descendants remain represented exactly once.
+        const siblings=candidates.filter(n=>(n.parentId??null)===(t.parentId??null));
+        const index=siblings.findIndex(n=>n.id===t.id);
         for(const [offset,direction] of [[-1,"up"],[1,"down"]]){
-          const neighbor=candidates[index+offset];
+          const neighbor=siblings[index+offset];
           if(!neighbor)continue;
           const ids=all.map(node=>node.id),a=ids.indexOf(t.id),b=ids.indexOf(neighbor.id);
           [ids[a],ids[b]]=[ids[b],ids[a]];
           const change={kind:"reorder",ids};
-          taskControl(group,"Move "+direction+": "+label,enabled&&eligibleEdit(r,null,change),
-            ()=>submit(r,editIntent(null,change)));
+          taskControl(group,"Move "+direction+": "+label,permits(null,change),()=>send(null,change));
         }
-        taskControl(group,"Remove: "+label,enabled&&eligibleEdit(r,t.id,{kind:"remove"}),()=>{
-          if(confirm("Remove this checklist task? Its original record will be retained."))
-            submit(r,editIntent(t.id,{kind:"remove"}));
+        taskControl(group,"Archive: "+label,permits(t.id,{kind:"archive"}),()=>{
+          if(confirm("Archive this task and hide its descendants? All records are retained."))send(t.id,{kind:"archive"});
+        });
+        // Do not tombstone a branch wrapper from the limited pane.
+        taskControl(group,"Remove: "+label,!graph.children.get(t.id).length&&permits(t.id,{kind:"remove"}),()=>{
+          if(confirm("Remove this checklist task? Its original record will be retained."))send(t.id,{kind:"remove"});
         });
         section.append(group);
+      }
+      for(const id of graph.order){
+        const t=graph.byId.get(id),change={kind:"restore"};
+        if(!t.archived||t.del||!eligibleAdvanced(r,id,change,engine))continue;
+        taskControl(section,"Restore: "+labelOf(t),permits(id,change),()=>send(id,change));
       }
       list.append(section);
     }
@@ -498,7 +562,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     const id=operations[0].id;
     run(async()=>{
       const op=operations.find(o=>o.id===id),row=op&&rows.find(r=>r.item===op.item);
-      if(!handoffState.clear||!isFlatOp(op)||op.status!=="review"||!row)throw Error("Review changed");
+      if(!handoffState.clear||!isChecklistOp(op)||op.status!=="review"||!row)throw Error("Review changed");
       await tasks.review(id,row.revision,false);
     });
   }};
