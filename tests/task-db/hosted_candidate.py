@@ -133,9 +133,18 @@ def check_hosted_candidate(admin,connect,pwd):
     admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,note,hue,ord,focus) values(%s,'unsupported','g','Original group','Retain note',90,2,true),(%s,'unsupported','g2','Other group','Keep other',30,4,false)",(FIRST,FIRST))
     admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,ord,archived_at) values(%s,'unsupported','g3','Archived group',7,now())",(FIRST,))
     admin.execute("insert into public.weekly_focus_group_apps(user_id,board_id,item_key,group_id) values(%s,'unsupported',%s,'g'),(%s,'unsupported',%s,'g2'),(%s,'unsupported',%s,'g2'),(%s,'unsupported',%s,'g3')",(FIRST,ITEM,FIRST,ITEM,FIRST,OTHER,FIRST,OTHER))
-    for key in ("__timeline","__inbox","__v:one","__c:one","__week_review:2026-12-07"):
+    for key in ("__v:one","__c:one","__week_review:2026-12-07"):
         admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported',%s,%s::jsonb)",
                       (FIRST,key,json.dumps({"retain":key})))
+    timeline_note={"id":"note-old","t":"SYNTHETIC_TIMELINE_TEXT","ts":"2026-12-01T10:00","done":False,"loc":"Home","extension":{"keep":True}}
+    inbox_note={"id":"inbox-old","t":"SYNTHETIC_INBOX_TEXT","day":"","loc":"","extension":{"keep":True}}
+    inbox_sibling={"id":"inbox-sibling","t":"Retained sibling"}
+    initial_timeline={"notes":[timeline_note],"u":18,"extension":{"retain":True}}
+    initial_inbox={"items":[inbox_note,inbox_sibling],"u":19,"extension":{"retain":True}}
+    for key,value in (("__timeline",initial_timeline),("__inbox",initial_inbox)):
+        admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported',%s,%s::jsonb)",(FIRST,key,json.dumps(value)))
+    initial_special={"timeline":{"revision":1,"items":[{"id":"note-old","done":False}]},
+                     "inbox":{"revision":1,"items":[{"id":"inbox-old"},{"id":"inbox-sibling"}]}}
     vault_trash={"r":{"id":"restore","cat":"note","f":{"t":"Vault recovery","body":"SYNTHETIC_VAULT_PRIVATE","x":[{"l":"extra","v":"SYNTHETIC_EXTRA","s":1}]},"src":{"app":"tapal","id":"source"},"extension":{"keep":True}},"del":14,"u":15,"extension":{"retain":True}}
     chat_trash={"r":{"id":"restore","t":"Chat recovery","url":"https://example.invalid/private-chat","fold":"Keep","u":10,"extension":{"keep":True}},"del":True,"u":15}
     chat_star={"r":{"id":"star","t":"Chat favourite","url":"https://example.invalid/private-star","star":False,"u":11,"fold":"Keep","extension":{"keep":True}},"u":16}
@@ -289,7 +298,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==16
+    assert len(endpoints)==17
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -525,7 +534,7 @@ def check_hosted_candidate(admin,connect,pwd):
                                   (board,epoch,UUID(int=n),base,json.dumps(change))).fetchone()
             before_names={"goals":[{"id":"go_first","name":"Original goal"},{"id":"go_second","name":"Other goal"}],
                           "groups":[{"id":"g","name":"Original group"},{"id":"g2","name":"Other group"},{"id":"g3","name":"Archived group"}],
-                          "liveGroups":["g","g2"],"archiveReady":["g"],"restoreReady":["g3"],"recordState":initial_record_state,
+                          "liveGroups":["g","g2"],"archiveReady":["g"],"restoreReady":["g3"],"recordState":initial_record_state,"specialState":initial_special,
                           "leads":{"go_first":ITEM},"goalDetails":[
                             {"id":"go_first","links":[{"id":"keep-link","url":"https://example.invalid/goal","title":"https://example.invalid/goal","kind":"web","off":False,"linked":False}]},
                             {"id":"go_second","links":[]}],"assignments":[
@@ -713,6 +722,62 @@ def check_hosted_candidate(admin,connect,pwd):
             assert ancillary()[3]==39 and ancillary()[4]["recordState"]==final_record_state
             assert labels()[3]==39
             print("PASS A2C Vault/Chats: retained tombstone recovery, exact star changes, no content projection, inline duplicate and malformed row holds")
+            # Timeline and Inbox preserve the original documents. A transfer
+            # removes one source and appends one destination in the same SQL
+            # transaction, with its original identity/content in the receipt.
+            assert ancillary()[4]["specialState"]==initial_special
+            assert "SYNTHETIC_TIMELINE_TEXT" not in json.dumps(ancillary()[4])
+            assert "SYNTHETIC_INBOX_TEXT" not in json.dumps(ancillary()[4])
+            def special_details(board="unsupported"):
+                return db.execute("select * from public.wf_rev_read_special_details(%s)",(board,)).fetchone()
+            assert special_details()==(UUID(FIRST),"unsupported",EPOCH,39,{
+                "timeline":[{"id":"note-old","text":timeline_note["t"],"ts":timeline_note["ts"],"loc":"Home","done":False}],
+                "inbox":[{"id":"inbox-old","text":inbox_note["t"],"day":"","loc":""},
+                         {"id":"inbox-sibling","text":inbox_sibling["t"],"day":"","loc":""}]})
+            assert special_details("legacy") is None
+            assert special_details("mixed-due")[4]=={"timeline":None,"inbox":None}
+            denied(db,"select * from wf_revision_private.read_special_details('unsupported')")
+            denied(db,"update public.weekly_focus_entries set payload='{}' where board_id='unsupported' and item_key='__timeline'")
+            blocked_move={"kind":"move_inbox_to_timeline","id":"inbox-old"}
+            assert rename_meta(170,2,blocked_move,board="mixed-due")==("blocked",2)
+            assert rename_meta(171,39,{"kind":"set_inbox_day","id":"inbox-old","day":"2026-02-30"})==("refused",None)
+            assert rename_meta(172,39,{"kind":"set_inbox_loc","id":"inbox-old","loc":"Place","items":[]})==("refused",None)
+            assert rename_meta(173,39,{"kind":"set_timeline_done","id":"missing","on":True})==("blocked",39)
+            before_special=db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key not in ('__timeline','__inbox') order by item_key").fetchall()
+            tl_id="00000000-0000-4000-8000-000000000174"
+            ib_id="00000000-0000-4000-8000-000000000175"
+            add_note={"kind":"append_timeline","id":tl_id,"text":"New timeline note"}
+            add_inbox={"kind":"append_inbox","id":ib_id,"text":"New inbox item"}
+            assert rename_meta(174,39,add_note)==("applied",40)
+            assert rename_meta(174,39,add_note)==("replayed",40)
+            assert rename_meta(175,40,add_inbox)==("applied",41)
+            assert rename_meta(176,41,{"kind":"set_timeline_done","id":"note-old","on":True})==("applied",42)
+            assert rename_meta(177,42,{"kind":"set_timeline_done","id":"note-old","on":False})==("applied",43)
+            assert rename_meta(178,43,{"kind":"set_inbox_day","id":"inbox-old","day":"2026-12-09"})==("applied",44)
+            assert rename_meta(179,44,{"kind":"set_inbox_loc","id":"inbox-old","loc":"Office"})==("applied",45)
+            assert rename_meta(180,44,blocked_move)==("conflict",45)
+            move={"kind":"move_inbox_to_timeline","id":"inbox-old"}
+            assert rename_meta(181,45,move)==("applied",46)
+            assert rename_meta(181,45,move)==("replayed",46)
+            assert rename_meta(182,46,move)==("blocked",46)
+            tl_rev,tl=saved_record("__timeline")
+            ib_rev,ib=saved_record("__inbox")
+            moved_id=str(UUID(int=181))
+            assert tl_rev==5 and ib_rev==5
+            assert tl["notes"][0]==timeline_note
+            assert tl["notes"][1]["id"]==tl_id and tl["notes"][1]["t"]==add_note["text"]
+            assert tl["notes"][1]["done"] is False and tl["notes"][1]["loc"]==""
+            assert tl["notes"][2]=={"id":moved_id,"t":inbox_note["t"],"ts":"2026-12-09","done":False,"loc":"Office"}
+            assert ib["items"]==[inbox_sibling,{"id":ib_id,"t":add_inbox["text"]}]
+            assert tl["extension"]==initial_timeline["extension"] and ib["extension"]==initial_inbox["extension"]
+            assert tl["u"]>initial_timeline["u"] and ib["u"]>initial_inbox["u"]
+            assert ancillary()[4]["specialState"]=={
+                "timeline":{"revision":5,"items":[{"id":"note-old","done":False},{"id":tl_id,"done":False},{"id":moved_id,"done":False}]},
+                "inbox":{"revision":5,"items":[{"id":"inbox-sibling"},{"id":ib_id}]}}
+            assert special_details()[3]==46
+            assert db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key not in ('__timeline','__inbox') order by item_key").fetchall()==before_special
+            print("PASS A2C Timeline/Inbox exact appends, status/day/place changes and atomic transfer: sibling rows and original source retained, replay idempotent")
+
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
             denied(db,"delete from public.weekly_focus_inventory where board_id=%s",(BOARD,))
@@ -737,6 +802,9 @@ def check_hosted_candidate(admin,connect,pwd):
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
+            assert not db.execute("select * from public.wf_rev_read_special_details('unsupported')").fetchall()
+            assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,46,%s::jsonb)",
+                (EPOCH,UUID(int=183),json.dumps({"kind":"move_inbox_to_timeline","id":"inbox-sibling"}))).fetchone()==("refused",None)
             assert not db.execute("select * from public.wf_rev_read_record_labels('unsupported')").fetchall()
             assert db.execute("select * from public.wf_rev_change_ancillary('unsupported',%s,%s,39,%s::jsonb)",
                               (EPOCH,UUID(int=165),json.dumps({"kind":"restore_record","id":"__v:restore"}))).fetchone()==("refused",None)
@@ -763,7 +831,9 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(44,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(51,)
+    assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=181),)).fetchone()==(
+      {"key":"__inbox","record":{**inbox_note,"day":"2026-12-09","loc":"Office"},"destination":str(UUID(int=181))},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=160),)).fetchone()==({"id":"__v:restore","del":14,"u":15},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=163),)).fetchone()==({"id":"__c:star","star":False,"u":16},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=124),)).fetchone()==({"item":OTHER,"goals":[goal_id]},)
