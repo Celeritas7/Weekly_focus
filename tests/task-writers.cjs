@@ -141,3 +141,42 @@ test("scope route holds retained prior-epoch queues, failed requests and late Au
   const enrolled=accessFixture({reply:async()=>disposition("revision")});
   assert.equal((await resolveBoardAccess(enrolled.context,()=>true,broken)).mode,"held");
 });
+
+
+test("ordinary offline drafts require matching saved admission and cache, never authorize transport",async()=>{
+  const {resolveBoardAccess,rememberOrdinaryDraft,canOpenOrdinaryDraft}=await import("../js/wf-revision-mount.mjs");
+  const cacheKey="wf_cache:"+OWNER+":weekly",hint="wf_ordinary_draft_v1:"+JSON.stringify([OWNER,"weekly"]);
+  const outbox="wf_outbox:"+OWNER+":weekly",held="wf_held:"+OWNER+":weekly";
+  const cache=JSON.stringify({v:1,inv:{apps:[],study:[],office:[]},entries:{},meta:{},t:[]});
+  const storage=scopeStorage([[cacheKey,cache],[outbox,'{"entry:app:one":{"saved":true}}']]);
+  const {context,calls}=accessFixture({reply:async()=>disposition("legacy")});
+  assert.equal(canOpenOrdinaryDraft(context,storage),false);
+  const access=await resolveBoardAccess(context,()=>true,storage);
+  assert.equal(rememberOrdinaryDraft(context,access,storage,()=>false),false);
+  assert.equal(rememberOrdinaryDraft(context,{...access,board_id:"other"},storage,()=>true),false);
+  assert.equal(storage.getItem(hint),null);
+  assert.equal(rememberOrdinaryDraft(context,access,storage,()=>true),true);
+  assert.equal(canOpenOrdinaryDraft(context,storage),true);
+  assert.equal(canOpenOrdinaryDraft({...context,owner:OTHER},storage),false);
+  assert.equal(canOpenOrdinaryDraft({...context,board:"other"},storage),false);
+  assert.equal(canOpenOrdinaryDraft({...context,current:()=>false},storage),false);
+  assert.equal((await resolveBoardAccess(context,()=>false,storage)).reason,"offline");
+  assert.equal(calls.length,1);
+  for(const [k,value] of [[cacheKey,"invalid"],[outbox,"invalid"],[held,"[]"],[hint,'{"owner":"wrong","board":"weekly","protocol":1}']]){
+    const copy=scopeStorage(storage.values);copy.setItem(k,value);
+    assert.equal(canOpenOrdinaryDraft(context,copy),false);
+    assert.equal(copy.getItem(k),value);
+  }
+  for(const prefix of ["wf_revision_protection_v1:","wf_revision_binding_v1:","wf_revision_outbox_v1:","wf_revision_outbox_v2:","wf_revision_handoff_v1:"]){
+    const key=prefix+JSON.stringify(prefix.endsWith("v2:")||prefix.includes("handoff")?[OWNER,"weekly",EPOCH]:[OWNER,"weekly"]);
+    const copy=scopeStorage(storage.values);copy.setItem(key,"retained evidence");
+    assert.equal(canOpenOrdinaryDraft(context,copy),false);
+    assert.equal(copy.getItem(key),"retained evidence");
+  }
+  const refused=accessFixture({reply:async()=>disposition("held",null)});
+  assert.equal((await resolveBoardAccess(refused.context,()=>true,storage)).reason,"server-held");
+  assert.equal(canOpenOrdinaryDraft(context,storage),false);
+  assert.equal(storage.getItem(cacheKey),cache);
+  assert.equal(storage.getItem(outbox),'{"entry:app:one":{"saved":true}}');
+  assert.equal(storage.getItem(hint),JSON.stringify({owner:OWNER,board:"weekly",protocol:1}));
+});
