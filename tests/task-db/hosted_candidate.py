@@ -2032,13 +2032,43 @@ def check_goal_chat_attachments(admin,connect):
         assert not fence(original,just_first,name=other)
         duplicate=json.loads(json.dumps(expected));duplicate["meta"]["goals"][0]["links"].append({**just_first["meta"]["goals"][0]["links"][-1],"id":"gl_"+str(UUID(int=6144))})
         assert not fence(expected,duplicate)
-        # Exercise the actual protected table trigger as the isolated writer.
+        # Exercise the actual protected table trigger as the isolated writer,
+        # while preserving the real authenticator/authenticated request scope.
+        # Direct SET ROLE from fixture_admin makes subject() NULL and would
+        # update zero rows under RLS without ever reaching the row fence.
         forged=json.loads(json.dumps(expected));forged["meta"]["goals"][0]["links"].append({"id":"gl_"+str(UUID(int=6145)),"kind":"web","t":"Forged","url":"https://example.invalid/forged","cid":"foreign"})
-        with admin.transaction():
-            admin.execute("set local role wf_revision_writer")
-            admin.execute("select set_config('request.jwt.claims',%s,true)",(json.dumps(dict(sub=FIRST,role="authenticated",is_anonymous=False)),))
-            denied(admin,"update public.weekly_focus_entries set payload=%s::jsonb where user_id=%s and board_id=%s and item_key='__board'",
-                   (json.dumps(forged),FIRST,board))
+        protected_before=admin.execute("select to_jsonb(e) from public.weekly_focus_entries e where user_id=%s and board_id=%s and item_key='__board'",(FIRST,board)).fetchone()
+        admin.execute("""
+          CREATE FUNCTION public.fixture_goal_attachment_forge(p_board text,p_payload jsonb)
+          RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+          DECLARE actor uuid:=wf_revision_private.subject(); visible integer; changed integer;
+          BEGIN
+            SELECT count(*) INTO visible FROM public.weekly_focus_entries e
+              WHERE e.user_id=actor AND e.board_id=p_board AND e.item_key='__board';
+            IF actor IS NULL OR visible<>1 THEN
+              RAISE EXCEPTION 'Fixture did not reach the protected board row';
+            END IF;
+            UPDATE public.weekly_focus_entries SET payload=p_payload
+              WHERE user_id=actor AND board_id=p_board AND item_key='__board';
+            GET DIAGNOSTICS changed=ROW_COUNT;
+            RETURN changed;
+          END $$;
+          REVOKE ALL ON FUNCTION public.fixture_goal_attachment_forge(text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+          ALTER FUNCTION public.fixture_goal_attachment_forge(text,jsonb) OWNER TO wf_revision_writer;
+          GRANT EXECUTE ON FUNCTION public.fixture_goal_attachment_forge(text,jsonb) TO authenticated;
+        """)
+        try:
+            with auth_request(db):
+                try:
+                    with db.transaction():
+                        db.execute("select public.fixture_goal_attachment_forge(%s,%s::jsonb)",(board,json.dumps(forged)))
+                except InsufficientPrivilege as exc:
+                    assert "Goal identity, order and other fields must remain unchanged" in str(exc),str(exc)
+                else:
+                    raise AssertionError("Forged source attachment bypassed the protected board fence")
+        finally:
+            admin.execute("drop function public.fixture_goal_attachment_forge(text,jsonb)")
+        assert admin.execute("select to_jsonb(e) from public.weekly_focus_entries e where user_id=%s and board_id=%s and item_key='__board'",(FIRST,board)).fetchone()==protected_before
         with auth_request(db):
             # A newer source cannot be substituted into a retained selection.
             edit={"kind":"edit_record","id":"__c:web","field":"url","value":"https://example.invalid/changed-source"}

@@ -1781,6 +1781,9 @@ def check_mounted_revision(connect,browser):
         open_chat_attachment()
         desktop.set_offline(True)
         expect(metadata.get_by_label("Saved Chat for Browser goal",exact=True)).to_have_count(0)
+        # Offline repaint closes details after clearing the picker. Open
+        # the summary explicitly to inspect the visible disabled action.
+        goal_detail()
         expect(metadata.get_by_role("button",name="Attach saved Chat: Browser goal",exact=True)).to_be_disabled()
         assert "SYNTHETIC Chat label" not in pc.evaluate("JSON.stringify(localStorage)")
         desktop.set_offline(False)
