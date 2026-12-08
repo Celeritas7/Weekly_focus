@@ -2914,7 +2914,8 @@ CREATE FUNCTION wf_revision_private.extra_coords_ok(v jsonb)
 RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 BEGIN
  IF v='null'::jsonb THEN RETURN true; END IF;
- IF jsonb_typeof(v) IS DISTINCT FROM 'array' OR jsonb_array_length(v)<>2 THEN RETURN false; END IF;
+ IF jsonb_typeof(v) IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+ IF jsonb_array_length(v)<>2 THEN RETURN false; END IF;
  IF jsonb_typeof(v->0) IS DISTINCT FROM 'number' OR jsonb_typeof(v->1) IS DISTINCT FROM 'number' THEN RETURN false; END IF;
  RETURN (v->>0)::numeric BETWEEN -90 AND 90 AND (v->>1)::numeric BETWEEN -180 AND 180;
 END $$;
@@ -3458,11 +3459,11 @@ BEGIN
    changed:=wf_revision_private.extra_apply(e.payload,p_change);
    IF changed IS NULL OR NOT wf_revision_private.extra_change_ok(e.payload,changed)
       THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
-   SELECT x INTO retained FROM jsonb_array_elements(wf_revision_private.extra_rows(e.payload,p_change->>'section')) x WHERE x->>'id'=target_id;
+   SELECT x,(ord-1)::int INTO retained,pos FROM jsonb_array_elements(wf_revision_private.extra_rows(e.payload,p_change->>'section')) WITH ORDINALITY q(x,ord) WHERE x->>'id'=target_id;
    -- Preserve exact prior selected definition (including extensions), but
    -- do not copy any other section or routine/place state into the receipt.
    retained:=jsonb_build_object('section',p_change->>'section','id',target_id,'previous',retained,
-      'previousPresent',(retained IS NOT NULL),'sectionPresent',(e.payload#>ARRAY['meta',p_change->>'section'] IS NOT NULL));
+      'previousPresent',(retained IS NOT NULL),'position',pos,'sectionPresent',(e.payload#>ARRAY['meta',p_change->>'section'] IS NOT NULL));
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
       WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Board definition change not confirmed'; END IF;

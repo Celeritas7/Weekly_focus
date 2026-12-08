@@ -23,7 +23,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({readTapal(context){return readTapalRows(client,context);},rpc(name,args){
@@ -490,9 +490,68 @@ const specialTextOk=v=>typeof v==="string"&&v===v.trim()&&Array.from(v).length>0
 const specialLocOk=v=>typeof v==="string"&&v===v.trim()&&Array.from(v).length<=120&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
 const linkTitleOk=v=>typeof v==="string"&&v===v.trim()&&Array.from(v).length>0&&Array.from(v).length<=120&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
 const goalLinkKinds=["add_goal_link","set_link_off","edit_goal_link","remove_goal_link"];
+const extraKinds=["create_board_extra","edit_board_extra","remove_board_link","append_routine_link","edit_routine_link","remove_routine_link","append_place_item","edit_place_item"];
+const extraSections=["links","routines","places"];
+const extraString=(v,n,empty=false)=>typeof v==="string"&&v===v.trim()&&(empty||v.length>0)&&Array.from(v).length<=n&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
+const extraId=v=>extraString(v,256);
+const extraUrl=(v,local=false)=>extraString(v,2048)&&(safeGoalUrl(v)||local&&(/^[A-Za-z]:\\/.test(v)||v.startsWith("\\\\")&&v.length>2));
+const extraDays=v=>Array.isArray(v)&&v.length<=7&&new Set(v).size===v.length&&v.every(x=>Number.isInteger(x)&&x>=0&&x<=6);
+const extraCoords=v=>v===null||Array.isArray(v)&&v.length===2&&v.every(Number.isFinite)&&Math.abs(v[0])<=90&&Math.abs(v[1])<=180;
+const extraAsk=v=>v===null||object(v)&&Object.keys(v).sort().join(",")==="d,t"&&Number.isInteger(v.d)&&v.d>=0&&v.d<=6&&typeof v.t==="string"&&/^([01]\d|2[0-3]):[0-5]\d$/.test(v.t);
+const extraFieldOk=(s,f,v)=>s==="links"?(f==="t"?extraString(v,120):f==="url"&&extraUrl(v,true)):
+  s==="routines"?(f==="name"?extraString(v,80):f==="cat"?extraString(v,80,true):f==="days"?extraDays(v):f==="mode"&&["personal","office"].includes(v)):
+    s==="places"&&(f==="coords"?extraCoords(v):f==="ask"&&extraAsk(v));
+const extraNewOk=(s,v)=>object(v)&&uuid(v.id)&&(s==="links"?Object.keys(v).sort().join(",")==="id,t,url"&&extraFieldOk(s,"t",v.t)&&extraFieldOk(s,"url",v.url):
+  s==="routines"?Object.keys(v).sort().join(",")==="cat,days,id,links,mode,name"&&
+    ["cat","days","mode","name"].every(f=>extraFieldOk(s,f,v[f]))&&Array.isArray(v.links)&&v.links.length===0:
+  s==="places"&&Object.keys(v).sort().join(",")==="id,items,name"&&extraString(v.name,80)&&Array.isArray(v.items)&&v.items.length===0);
+export function validBoardExtraChange(c){
+  if(!object(c)||!extraKinds.includes(c.kind)||!extraSections.includes(c.section)||!extraId(c.id))return false;
+  const keys=Object.keys(c).sort().join(","),s=c.section,v=c.value;
+  switch(c.kind){
+    case "create_board_extra":return keys==="id,kind,section,value"&&extraNewOk(s,v)&&v.id===c.id;
+    case "edit_board_extra":return keys==="field,id,kind,section,value"&&extraFieldOk(s,c.field,v);
+    case "remove_board_link":return s==="links"&&keys==="id,kind,section";
+    case "append_routine_link":case "edit_routine_link":case "remove_routine_link":{
+      if(s!=="routines")return false;
+      if(c.kind!=="append_routine_link"&&(!version(c.position)||c.position>99999))return false;
+      if(c.kind==="remove_routine_link")return keys==="id,kind,position,section";
+      return keys===(c.kind==="append_routine_link"?"id,kind,section,value":"id,kind,position,section,value")&&
+        object(v)&&Object.keys(v).sort().join(",")==="label,url"&&extraString(v.label,120)&&extraUrl(v.url);
+    }
+    case "append_place_item":case "edit_place_item":
+      return s==="places"&&keys==="id,kind,section,value"&&object(v)&&Object.keys(v).sort().join(",")==="id,t"&&
+        extraId(v.id)&&(c.kind!=="append_place_item"||uuid(v.id))&&extraString(v.t,4000);
+    default:return false;
+  }
+}
+export function validateBoardExtras(rows,{owner,board,epoch},observed){
+  const row=Array.isArray(rows)&&rows.length===1?rows[0]:null,p=row?.payload;
+  const fail=()=>{throw Error("Board definitions need review");};
+  if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||row.revision!==observed?.revision||
+    !object(p)||Object.keys(p).sort().join(",")!=="links,places,routines")fail();
+  for(const s of extraSections){
+    const a=p[s];if(a===null)continue;
+    if(!Array.isArray(a)||a.some(x=>!object(x)||!extraId(x.id))||new Set(a.map(x=>x.id)).size!==a.length)fail();
+    for(const x of a){
+      const keys=Object.keys(x).sort().join(",");
+      if(s==="links"){
+        if(keys!=="id,t,url"||!extraString(x.t,4096,true)||!extraString(x.url,4096))fail();
+      }else if(s==="routines"){
+        if(keys!=="cat,days,id,links,mode,name"||!extraString(x.name,4096)||!extraString(x.cat,4096,true)||
+          !extraDays(x.days)||!["personal","office"].includes(x.mode)||!Array.isArray(x.links)||
+          x.links.some(l=>!object(l)||Object.keys(l).sort().join(",")!=="label,url"||!extraString(l.label,4096,true)||!extraString(l.url,4096)))fail();
+      }else if(keys!=="ask,coords,id,items,name"||!extraString(x.name,4096)||!extraCoords(x.coords)||!extraAsk(x.ask)||
+        !Array.isArray(x.items)||x.items.some(i=>!object(i)||Object.keys(i).sort().join(",")!=="id,t"||!extraId(i.id)||!extraString(i.t,4096))||
+        new Set(x.items.map(i=>i.id)).size!==x.items.length)fail();
+    }
+  }
+  return copy(p);
+}
 export function validAncillaryChange(change){
   if(!object(change)||!text(change.id))return false;
   const keys=Object.keys(change).sort().join(",");
+  if(extraKinds.includes(change.kind))return validBoardExtraChange(change);
   if(specialKinds.includes(change.kind)){
     if(!specialId(change.id))return false;
     switch(change.kind){
@@ -702,6 +761,9 @@ export function validateAncillaryRows(rows,{owner,board,epoch}){
 export function eligibleAncillaryChange(row,change){
   if(!validAncillaryChange(change)||!row||row.revision>=Number.MAX_SAFE_INTEGER)return false;
   const p=row.payload;
+  // Definition details are deliberately not durable. The typed writer
+  // rechecks exact section/identity/field under the original revision.
+  if(extraKinds.includes(change.kind))return object(p);
   if(specialKinds.includes(change.kind)){
     const list=p?.specialState?.[timelineKind(change.kind)?"timeline":"inbox"];
     if(!list||list.revision>=Number.MAX_SAFE_INTEGER)return false;
@@ -776,7 +838,7 @@ export function eligibleAncillaryChange(row,change){
 export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
     throw Error("Verified mixed-board scope required");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -813,6 +875,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(recordLayout&&recordLayout.revision!==observed.revision)recordLayout=null;
     if(privateEditor&&privateEditor.revision!==observed.revision)privateEditor=null;
     if(specialDetails&&specialDetails.revision!==observed.revision)specialDetails=null;
+    if(boardExtras&&boardExtras.revision!==observed.revision)boardExtras=null;
     ancillary=observed;return observed;
   }
   const isAncillaryOp=o=>object(o)&&!o.batch&&o.item===ANCILLARY&&uuid(o.id)&&
@@ -902,7 +965,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
@@ -940,6 +1003,101 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   const metadata=add("div","","mixed-ancillary");
   const recordsPanel=add("div","","mixed-records");
   const specialPanel=add("div","","mixed-special");
+  const extraPanel=add("div","","mixed-board-extras");
+  function paintBoardExtras(){
+    const title=document.createElement("strong");title.textContent="Personal links, routines and places";extraPanel.append(title);
+    taskControl(extraPanel,"Load board definitions",ready(),revealExtras);
+    if(!boardExtras||boardExtras.revision!==ancillary.revision)return;
+    const observed=ancillary;
+    const note=document.createElement("p");note.textContent="Definitions only. Existing streaks, checkmarks, planned visits and location history are unchanged.";extraPanel.append(note);
+    taskControl(extraPanel,"Hide board definitions",ready(),()=>{boardExtras=null;paint();});
+    function field(box,label,value){
+      const l=document.createElement("label"),i=document.createElement("input");
+      l.textContent=label+" ";i.setAttribute("aria-label",label);i.setAttribute("autocomplete","off");i.value=value;l.append(i);box.append(l);return i;
+    }
+    function form(parent,label,build,make){
+      const box=document.createElement("div");parent.append(box);
+      const args=build(box),message=document.createElement("p");message.setAttribute("role","status");box.append(message);
+      taskControl(box,label,ready(),()=>{
+        let change;
+        try{change=make(args);}catch{message.textContent="Check the field format.";return;}
+        if(!validAncillaryChange(change)){message.textContent="Invalid input; the original definition has not changed.";return;}
+        retainNewRecord(observed,change,message);
+      });
+    }
+    const parseDays=v=>{const t=v.trim();if(!t)return [];if(!/^[0-6](?:\s*,\s*[0-6])*$/.test(t))throw Error("Days");return t.split(",").map(x=>Number(x.trim())).sort((a,b)=>a-b);};
+    const parseCoords=v=>{const t=v.trim();if(!t)return null;const m=/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/.exec(t);if(!m)throw Error("Coords");return [Number(m[1]),Number(m[2])];};
+    const parseAsk=v=>{const t=v.trim();if(!t)return null;const m=/^([0-6])\s*,\s*(\d{2}:\d{2})$/.exec(t);if(!m)throw Error("Check-in");return {d:Number(m[1]),t:m[2]};};
+    const labels={links:"Personal links",routines:"Routines",places:"Places"};
+    for(const section of extraSections){
+      const a=boardExtras.details[section],panel=document.createElement("section"),head=document.createElement("h4");
+      head.textContent=labels[section];panel.append(head);extraPanel.append(panel);
+      if(a===null){const held=document.createElement("p");held.textContent="Original definitions are malformed or missing; held without repair.";panel.append(held);continue;}
+      const create=(id,value)=>({kind:"create_board_extra",section,id,value:{id,...value}});
+      if(section==="links"){
+        form(panel,"Add personal link",box=>[field(box,"New personal link title",""),field(box,"New personal link URL or PC path","")],
+          ([t,url])=>create(crypto.randomUUID(),{t:t.value.trim(),url:url.value.trim()}));
+      }else if(section==="routines"){
+        form(panel,"Add routine definition",box=>[field(box,"New routine name",""),field(box,"New routine category",""),field(box,"New routine days (0 Sunday – 6 Saturday)","1,2,3,4,5"),field(box,"New routine mode (personal or office)","personal")],
+          ([name,cat,days,mode])=>create(crypto.randomUUID(),{name:name.value.trim(),cat:cat.value.trim(),days:parseDays(days.value),mode:mode.value.trim(),links:[]}));
+      }else{
+        form(panel,"Add place definition",box=>[field(box,"New place name","")],
+          ([name])=>create(crypto.randomUUID(),{name:name.value.trim(),items:[]}));
+      }
+      for(const x of a){
+        const line=document.createElement("section"),heading=document.createElement("strong"),name=section==="links"?x.t||x.url:x.name;
+        heading.textContent=name;line.append(heading);panel.append(line);
+        const edit=(field,value)=>({kind:"edit_board_extra",section,id:x.id,field,value});
+        const editField=(f,label,value,parse=v=>v.trim())=>form(line,"Save "+label+": "+name,
+          box=>field(box,label+": "+name,value),i=>edit(f,parse(i.value)));
+        if(section==="links"){
+          editField("t","link title",x.t);editField("url","link destination",x.url);
+          if(safeGoalUrl(x.url)){
+            const link=document.createElement("a");link.href=x.url;link.target="_blank";link.rel="noopener noreferrer";link.textContent="Open link";line.append(link);
+          }else{
+            const caption=document.createElement("p");caption.textContent="PC path or retained unsupported destination; not launched automatically.";line.append(caption);
+          }
+          taskControl(line,"Remove personal link: "+name,ready(),()=>{
+            if(confirm("Remove this saved reference? The original is retained in the private operation receipt."))submitAncillary(observed,{kind:"remove_board_link",section,id:x.id});
+          });
+        }else if(section==="routines"){
+          editField("name","routine name",x.name);editField("cat","routine category",x.cat);editField("days","routine days (0–6)",x.days.join(","),parseDays);
+          editField("mode","routine mode",x.mode);
+          const linkChange=(kind,value,position)=>({kind,section,id:x.id,...(position===undefined?{}:{position}),...(value===undefined?{}:{value})});
+          form(line,"Add routine link: "+name,box=>[field(box,"New link label: "+name,""),field(box,"New link URL: "+name,"")],
+            ([label,url])=>linkChange("append_routine_link",{label:label.value.trim(),url:url.value.trim()}));
+          x.links.forEach((l,i)=>{
+            const tag=name+" #"+(i+1);
+            form(line,"Save routine link: "+tag,box=>[field(box,"Link label: "+tag,l.label),field(box,"Link URL: "+tag,l.url)],
+              ([label,url])=>linkChange("edit_routine_link",{label:label.value.trim(),url:url.value.trim()},i));
+            taskControl(line,"Remove routine link: "+tag,ready(),()=>{
+              if(confirm("Detach this one routine link? Its original definition is retained."))submitAncillary(observed,linkChange("remove_routine_link",undefined,i));
+            });
+          });
+        }else{
+          editField("coords","place coordinates (lat, lng)",x.coords===null?"":x.coords.join(", "),parseCoords);
+          editField("ask","place check-in (day, HH:MM)",x.ask===null?"":x.ask.d+", "+x.ask.t,parseAsk);
+          const itemChange=(kind,id,t)=>({kind,section,id:x.id,value:{id,t}});
+          form(line,"Add place checklist item: "+name,box=>field(box,"New checklist item: "+name,""),
+            i=>itemChange("append_place_item",crypto.randomUUID(),i.value.trim()));
+          x.items.forEach((item,i)=>{
+            const tag=name+" #"+(i+1);
+            form(line,"Save place checklist item: "+tag,box=>field(box,"Checklist text: "+tag,item.t),
+              input=>itemChange("edit_place_item",item.id,input.value.trim()));
+          });
+        }
+      }
+    }
+  }
+  function revealExtras(){
+    if(!ready())return;
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary)throw Error("Board definitions held");
+      await admitMixed();
+      const details=validateBoardExtras(await scopedRead(scope,"read_board_extras",{p_board:board}),scope,ancillary);
+      guard();boardExtras={revision:ancillary.revision,details};
+    });
+  }
   function revealSpecial(){
     if(!ready())return;
     run(async()=>{
@@ -1001,7 +1159,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(privateCreateSlots.includes(slot)&&(!observed.payload.recordCreate.vault||
       observed.payload.recordState.records.some(r=>r.id===id)))return;
     const operation=crypto.randomUUID();
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;paint();
     status.textContent="Submitting private replacement online…";
     let failed=false;
     try{
@@ -1076,7 +1234,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // Keep the form attached until the write is confirmed so a storage
     // refusal cannot erase the user's input.
     status.textContent=newRecordKinds.includes(change.kind)?"Retaining new record draft…":
-      ["edit_record","refresh_tapal"].includes(change.kind)?"Retaining record edit draft…":specialKinds.includes(change.kind)?"Retaining Timeline/Inbox draft…":"Retaining record layout draft…";
+      ["edit_record","refresh_tapal"].includes(change.kind)?"Retaining record edit draft…":specialKinds.includes(change.kind)?"Retaining Timeline/Inbox draft…":extraKinds.includes(change.kind)?"Retaining board definition draft…":"Retaining record layout draft…";
     sync.disabled=true;
     const controls=Array.from(message.parentElement.querySelectorAll("input,select,textarea,button")).filter(el=>!el.disabled);
     for(const el of controls)el.disabled=true;
@@ -1264,8 +1422,9 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     keep.disabled=busy||!online()||!!error||!handoffState.clear;
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
-    list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();
-    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;}
+    list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();extraPanel.replaceChildren();
+    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;}
+    if(ancillary)paintBoardExtras();
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Timeline and Inbox";specialPanel.append(heading);
       const state=ancillary.payload.specialState;
@@ -1801,7 +1960,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     else if(!handoffState.clear)status.textContent="Review retained legacy evidence before editing.";
     else if(operations.length)status.textContent=isPrivateOp(op)?
       (op.status==="review"?"Private replacement not saved · acknowledge and re-enter if needed":"Private replacement receipt pending · sync to resolve"):
-      (op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record","refresh_tapal",...newRecordKinds,...recordLayoutKinds,...specialKinds,...goalLinkKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
+      (op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record","refresh_tapal",...newRecordKinds,...recordLayoutKinds,...specialKinds,...goalLinkKinds,...extraKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
     else status.textContent="Mixed checklist ready · other records retained";
   }
   sync.onclick=()=>run();
@@ -1821,11 +1980,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,
