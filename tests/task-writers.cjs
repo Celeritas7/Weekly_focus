@@ -740,8 +740,8 @@ test("folder and order layout is scoped, content-free except requested folder na
     {id:"__c:a",revision:1,trashed:false,starred:false},{id:"__c:b",revision:2,trashed:false,starred:true},
     {id:"__c:trash",revision:1,trashed:true,starred:false},{id:"__v:a",revision:1,trashed:false,starred:null}]};
   const observed={revision:7,payload:{recordCreate:{chat:true,vault:true},recordState:state}};
-  const payload={chat:["__c:b","__c:a"],vault:["__v:a"],folders:[{id:"unsorted",name:"Unsorted",custom:false,hue:""},
-    {id:"my folder",name:"My folder",custom:true,hue:"255"}]};
+  const payload={chat:["__c:b","__c:a"],vault:["__v:a"],folders:[{id:"unsorted",name:"Unsorted",custom:false,hue:"",active:2,trash:1,managed:false},
+    {id:"my folder",name:"My folder",custom:true,hue:"255",active:1,trash:0,managed:true}]};
   const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload};
   assert.deepEqual(validateRecordLayout([row],scope,observed),payload);
   for(const bad of [{...row,owner_id:OTHER},{...row,revision:8},{...row,epoch:OTHER},
@@ -765,6 +765,19 @@ test("folder and order layout is scoped, content-free except requested folder na
     assert.equal(validAncillaryChange(x),false);
   assert.equal(eligibleAncillaryChange(observed,{...swap,peer:"__c:trash"}),false);
   assert.equal(eligibleAncillaryChange(held,folder),false);
+  const rename={kind:"rename_record_folder",id:"my folder",name:"Another folder",active:1,trash:0};
+  const remove={kind:"remove_record_folder",id:"my folder",active:1,trash:0};
+  for(const x of [rename,remove]){
+    assert(validAncillaryChange(x));assert(eligibleAncillaryChange(observed,x));assert(!eligibleAncillaryChange(held,x));
+  }
+  for(const x of [{...rename,name:"My Folder"},{...rename,name:"Unsorted"},{...rename,name:"@vault"},{...rename,name:"a:b"},
+    {...rename,id:"My folder"},{...rename,active:true},{...rename,trash:-1},{...rename,trash:0.5},{...rename,active:501},
+    {...rename,fields:{}},{...remove,name:"Other"},{...remove,id:"unsorted"}])assert(!validAncillaryChange(x));
+  assert(!eligibleAncillaryChange(observed,{...rename,active:4}));
+  assert(!eligibleAncillaryChange(observed,{...rename,trash:2}));
+  for(const changed of [{...payload.folders[0],managed:true},{...payload.folders[0],active:3},{...payload.folders[0],trash:-1},
+    {...payload.folders[0],managed:"true"},{...payload.folders[0],active:0}])
+    assert.throws(()=>validateRecordLayout([{...row,payload:{...payload,folders:[changed,payload.folders[1]]}}],scope,observed),/Record layout could not be verified/);
 });
 
 
