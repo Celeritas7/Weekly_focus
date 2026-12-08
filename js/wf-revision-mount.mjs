@@ -750,7 +750,7 @@ export function validSpecialState(p){
     ["timeline","inbox"].every(k=>{
       const v=p[k];
       return v===null||object(v)&&Object.keys(v).sort().join(",")==="items,revision"&&
-        version(v.revision)&&v.revision>0&&Array.isArray(v.items)&&v.items.every(x=>object(x)&&
+        version(v.revision)&&Array.isArray(v.items)&&(v.revision>0||v.items.length===0)&&v.items.every(x=>object(x)&&
           specialId(x.id)&&Object.keys(x).sort().join(",")===(k==="timeline"?"done,id":"id")&&
           (k==="inbox"||typeof x.done==="boolean"))&&new Set(v.items.map(x=>x.id)).size===v.items.length;
     });
@@ -775,6 +775,25 @@ export function validateSpecialDetails(rows,{owner,board,epoch},ancillary){
   }
   return copy(row.payload);
 }
+const ancillaryProjectionKeys="archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordCreate,recordState,restoreReady,specialState";
+// Compare only a fresh, scope-validated projection to retained evidence.
+// Earlier candidates omitted fields and represented an absent reserved row
+// as null. Only that null-to-empty refinement can change an existing field
+// without a board write; the persisted snapshot and intents stay unchanged.
+export function compatibleAncillaryProjection(previous,next){
+  if(!object(previous)||!object(next)||Object.keys(next).sort().join(",")!==ancillaryProjectionKeys)return false;
+  const keys=Object.keys(previous).sort().join(",");
+  if(![ancillaryProjectionKeys,"goals,groups","assignments,goals,groups,liveGroups",
+    "archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,restoreReady",
+    "archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady",
+    "archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady,specialState"].includes(keys)||
+    !validSpecialState(next.specialState))return false;
+  return Object.keys(previous).every(k=>k!=="specialState"?canonical(previous[k])===canonical(next[k]):
+    validSpecialState(previous.specialState)&&["timeline","inbox"].every(section=>{
+      const before=previous.specialState[section],after=next.specialState[section];
+      return canonical(before)===canonical(after)||before===null&&after!==null&&after.revision===0&&after.items.length===0;
+    }));
+}
 export function validateAncillaryRows(rows,{owner,board,epoch}){
   const row=Array.isArray(rows)&&rows.length===1?rows[0]:null;
   const list=items=>Array.isArray(items)&&items.every(x=>object(x)&&Object.keys(x).sort().join(",")==="id,name"&&text(x.id)&&text(x.name))&&
@@ -785,7 +804,7 @@ export function validateAncillaryRows(rows,{owner,board,epoch}){
     new Set(values.map(l=>l.id)).size===values.length;
   if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||
      !version(row.revision)||row.revision<1||!object(row.payload)||
-     Object.keys(row.payload).sort().join(",")!=="archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordCreate,recordState,restoreReady,specialState"||
+     Object.keys(row.payload).sort().join(",")!==ancillaryProjectionKeys||
      !object(row.payload.recordCreate)||Object.keys(row.payload.recordCreate).sort().join(",")!=="chat,vault"||
      typeof row.payload.recordCreate.chat!=="boolean"||typeof row.payload.recordCreate.vault!=="boolean"||
      !validRecordState(row.payload.recordState)||!validSpecialState(row.payload.specialState)||
@@ -911,14 +930,8 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     const observed=validateAncillaryRows(await scopedRead(scope,"read_ancillary",{p_board:board}),scope);
     const old=(await queue.inspect()).snapshots.find(s=>s.item===ANCILLARY);
     guard();
-    // Earlier dormant candidates retained the name-only projection. At
-    // the same revision accept expansion only if both original lists match.
-    // Preserve that original snapshot until a newer observed revision.
-    const keys=old&&object(old.payload)?Object.keys(old.payload).sort().join(","):"";
-    const oldProjection=old&&["goals,groups","assignments,goals,groups,liveGroups","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,restoreReady","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady","archiveReady,assignments,goalDetails,goals,groups,leads,liveGroups,recordState,restoreReady,specialState"].includes(keys)&&
-      canonical(old.payload)===canonical(Object.fromEntries(Object.keys(old.payload).map(k=>[k,observed.payload[k]])));
     if(old&&(old.revision>observed.revision||old.revision===observed.revision&&
-       !oldProjection&&canonical(old.payload)!==canonical(observed.payload)))
+       !compatibleAncillaryProjection(old.payload,observed.payload)))
       throw Error("Ancillary observation differs; retained work kept");
     await queue.observe(ANCILLARY,observed.revision,observed.payload);guard();
     if(recordLabels&&recordLabels.revision!==observed.revision)recordLabels=null;
@@ -1549,7 +1562,8 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       taskControl(specialPanel,"Load Timeline and Inbox",ready()&&!!(state.timeline||state.inbox),revealSpecial);
       for(const k of ["timeline","inbox"]){
         const label=k==="timeline"?"Timeline":"Inbox",list=state[k];
-        const title=document.createElement("p");title.textContent=label+": "+(list?list.items.length+" records":"missing or malformed row — held");
+        const title=document.createElement("p");title.textContent=label+": "+(list?
+          list.items.length?list.items.length+" records":k==="timeline"?"No notes yet":"No items yet":"needs review before editing");
         specialPanel.append(title);
         if(!list)continue;
         taskControl(specialPanel,"Add "+(k==="timeline"?"Timeline note":"Inbox item"),

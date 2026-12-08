@@ -651,10 +651,14 @@ test("Timeline/Inbox operations are exact typed edits, with scoped details outsi
   const observed=validateAncillaryRows([row],scope);
   assert.equal(validSpecialState(state),true);
   assert.equal(validSpecialState({timeline:null,inbox:null}),true);
+  assert.equal(validSpecialState({timeline:{revision:0,items:[]},inbox:{revision:0,items:[]}}),true);
   for(const invalid of [
     {...state,timeline:{revision:2,items:[{id:"n1",done:false,text:"Private"}]}},
     {...state,inbox:{revision:3,items:[{id:"i1"},{id:"i1"}]}},
-    {...state,timeline:{revision:0,items:[]}},
+    {...state,timeline:{revision:0,items:[{id:"n1",done:false}]}},
+    {...state,inbox:{revision:0,items:[{id:"i1"}]}},
+    {...state,inbox:{revision:-1,items:[]}},
+    {...state,inbox:{revision:0,items:[],created:false}},
     {...state,inbox:{revision:3,items:[{id:"i1",day:"2026-12-07"}]}},
     {...state,extra:true}
   ])assert.equal(validSpecialState(invalid),false);
@@ -677,6 +681,15 @@ test("Timeline/Inbox operations are exact typed edits, with scoped details outsi
   assert.equal(eligibleAncillaryChange(held,move),false);
   assert.equal(eligibleAncillaryChange(held,append),false);
   const batch={kind:"append_inbox_batch",id:EPOCH,items:[{id:EPOCH,text:"First item"},{id:"00000000-0000-4000-8000-000000000099",text:"Second item"}]};
+  const empty=validateAncillaryRows([{...row,payload:{...row.payload,specialState:{timeline:{revision:0,items:[]},inbox:{revision:0,items:[]}}}}],scope);
+  for(const change of [append,{...append,kind:"append_inbox"},batch])assert(eligibleAncillaryChange(empty,change));
+  for(const change of [complete,move,{kind:"delete_inbox",id:"i1"},{kind:"edit_timeline_text",id:"n1",text:"Changed"},
+    {kind:"set_inbox_day",id:"i1",day:"2026-12-08"}])assert(!eligibleAncillaryChange(empty,change));
+  const emptyTimeline={...observed,payload:{...observed.payload,specialState:{...state,timeline:{revision:0,items:[]}}}};
+  assert(eligibleAncillaryChange(emptyTimeline,move));
+  const emptyDetails={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{timeline:[],inbox:[]}};
+  assert.deepEqual(validateSpecialDetails([emptyDetails],scope,empty),{timeline:[],inbox:[]});
+  assert.throws(()=>validateSpecialDetails([{...emptyDetails,payload:{timeline:null,inbox:[]}}],scope,empty),/details could not be verified/);
   for(const x of [batch,{kind:"delete_timeline",id:"n1"},{kind:"delete_inbox",id:"i1"},
     {kind:"edit_timeline_text",id:"n1",text:"New text"},{kind:"edit_inbox_text",id:"i1",text:"New text"},
     {kind:"set_timeline_loc",id:"n1",loc:"Office"}]){
@@ -699,6 +712,46 @@ test("Timeline/Inbox operations are exact typed edits, with scoped details outsi
     {...details,payload:{...details.payload,timeline:[{...details.payload.timeline[0],extra:true}]}}])
     assert.throws(()=>validateSpecialDetails([bad],scope,observed),/Timeline\/Inbox details could not be verified/);
   assert(!JSON.stringify(observed).includes("Private"));
+});
+
+test("same-revision ancillary refinement admits only absent Timeline/Inbox and known projection expansions",async()=>{
+  const {compatibleAncillaryProjection,validateAncillaryRows}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const previous={goals:[],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},goalDetails:[],assignments:[],
+    recordCreate:{chat:true,vault:true},recordState:{held:0,records:[]},specialState:{timeline:null,inbox:null}};
+  const clone=x=>JSON.parse(JSON.stringify(x));
+  const fresh=validateAncillaryRows([{owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{...clone(previous),
+    specialState:{timeline:{revision:0,items:[]},inbox:{revision:0,items:[]}}}}],scope).payload;
+  const before=clone(previous),after=clone(fresh);
+  for(const x of [previous,previous.specialState,fresh,fresh.specialState,fresh.specialState.timeline,
+    fresh.specialState.timeline.items,fresh.specialState.inbox,fresh.specialState.inbox.items])Object.freeze(x);
+  assert(compatibleAncillaryProjection(previous,previous));
+  assert(compatibleAncillaryProjection(previous,fresh));
+  for(const section of ["timeline","inbox"]){
+    const partial={...fresh,specialState:{...fresh.specialState,[section]:null}};
+    assert(compatibleAncillaryProjection(previous,partial));
+    assert(compatibleAncillaryProjection(partial,fresh));
+    assert(!compatibleAncillaryProjection(fresh,partial));
+  }
+  const oldSchema=clone(previous);delete oldSchema.recordCreate;
+  assert(compatibleAncillaryProjection(oldSchema,fresh));
+  assert(compatibleAncillaryProjection({goals:[],groups:[]},fresh));
+  const existing={...fresh,specialState:{...fresh.specialState,timeline:{revision:1,items:[]}}};
+  assert(!compatibleAncillaryProjection(previous,existing));
+  assert(!compatibleAncillaryProjection(existing,fresh));
+  for(const next of [
+    {...fresh,specialState:{...fresh.specialState,timeline:{revision:0,items:[{id:"n1",done:false}]}}},
+    {...fresh,specialState:{...fresh.specialState,inbox:{revision:0,items:[],extra:true}}},
+    {...fresh,recordCreate:{chat:false,vault:true}},
+    {...fresh,recordState:{held:1,records:[]}},
+    {...fresh,goals:[{id:"g1",name:"Changed"}]},
+    {...fresh,groups:[{id:"f1",name:"Changed"}]},
+    {...fresh,assignments:[{item:"app:a",goals:[],groups:[],leadGoals:[]}]},
+    {...fresh,extra:true}
+  ])assert(!compatibleAncillaryProjection(previous,next));
+  for(const old of [{...previous,extra:true},{...previous,specialState:{timeline:null}},
+    {goals:[],groups:[],recordCreate:{chat:true,vault:true}},null])assert(!compatibleAncillaryProjection(old,fresh));
+  assert.deepEqual(previous,before);assert.deepEqual(fresh,after);
 });
 
 

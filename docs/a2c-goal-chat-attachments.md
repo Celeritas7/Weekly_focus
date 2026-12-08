@@ -4,6 +4,9 @@ Base: merged PR #147, `07f7bf5afb2b7fd835459d0793181f5c7b08ef19`.
 PR #146 is also merged. This checkpoint supersedes the older handover
 that stopped at #145/#146.
 
+Merged as PR #148 at `a2f906cb637b8da715695934217bc8f285c55687`.
+Continue with [first-use Timeline/Inbox and the updated pending list](a2c-timeline-inbox-first-use.md).
+
 ## Application behavior
 
 The original application already attaches saved Chats to goals. This
@@ -81,8 +84,9 @@ expenditure or user PC task.
 | Tapal compatibility #143, shared folders #144, Timeline/Inbox/standalone goal links #145 | Merged |
 | Personal links and routine/place definitions #146 | Merged |
 | Routine completion and place activity #147 | Merged |
-| Saved Chat references on goals | This candidate; review and required checks |
-| Other ancillary operations | Pending: schedule/target/flow, Wishlist/Cost ownership, missing reserved-row initialization, held rename/delete and historical compatibility |
+| Saved Chat references on goals #148 | Merged |
+| First-use Timeline/Inbox and transfer into an absent Timeline | Next candidate; see linked checkpoint |
+| Other ancillary operations | Pending: schedule/target/flow, Wishlist/Cost ownership, other reserved rows, held rename/delete and historical compatibility |
 | Mixed-board offline editing and complete original-interface integration | Pending |
 | Code sharing and Command Centre qualification | Pending |
 | Recovery and enrollment retirement | Pending |

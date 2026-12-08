@@ -381,6 +381,10 @@ BEGIN
          RAISE EXCEPTION 'Goal identity, order and other fields must remain unchanged' USING ERRCODE='42501';
        END IF;
        END IF;
+     ELSIF TG_OP='INSERT' AND NEW.item_key IN ('__timeline','__inbox') THEN
+       IF NEW.removed OR NOT wf_revision_private.timeline_inbox_insert_ok(NEW.item_key,NEW.payload) THEN
+         RAISE EXCEPTION 'Only exact populated Timeline/Inbox creation is admitted' USING ERRCODE='42501';
+       END IF;
      ELSIF TG_OP='UPDATE' AND OLD.item_key=NEW.item_key AND OLD.item_key IN ('__timeline','__inbox') THEN
        IF OLD.removed OR NEW.removed OR NOT wf_revision_private.timeline_inbox_change_ok(OLD.item_key,OLD.payload,NEW.payload) THEN
          RAISE EXCEPTION 'Only exact Timeline/Inbox record edits are admitted' USING ERRCODE='42501';
@@ -2937,10 +2941,25 @@ BEGIN
        AND wf_revision_private.valid_inbox_day(next_row->>'day')
        AND coalesce(previous->>'day','') IS DISTINCT FROM next_row->>'day',false);
 END $$;
+-- First use inserts a populated original document, never an empty repair.
+-- Reuse the existing append grammar, including historical transfer text:
+-- a Timeline move must preserve its source value without a new length cap.
+CREATE FUNCTION wf_revision_private.timeline_inbox_insert_ok(p_key text,p_new jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE field text; new_rows jsonb;
+BEGIN
+ IF p_key IS NULL OR p_key NOT IN ('__timeline','__inbox')
+    OR jsonb_typeof(p_new) IS DISTINCT FROM 'object' THEN RETURN false; END IF;
+ field:=CASE WHEN p_key='__timeline' THEN 'notes' ELSE 'items' END;
+ new_rows:=wf_revision_private.timeline_inbox_rows(p_key,p_new);
+ IF new_rows IS NULL OR p_new-ARRAY[field,'u']<>'{}'::jsonb OR p_new->'u'<='0'::jsonb THEN RETURN false; END IF;
+ IF p_key='__timeline' AND (jsonb_array_length(new_rows)<>1 OR NOT (new_rows->0 ?& ARRAY['id','t','ts','done','loc'])) THEN RETURN false; END IF;
+ RETURN wf_revision_private.timeline_inbox_change_ok(p_key,jsonb_build_object(field,'[]'::jsonb,'u',0),p_new);
+END $$;
 REVOKE ALL ON FUNCTION wf_revision_private.timeline_inbox_rows(text,jsonb),wf_revision_private.valid_inbox_day(text),
- wf_revision_private.timeline_inbox_change_ok(text,jsonb,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+ wf_revision_private.timeline_inbox_change_ok(text,jsonb,jsonb),wf_revision_private.timeline_inbox_insert_ok(text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION wf_revision_private.timeline_inbox_rows(text,jsonb),wf_revision_private.valid_inbox_day(text),
- wf_revision_private.timeline_inbox_change_ok(text,jsonb,jsonb) TO wf_revision_writer;
+ wf_revision_private.timeline_inbox_change_ok(text,jsonb,jsonb),wf_revision_private.timeline_inbox_insert_ok(text,jsonb) TO wf_revision_writer;
 
 -- Project only IDs, revisions and completion flags to the durable queue.
 -- The user's text, dates and places are loaded explicitly and held in memory.
@@ -2948,16 +2967,18 @@ CREATE FUNCTION wf_revision_private.read_special_state(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
  SELECT s.owner_id,s.board_id,s.epoch,i.revision,jsonb_build_object(
-   'timeline',CASE WHEN a.items IS NULL THEN NULL ELSE jsonb_build_object('revision',t.revision,'items',
+   'timeline',CASE WHEN t.item_key IS NULL THEN jsonb_build_object('revision',0,'items','[]'::jsonb)
+      WHEN t.removed OR a.items IS NULL THEN NULL ELSE jsonb_build_object('revision',t.revision,'items',
       coalesce((SELECT jsonb_agg(jsonb_build_object('id',x->>'id','done',coalesce(x->'done','false'::jsonb)) ORDER BY ord)
        FROM jsonb_array_elements(a.items) WITH ORDINALITY q(x,ord)),'[]'::jsonb)) END,
-   'inbox',CASE WHEN z.items IS NULL THEN NULL ELSE jsonb_build_object('revision',b.revision,'items',
+   'inbox',CASE WHEN b.item_key IS NULL THEN jsonb_build_object('revision',0,'items','[]'::jsonb)
+      WHEN b.removed OR z.items IS NULL THEN NULL ELSE jsonb_build_object('revision',b.revision,'items',
       coalesce((SELECT jsonb_agg(jsonb_build_object('id',x->>'id') ORDER BY ord)
        FROM jsonb_array_elements(z.items) WITH ORDINALITY q(x,ord)),'[]'::jsonb)) END)
  FROM wf_revision_private.read_scope(p_board) s
  JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
- LEFT JOIN public.weekly_focus_entries t ON t.user_id=s.owner_id AND t.board_id=s.board_id AND t.item_key='__timeline' AND NOT t.removed
- LEFT JOIN public.weekly_focus_entries b ON b.user_id=s.owner_id AND b.board_id=s.board_id AND b.item_key='__inbox' AND NOT b.removed
+ LEFT JOIN public.weekly_focus_entries t ON t.user_id=s.owner_id AND t.board_id=s.board_id AND t.item_key='__timeline'
+ LEFT JOIN public.weekly_focus_entries b ON b.user_id=s.owner_id AND b.board_id=s.board_id AND b.item_key='__inbox'
  CROSS JOIN LATERAL (SELECT wf_revision_private.timeline_inbox_rows('__timeline',t.payload) items) a
  CROSS JOIN LATERAL (SELECT wf_revision_private.timeline_inbox_rows('__inbox',b.payload) items) z
  WHERE s.mode='mixed'
@@ -3617,6 +3638,7 @@ DECLARE actor uuid:=wf_revision_private.subject(); b wf_revision_private.invento
  source_key text:=p_change->>'source'; source_chat public.weekly_focus_entries%ROWTYPE; source_link jsonb;
  special_key text; special_field text; special_rows jsonb; special_note jsonb; special_pos integer;
  special_other public.weekly_focus_entries%ROWTYPE; other_rows jsonb; other_changed jsonb;
+ special_new boolean:=false; special_other_new boolean:=false;
  note_text text:=p_change->>'text'; note_day text:=p_change->>'day'; note_loc text:=p_change->>'loc';
  edit_field text:=p_change->>'field'; edit_path text[]; edit_value jsonb; edit_clock bigint;
  record_list jsonb; new_record jsonb; order_field text; record_prefix text; record_clock bigint;
@@ -3740,8 +3762,15 @@ BEGIN
    special_key:=CASE WHEN kind IN ('append_timeline','set_timeline_done','set_timeline_loc','edit_timeline_text','delete_timeline') THEN '__timeline' ELSE '__inbox' END;
    special_field:=CASE WHEN special_key='__timeline' THEN 'notes' ELSE 'items' END;
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
-     AND x.item_key=special_key AND NOT x.removed FOR UPDATE;
-   IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     AND x.item_key=special_key FOR UPDATE;
+   special_new:=NOT FOUND;
+   IF special_new THEN
+     IF kind NOT IN ('append_timeline','append_inbox','append_inbox_batch') THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     -- This empty comparison base exists only in local variables. The
+     -- one INSERT below contains the final populated original document.
+     e.payload:=jsonb_build_object(special_field,'[]'::jsonb,'u',0); e.revision:=0;
+   ELSIF e.removed OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+   END IF;
    special_rows:=wf_revision_private.timeline_inbox_rows(special_key,e.payload);
    IF special_rows IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
    SELECT (ord-1)::int,x INTO special_pos,special_note FROM jsonb_array_elements(special_rows) WITH ORDINALITY q(x,ord) WHERE x->>'id'=target_id;
@@ -3778,8 +3807,13 @@ BEGIN
        -- identity derived from the original operation. Retain source record
        -- including unknown fields in the receipt, never discard it silently.
        SELECT * INTO special_other FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
-         AND x.item_key='__timeline' AND NOT x.removed FOR UPDATE;
-       IF NOT FOUND OR special_other.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+         AND x.item_key='__timeline' FOR UPDATE;
+       special_other_new:=NOT FOUND;
+       IF special_other_new THEN
+         special_other.payload:='{"notes":[],"u":0}'::jsonb; special_other.revision:=0;
+       ELSIF special_other.removed OR special_other.revision>=9007199254740991 THEN
+         RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+       END IF;
        other_rows:=wf_revision_private.timeline_inbox_rows('__timeline',special_other.payload);
        IF other_rows IS NULL OR EXISTS(SELECT FROM jsonb_array_elements(other_rows) x WHERE x->>'id'=p_operation::text)
          OR NOT wf_revision_private.valid_inbox_day(coalesce(special_note->>'day','')) THEN
@@ -3791,20 +3825,36 @@ BEGIN
        other_changed:=jsonb_set(jsonb_set(special_other.payload,'{notes}',other_rows||jsonb_build_array(special_note),false),'{u}',
          to_jsonb(greatest((special_other.payload->>'u')::bigint+1,floor(extract(epoch FROM statement_timestamp())*1000)::bigint)),true);
        special_rows:=special_rows-special_pos;
-       retained:=retained||jsonb_build_object('destination',p_operation::text);
-       IF NOT wf_revision_private.timeline_inbox_change_ok('__timeline',special_other.payload,other_changed) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+       retained:=retained||jsonb_build_object('destination',p_operation::text,'position',special_pos);
+       IF NOT (CASE WHEN special_other_new THEN wf_revision_private.timeline_inbox_insert_ok('__timeline',other_changed)
+         ELSE wf_revision_private.timeline_inbox_change_ok('__timeline',special_other.payload,other_changed) END)
+         THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
      END IF;
    END IF;
    changed:=jsonb_set(jsonb_set(e.payload,ARRAY[special_field],special_rows,false),'{u}',
       to_jsonb(greatest((e.payload->>'u')::bigint+1,floor(extract(epoch FROM statement_timestamp())*1000)::bigint)),true);
-   IF NOT wf_revision_private.timeline_inbox_change_ok(special_key,e.payload,changed) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   IF NOT (CASE WHEN special_new THEN wf_revision_private.timeline_inbox_insert_ok(special_key,changed)
+     ELSE wf_revision_private.timeline_inbox_change_ok(special_key,e.payload,changed) END)
+     THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   -- Both documents and clocks are now fully preflighted. Any failure
+   -- after the first write raises so the whole transfer is rolled back.
    IF kind='move_inbox_to_timeline' THEN
-     UPDATE public.weekly_focus_entries x SET payload=other_changed,updated_at=statement_timestamp()
-       WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__timeline' RETURNING x.payload,x.revision INTO actual,next_version;
+     IF special_other_new THEN
+       INSERT INTO public.weekly_focus_entries(user_id,board_id,item_key,payload,updated_at)
+         VALUES(actor,p_board,'__timeline',other_changed,statement_timestamp()) RETURNING payload,revision INTO actual,next_version;
+     ELSE
+       UPDATE public.weekly_focus_entries x SET payload=other_changed,updated_at=statement_timestamp()
+         WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__timeline' RETURNING x.payload,x.revision INTO actual,next_version;
+     END IF;
      IF actual IS DISTINCT FROM other_changed OR next_version IS DISTINCT FROM special_other.revision+1 THEN RAISE EXCEPTION 'Timeline transfer not confirmed'; END IF;
    END IF;
-   UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
-     WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=special_key RETURNING x.payload,x.revision INTO actual,next_version;
+   IF special_new THEN
+     INSERT INTO public.weekly_focus_entries(user_id,board_id,item_key,payload,updated_at)
+       VALUES(actor,p_board,special_key,changed,statement_timestamp()) RETURNING payload,revision INTO actual,next_version;
+   ELSE
+     UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+       WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=special_key RETURNING x.payload,x.revision INTO actual,next_version;
+   END IF;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Timeline/Inbox record change not confirmed'; END IF;
  ELSIF kind IN ('set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin') THEN
    activity_key:=(CASE WHEN kind='set_routine_done' THEN 'routine:' ELSE 'place:' END)||target_id;
