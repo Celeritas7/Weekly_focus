@@ -63,6 +63,9 @@ def check_mounted_revision(connect,browser):
                     "__v:address":{"title":"SYNTHETIC Japan address","folder":"","addr_last":"SYNTHETIC Original surname",
                                    "addr_postal_code":"100-0000","addr_last_kana":"","addr_name":"SYNTHETIC Old name"},
                     "__v:credential":{"title":"SYNTHETIC Login fixture","folder":""}}
+    board_extras={"links":[{"id":"old-personal","t":"SYNTHETIC Personal link","url":"C:\\Synthetic\\Project"}],
+        "routines":[{"id":"old-routine","name":"SYNTHETIC Routine","cat":"","mode":"personal","days":[1,3],"links":[{"label":"Original","url":"https://example.invalid/routine"}]}],
+        "places":[{"id":"old-place","name":"SYNTHETIC Place","coords":[10,20],"ask":None,"items":[{"id":"old-item","t":"Original item"}]}]}
     record_order={"chat":["star"],"vault":["credential","address","restore"]}
     address_shapes={"__v:address":"JP"}
     # Synthetic private fields attached to the existing Vault fixture;
@@ -223,7 +226,7 @@ def check_mounted_revision(connect,browser):
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
-                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record"):
+                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_board_extras"):
                     assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
                     current=v+len(ancillary_receipts)+sum(1 for x in private_receipts.values() if x["applied"])
@@ -297,6 +300,8 @@ def check_mounted_revision(connect,browser):
                             private_drop_after.remove(args["p_slot"])
                             return {"data":None,"error":{"message":"Synthetic lost private acknowledgement"}}
                         return {"data":[dict(status="applied",version=current+1)],"error":None}
+                    if name=="read_board_extras":
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=json.loads(json.dumps(board_extras)))],"error":None}
                     if name=="read_special_details":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
                                              payload=json.loads(json.dumps(special_details)))],"error":None}
@@ -344,7 +349,24 @@ def check_mounted_revision(connect,browser):
                     c=args["p_change"]
                     category="goals" if c["kind"].endswith("_goal") else "groups"
                     records=ancillary_records[category]
-                    if c["kind"] in ("append_timeline","append_inbox","append_inbox_batch","set_timeline_done","set_timeline_loc","edit_timeline_text","edit_inbox_text","delete_timeline","delete_inbox","set_inbox_day","set_inbox_loc","move_inbox_to_timeline"):
+                    if c["kind"] in ("create_board_extra","edit_board_extra","remove_board_link","append_routine_link","edit_routine_link","remove_routine_link","append_place_item","edit_place_item"):
+                        section=c["section"]
+                        a=board_extras[section]
+                        if c["kind"]=="create_board_extra":
+                            assert not any(x["id"]==c["id"] for x in a)
+                            item=json.loads(json.dumps(c["value"]))
+                            if section=="places": item.update(coords=None,ask=None)
+                            a.append(item)
+                        else:
+                            item=next(x for x in a if x["id"]==c["id"])
+                            if c["kind"]=="edit_board_extra": item[c["field"]]=c["value"]
+                            elif c["kind"]=="remove_board_link": a.remove(item)
+                            elif c["kind"]=="append_routine_link": item["links"].append(c["value"])
+                            elif c["kind"]=="edit_routine_link": item["links"][c["position"]]=c["value"]
+                            elif c["kind"]=="remove_routine_link": item["links"].pop(c["position"])
+                            elif c["kind"]=="append_place_item": item["items"].append(c["value"])
+                            else: next(x for x in item["items"] if x["id"]==c["value"]["id"])["t"]=c["value"]["t"]
+                    elif c["kind"] in ("append_timeline","append_inbox","append_inbox_batch","set_timeline_done","set_timeline_loc","edit_timeline_text","edit_inbox_text","delete_timeline","delete_inbox","set_inbox_day","set_inbox_loc","move_inbox_to_timeline"):
                         k="timeline" if c["kind"] in ("append_timeline","set_timeline_done","set_timeline_loc","edit_timeline_text","delete_timeline") else "inbox"
                         state=ancillary_records["specialState"][k]
                         details=special_details[k]
@@ -1628,6 +1650,70 @@ def check_mounted_revision(connect,browser):
         status(pc,"Mixed checklist ready · other records retained")
         assert browser_links==[]
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        # Board definitions are on-demand only and retained by the same
+        # exact original-operation recovery path.
+        assert not any(c[1]=="read_board_extras" for c in calls)
+        def load_extras():
+            click(pc,"Load board definitions")
+            status(pc,"Mixed checklist ready · other records retained")
+        load_extras()
+        assert "SYNTHETIC Personal link" not in pc.evaluate("JSON.stringify(localStorage)")
+        pc.get_by_label("New personal link title",exact=True).fill("New browser reference")
+        pc.get_by_label("New personal link URL or PC path",exact=True).fill("C:\\Synthetic\\New folder")
+        ancillary_drop_reply.add("create_board_extra")
+        click(pc,"Add personal link")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        original_extra=[c for c in calls if c[1]=="change_ancillary"][-1]
+        assert json.loads(read_key(pc,mixed_key))["operations"][0]["intent"]["change"]["kind"]=="create_board_extra"
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_extra
+        assert len(board_extras["links"])==2
+        load_extras()
+        pc.get_by_label("link title: New browser reference",exact=True).fill("Revised browser reference")
+        click(pc,"Save link title: New browser reference")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_extras()
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Remove personal link: Revised browser reference")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert len(board_extras["links"])==1
+        load_extras()
+        pc.get_by_label("New routine name",exact=True).fill("New browser routine")
+        click(pc,"Add routine definition")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_extras()
+        pc.get_by_label("routine days (0–6): SYNTHETIC Routine",exact=True).fill("0,6")
+        click(pc,"Save routine days (0–6): SYNTHETIC Routine")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert board_extras["routines"][0]["days"]==[0,6]
+        load_extras()
+        pc.get_by_label("New link label: SYNTHETIC Routine",exact=True).fill("Second link")
+        pc.get_by_label("New link URL: SYNTHETIC Routine",exact=True).fill("https://example.invalid/second")
+        click(pc,"Add routine link: SYNTHETIC Routine")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert len(board_extras["routines"][0]["links"])==2
+        load_extras()
+        pc.get_by_label("New place name",exact=True).fill("New browser place")
+        click(pc,"Add place definition")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_extras()
+        pc.get_by_label("place coordinates (lat, lng): SYNTHETIC Place",exact=True).fill("11, 21")
+        click(pc,"Save place coordinates (lat, lng): SYNTHETIC Place")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_extras()
+        pc.get_by_label("Checklist text: SYNTHETIC Place #1",exact=True).fill("Revised existing item")
+        click(pc,"Save place checklist item: SYNTHETIC Place #1")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert board_extras["places"][0]["items"]==[{"id":"old-item","t":"Revised existing item"}]
+        assert board_extras["places"][0]["coords"]==[11,21]
+        load_extras()
+        desktop.set_offline(True)
+        expect(pc.get_by_label("New place name",exact=True)).to_have_count(0)
+        desktop.set_offline(False)
+        status(pc,"Mixed checklist ready · other records retained")
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert "Revised existing item" not in pc.evaluate("JSON.stringify(localStorage)")
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
