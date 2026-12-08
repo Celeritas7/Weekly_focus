@@ -483,8 +483,13 @@ const validDay=day=>{
   const date=new Date(day+"T00:00:00Z");
   return Number.isFinite(date.getTime())&&date.toISOString().slice(0,10)===day;
 };
-const specialKinds=["append_timeline","append_inbox","set_timeline_done","set_inbox_day","set_inbox_loc","move_inbox_to_timeline"];
-const timelineKind=k=>["append_timeline","set_timeline_done"].includes(k);
+const specialKinds=["append_timeline","append_inbox","append_inbox_batch","set_timeline_done","set_timeline_loc","edit_timeline_text","edit_inbox_text","delete_timeline","delete_inbox","set_inbox_day","set_inbox_loc","move_inbox_to_timeline"];
+const timelineKind=k=>["append_timeline","set_timeline_done","set_timeline_loc","edit_timeline_text","delete_timeline"].includes(k);
+const specialTextOk=v=>typeof v==="string"&&v===v.trim()&&Array.from(v).length>0&&Array.from(v).length<=4000&&
+  !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(v);
+const specialLocOk=v=>typeof v==="string"&&v===v.trim()&&Array.from(v).length<=120&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
+const linkTitleOk=v=>typeof v==="string"&&v===v.trim()&&Array.from(v).length>0&&Array.from(v).length<=120&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
+const goalLinkKinds=["add_goal_link","set_link_off","edit_goal_link","remove_goal_link"];
 export function validAncillaryChange(change){
   if(!object(change)||!text(change.id))return false;
   const keys=Object.keys(change).sort().join(",");
@@ -494,6 +499,14 @@ export function validAncillaryChange(change){
       case "append_timeline":case "append_inbox":
         return keys==="id,kind,text"&&uuid(change.id)&&typeof change.text==="string"&&change.text.trim()===change.text&&
           Array.from(change.text).length>0&&Array.from(change.text).length<=4000;
+      case "append_inbox_batch":
+        return keys==="id,items,kind"&&Array.isArray(change.items)&&change.items.length>=2&&change.items.length<=50&&
+          change.items.every(x=>object(x)&&Object.keys(x).sort().join(",")==="id,text"&&uuid(x.id)&&specialTextOk(x.text))&&
+          change.id===change.items[0].id&&new Set(change.items.map(x=>x.id)).size===change.items.length&&
+          change.items.reduce((n,x)=>n+Array.from(x.text).length,0)<=32000;
+      case "edit_timeline_text":case "edit_inbox_text":return keys==="id,kind,text"&&specialTextOk(change.text);
+      case "delete_timeline":case "delete_inbox":return keys==="id,kind";
+      case "set_timeline_loc":return keys==="id,kind,loc"&&specialLocOk(change.loc);
       case "set_timeline_done":return keys==="id,kind,on"&&typeof change.on==="boolean";
       case "set_inbox_day":return keys==="day,id,kind"&&validDay(change.day);
       case "set_inbox_loc":return keys==="id,kind,loc"&&typeof change.loc==="string"&&change.loc.trim()===change.loc&&
@@ -528,6 +541,8 @@ export function validAncillaryChange(change){
     typeof change.link==="string"&&change.link.startsWith("gl_")&&uuid(change.link.slice(3))&&safeGoalUrl(change.url)&&
     typeof change.name==="string"&&change.name===change.name.trim()&&change.name.length>0&&
     Array.from(change.name).length<=120&&!/[\u0000-\u001f\u007f-\u009f]/.test(change.name);
+  if(change.kind==="edit_goal_link")return keys==="id,kind,link,name,url"&&specialId(change.link)&&linkTitleOk(change.name)&&safeGoalUrl(change.url);
+  if(change.kind==="remove_goal_link")return keys==="id,kind,link"&&specialId(change.link);
   if(change.kind==="set_link_off")return keys==="id,kind,link,off"&&text(change.link)&&typeof change.off==="boolean";
   if(["set_goal","set_group"].includes(change.kind))
     return Object.keys(change).sort().join(",")==="id,item,kind,on"&&item(change.item)&&
@@ -691,6 +706,7 @@ export function eligibleAncillaryChange(row,change){
     const list=p?.specialState?.[timelineKind(change.kind)?"timeline":"inbox"];
     if(!list||list.revision>=Number.MAX_SAFE_INTEGER)return false;
     const row=list.items.find(x=>x.id===change.id);
+    if(change.kind==="append_inbox_batch")return change.items.every(x=>!list.items.some(i=>i.id===x.id));
     if(change.kind.startsWith("append_"))return !row;
     if(!row)return false;
     if(change.kind==="set_timeline_done")return row.done!==change.on;
@@ -729,11 +745,16 @@ export function eligibleAncillaryChange(row,change){
     if(previous===change.item)return false;
     return change.item===null||p.assignments.some(a=>a.item===change.item&&Array.isArray(a.goals)&&a.goals.includes(change.id));
   }
-  if(["add_goal_link","set_link_off"].includes(change.kind)){
+  if(goalLinkKinds.includes(change.kind)){
     const list=p?.goalDetails?.find(g=>g.id===change.id)?.links;
     if(!Array.isArray(list))return false;
-    return change.kind==="add_goal_link"?!list.some(l=>l.id===change.link||l.url===change.url):
-      list.some(l=>l.id===change.link&&l.off!==change.off);
+    if(change.kind==="add_goal_link")return !list.some(l=>l.id===change.link||l.url===change.url);
+    const link=list.find(l=>l.id===change.link);
+    if(!link)return false;
+    if(change.kind==="remove_goal_link")return true;
+    if(change.kind==="edit_goal_link")return link.kind==="web"&&!link.linked&&
+      (link.title!==change.name||link.url!==change.url)&&!list.some(l=>l.id!==change.link&&l.url===change.url);
+    return link.off!==change.off;
   }
   const goal=change.kind.endsWith("_goal");
   const list=goal?p?.goals:p?.groups;
@@ -1055,7 +1076,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // Keep the form attached until the write is confirmed so a storage
     // refusal cannot erase the user's input.
     status.textContent=newRecordKinds.includes(change.kind)?"Retaining new record draft…":
-      ["edit_record","refresh_tapal"].includes(change.kind)?"Retaining record edit draft…":"Retaining record layout draft…";
+      ["edit_record","refresh_tapal"].includes(change.kind)?"Retaining record edit draft…":specialKinds.includes(change.kind)?"Retaining Timeline/Inbox draft…":"Retaining record layout draft…";
     sync.disabled=true;
     const controls=Array.from(message.parentElement.querySelectorAll("input,select,textarea,button")).filter(el=>!el.disabled);
     for(const el of controls)el.disabled=true;
@@ -1262,6 +1283,23 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
             if(!validAncillaryChange(change)){alert("Enter text of at most 4000 characters.");return;}
             submitAncillary(ancillary,change);
           });
+        if(k==="inbox"){
+          const batch=document.createElement("section"),label=document.createElement("label"),input=document.createElement("textarea"),message=document.createElement("p");
+          label.textContent="Paste Inbox items (one per line) ";input.setAttribute("aria-label","Paste Inbox items");input.rows=4;label.append(input);batch.append(label);
+          message.setAttribute("role","status");batch.append(message);
+          const observed=ancillary;
+          taskControl(batch,"Add pasted Inbox items",ready()&&list.revision<Number.MAX_SAFE_INTEGER,()=>{
+            const lines=input.value.split(/\r\n|\r|\n/).map(x=>x.trim()).filter(Boolean);
+            if(lines.length===0)return;
+            const items=lines.map(text=>({id:crypto.randomUUID(),text}));
+            const change=items.length===1?{kind:"append_inbox",...items[0]}:{kind:"append_inbox_batch",id:items[0].id,items};
+            if(!validAncillaryChange(change)||lines.some(x=>!specialTextOk(x))){
+              message.textContent="Use at most 50 lines, 4000 characters per line and 32000 characters in total.";return;
+            }
+            retainNewRecord(observed,change,message);
+          });
+          specialPanel.append(batch);
+        }
         if(!specialDetails||specialDetails.revision!==ancillary.revision)continue;
         for(const x of specialDetails.details[k]){
           const line=document.createElement("div"),desc=document.createElement("span");
@@ -1271,6 +1309,26 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
             ready()&&eligibleAncillaryChange(ancillary,change),()=>{
               if(k==="timeline"||confirm("Move this Inbox item to Timeline? Its original record is retained in recovery history."))submitAncillary(ancillary,change);
             });
+          taskControl(line,"Edit text: "+x.text,ready()&&list.revision<Number.MAX_SAFE_INTEGER,()=>{
+            const value=prompt("Edit text:",x.text);
+            if(value===null||value.trim()===x.text)return;
+            const edit={kind:k==="timeline"?"edit_timeline_text":"edit_inbox_text",id:x.id,text:value.trim()};
+            if(!validAncillaryChange(edit)){alert("Enter nonempty text of at most 4000 characters.");return;}
+            submitAncillary(ancillary,edit);
+          });
+          taskControl(line,"Delete "+(k==="timeline"?"note: ":"Inbox item: ")+x.text,ready()&&list.revision<Number.MAX_SAFE_INTEGER,()=>{
+            if(confirm("Remove this one item? Its original record and position are retained in the operation receipt."))
+              submitAncillary(ancillary,{kind:k==="timeline"?"delete_timeline":"delete_inbox",id:x.id});
+          });
+          if(k==="timeline"){
+            taskControl(line,"Set Timeline place: "+x.text,ready()&&list.revision<Number.MAX_SAFE_INTEGER,()=>{
+              const value=prompt("Place (blank clears):",x.loc);
+              if(value===null||value.trim()===x.loc)return;
+              const edit={kind:"set_timeline_loc",id:x.id,loc:value.trim()};
+              if(!validAncillaryChange(edit)){alert("Invalid place.");return;}
+              submitAncillary(ancillary,edit);
+            });
+          }
           if(k==="inbox"){
             for(const field of ["day","loc"]){
               taskControl(line,(field==="day"?"Set day: ":"Set place: ")+x.text,ready()&&list.revision<Number.MAX_SAFE_INTEGER,()=>{
@@ -1593,6 +1651,17 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
                 const change={kind:"set_link_off",id:record.id,link:link.id,off:!link.off};
                 taskControl(line,(link.off?"Activate link: ":"Deactivate link: ")+link.title,
                   ready()&&eligibleAncillaryChange(row,change),()=>submitAncillary(row,change));
+                if(link.kind==="web"&&!link.linked)taskControl(line,"Edit link: "+link.title,ready(),()=>{
+                  const name=prompt("Link title:",link.title);if(name===null)return;
+                  const url=prompt("HTTP(S) link:",link.url);if(url===null)return;
+                  const edit={kind:"edit_goal_link",id:record.id,link:link.id,name:name.trim(),url:url.trim()};
+                  if(!eligibleAncillaryChange(row,edit)){alert("Use a changed title or unique HTTP(S) URL.");return;}
+                  submitAncillary(row,edit);
+                });
+                taskControl(line,"Remove link: "+link.title,ready(),()=>{
+                  if(confirm("Detach this reference from the goal? Its original link is retained in the operation receipt; the source Chat or Code record will not change."))
+                    submitAncillary(row,{kind:"remove_goal_link",id:record.id,link:link.id});
+                });
                 details.append(line);
               }
             }
@@ -1732,7 +1801,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     else if(!handoffState.clear)status.textContent="Review retained legacy evidence before editing.";
     else if(operations.length)status.textContent=isPrivateOp(op)?
       (op.status==="review"?"Private replacement not saved · acknowledge and re-enter if needed":"Private replacement receipt pending · sync to resolve"):
-      (op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record","refresh_tapal",...newRecordKinds,...recordLayoutKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
+      (op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record","refresh_tapal",...newRecordKinds,...recordLayoutKinds,...specialKinds,...goalLinkKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
     else status.textContent="Mixed checklist ready · other records retained";
   }
   sync.onclick=()=>run();

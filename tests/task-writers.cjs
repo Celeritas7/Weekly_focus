@@ -536,6 +536,15 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
     assert.equal(validAncillaryChange(bad),false);
   const malformedLinks=validateAncillaryRows([{...record,payload:{...record.payload,goalDetails:[{id:"g1",links:null},{id:"g2",links:[]}]}}],scope);
   assert.equal(eligibleAncillaryChange(malformedLinks,addLink),false);
+  const old=row.payload.goalDetails[0].links[0];
+  const edit={kind:"edit_goal_link",id:"g1",link:old.id,name:"Changed title",url:"https://example.invalid/changed"};
+  const remove={kind:"remove_goal_link",id:"g1",link:old.id};
+  assert(validAncillaryChange(edit));assert(validAncillaryChange(remove));assert(eligibleAncillaryChange(row,remove));
+  assert.equal(eligibleAncillaryChange(row,edit),old.kind==="web"&&!old.linked);
+  const web={...row,payload:{...row.payload,goalDetails:[{id:"g1",links:[{...old,kind:"web",linked:false}]},...row.payload.goalDetails.slice(1)]}};
+  assert(eligibleAncillaryChange(web,edit));assert(!eligibleAncillaryChange(web,{...edit,name:old.title,url:old.url}));
+  assert(!validAncillaryChange({...edit,cid:"foreign"}));assert(!validAncillaryChange({...edit,url:"javascript:alert(1)"}));
+  assert(!validAncillaryChange({...remove,source:true}));assert(!eligibleAncillaryChange(malformedLinks,remove));
   assert.equal(eligibleAncillaryChange(malformedLinks,rename),true);
   for(const rows of [[],[record,record],[{...record,owner_id:OTHER}],[{...record,epoch:OTHER}],
     [{...record,board_id:"another"}],[{...record,revision:0}],
@@ -624,13 +633,26 @@ test("Timeline/Inbox operations are exact typed edits, with scoped details outsi
   for(const change of [{...append,text:""},{...append,id:"n1"},{...complete,on:"true"},{...move,payload:{}},
     {kind:"set_inbox_day",id:"i1",day:"2026-02-29"},{kind:"set_inbox_day",id:"i1",day:"2026-12-32"},
     {kind:"set_inbox_day",id:"i1",day:"0000-01-01"},{kind:"set_inbox_loc",id:"i1",loc:"x".repeat(121)},
-    {kind:"delete_timeline",id:"n1"},{kind:"replace_inbox",id:"i1",items:[]}])
+    {kind:"delete_timeline",id:"n1",items:[]},{kind:"replace_inbox",id:"i1",items:[]}])
     assert.equal(validAncillaryChange(change),false);
   assert.equal(eligibleAncillaryChange(observed,{...complete,on:false}),false);
   assert.equal(eligibleAncillaryChange(observed,{...move,id:"missing"}),false);
   const held=validateAncillaryRows([{...row,payload:{...row.payload,specialState:{...state,timeline:null}}}],scope);
   assert.equal(eligibleAncillaryChange(held,move),false);
   assert.equal(eligibleAncillaryChange(held,append),false);
+  const batch={kind:"append_inbox_batch",id:EPOCH,items:[{id:EPOCH,text:"First item"},{id:"00000000-0000-4000-8000-000000000099",text:"Second item"}]};
+  for(const x of [batch,{kind:"delete_timeline",id:"n1"},{kind:"delete_inbox",id:"i1"},
+    {kind:"edit_timeline_text",id:"n1",text:"New text"},{kind:"edit_inbox_text",id:"i1",text:"New text"},
+    {kind:"set_timeline_loc",id:"n1",loc:"Office"}]){
+    assert(validAncillaryChange(x));assert(eligibleAncillaryChange(observed,x));
+  }
+  for(const x of [{...batch,id:"wrong"},{...batch,items:[batch.items[0],batch.items[0]]},{...batch,items:[batch.items[0]]},
+    {...batch,items:[batch.items[0],{...batch.items[1],text:""}]},
+    {...batch,items:[batch.items[0],{...batch.items[1],day:"2026-12-08"}]},
+    {kind:"edit_timeline_text",id:"n1",text:"\u0000"},{kind:"delete_inbox",id:"i1",force:true},
+    {kind:"set_timeline_loc",id:"n1",loc:"x".repeat(121)}])assert(!validAncillaryChange(x));
+  assert(!eligibleAncillaryChange(held,{kind:"delete_timeline",id:"n1"}));
+  assert(!eligibleAncillaryChange(observed,{kind:"delete_inbox",id:"missing"}));
   const details={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{
     timeline:[{id:"n1",text:"Private note",ts:"2026-12-07T09:00",loc:"Home",done:false}],
     inbox:[{id:"i1",text:"Private task",day:"",loc:""},{id:"i2",text:"Retain",day:"",loc:""}]}};
