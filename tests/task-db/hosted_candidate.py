@@ -346,7 +346,7 @@ def check_hosted_candidate(admin,connect,pwd):
                              values(%s,'retired-evidence',%s,%s,%s,'{}',1)""",(FIRST,EPOCH,ITEM,UUID(int=100)))
             admin.execute("""insert into wf_revision_private.roadmap_requests(user_id,board_id,epoch,seq,item_key,sub_id,base,kind)
                              values(%s,'pending-inbox',%s,'1',%s,'leaf',1,'task.done')""",(FIRST,EPOCH,ITEM))
-            for board in ("unknown","mismatch","no-inventory","project-no-inventory","shared"):
+            for board in ("unknown","mismatch","no-inventory","project-no-inventory","shared","state-orphan","state-ambiguous","state-malformed"):
                 if board not in ("no-inventory","project-no-inventory"):
                     admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps) values(%s,%s,%s::jsonb)",
                                   (FIRST,board,json.dumps([card])))
@@ -354,6 +354,15 @@ def check_hosted_candidate(admin,connect,pwd):
                 records=[(ITEM,payload)]
                 if board!="project-no-inventory":
                     records.append(("__unknown" if board=="unknown" else "__board",{"retain":True}))
+                if board=="state-orphan":
+                    # A same-named definition on another board is not authority.
+                    records.append(("routine:routine-old",{"streak":1}))
+                elif board=="state-ambiguous":
+                    records[1]=("__board",{"meta":{"places":[{"id":"p"},{"id":"p"}]}})
+                    records.append(("place:p",{"done":{}}))
+                elif board=="state-malformed":
+                    records[1]=("__board",{"meta":{"routines":[{"id":"r"}]}})
+                    records.append(("routine:r",[]))
                 for key,value in records:
                     admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,%s,%s::jsonb)",
                                   (FIRST,board,key,json.dumps(value)))
@@ -413,7 +422,7 @@ def check_hosted_candidate(admin,connect,pwd):
             assert db.execute("select * from public.wf_rev_read_scope(%s)",(BOARD,)).fetchone()==(UUID(FIRST),BOARD,EPOCH,1,"revision")
             assert db.execute("select * from public.wf_rev_read_scope('legacy')").fetchone()==(UUID(FIRST),"legacy",None,1,"legacy")
             assert db.execute("select * from public.wf_rev_read_scope('unsupported')").fetchone()==(UUID(FIRST),"unsupported",EPOCH,1,"mixed")
-            for board in ("unknown","mismatch","no-inventory","project-no-inventory","shared","incomplete"):
+            for board in ("unknown","mismatch","no-inventory","project-no-inventory","shared","incomplete","state-orphan","state-ambiguous","state-malformed"):
                 assert db.execute("select * from public.wf_rev_read_scope(%s)",(board,)).fetchone()==(UUID(FIRST),board,EPOCH,1,"held"),board
                 assert not db.execute("select * from public.wf_rev_read_mixed(%s)",(board,)).fetchall()
             assert not db.execute("select * from public.wf_rev_read_mixed(%s)",(BOARD,)).fetchall()
@@ -426,11 +435,19 @@ def check_hosted_candidate(admin,connect,pwd):
             unchanged_second=(UUID(FIRST),"unsupported",EPOCH,OTHER,second["name"],1,original)
             assert projection==[(UUID(FIRST),"unsupported",EPOCH,ITEM,card["name"],1,original),
                                 unchanged_second],projection
+            for board in ("state-orphan","state-ambiguous","state-malformed"):
+                assert not db.execute("select * from public.wf_rev_read_board_extras(%s)",(board,)).fetchall()
+            denied(db,"select wf_revision_private.retained_definition_state_ok('routine:r','{}',false,'{}')")
+            for key in ("routine:routine-old","place:place-old"):
+                denied(db,"update public.weekly_focus_entries set payload='{}' where board_id='unsupported' and item_key=%s",(key,))
+                denied(db,"delete from public.weekly_focus_entries where board_id='unsupported' and item_key=%s",(key,))
+            denied(db,"insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported','routine:foreign','{}')",(FIRST,))
+            print("PASS A2C linked state admission: exact definition-linked rows coexist read-only; orphan, duplicate and malformed state held")
             assert db.execute("select * from public.wf_rev_read_mount('incomplete')").fetchall()==[]
             for board in ("retired-evidence","pending-inbox"):
                 assert db.execute("select * from public.wf_rev_read_scope(%s)",(board,)).fetchone()==(UUID(FIRST),board,None,1,"held")
             denied(db,"select * from wf_revision_private.read_scope(%s)",(BOARD,))
-            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported","unknown","mismatch","no-inventory","project-no-inventory","shared","mixed-due","mixed-address"}
+            assert set(x[0] for x in db.execute("select * from public.wf_rev_list_mount_boards()"))=={BOARD,"unsupported","unknown","mismatch","no-inventory","project-no-inventory","shared","mixed-due","mixed-address","state-orphan","state-ambiguous","state-malformed"}
             # The mixed projection does not include Cost, unmatched cards,
             # group membership or board metadata. Full lifecycle stays held.
             assert db.execute("select payload->'unsupported' from public.wf_rev_read_lifecycle('unsupported')").fetchone()==(True,)

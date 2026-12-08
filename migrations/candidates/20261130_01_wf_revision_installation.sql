@@ -216,6 +216,33 @@ $$;
 REVOKE ALL ON FUNCTION wf_revision_private.unsupported(uuid,text) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION wf_revision_private.unsupported(uuid,text) TO wf_revision_writer;
 
+-- Recognize only existing, intact routine/place state linked to exactly
+-- one definition on the same board. State contents remain opaque and the
+-- row fence continues to prohibit these writes, inserts and removals.
+CREATE FUNCTION wf_revision_private.retained_definition_state_ok(p_key text,p_state jsonb,p_removed boolean,p_board jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE section text; def_id text; defs jsonb;
+BEGIN
+ IF p_removed IS DISTINCT FROM false OR jsonb_typeof(p_state) IS DISTINCT FROM 'object'
+    OR p_key IS NULL OR p_key !~ '^(routine|place):.+$'
+    OR jsonb_typeof(p_board->'meta') IS DISTINCT FROM 'object' THEN RETURN false; END IF;
+ section:=CASE WHEN left(p_key,8)='routine:' THEN 'routines' ELSE 'places' END;
+ def_id:=substr(p_key,strpos(p_key,':')+1);
+ IF length(def_id) NOT BETWEEN 1 AND 256 OR def_id ~ '[[:cntrl:]]|^[[:space:]]|[[:space:]]$' THEN RETURN false; END IF;
+ defs:=p_board#>ARRAY['meta',section];
+ IF jsonb_typeof(defs) IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(defs) d
+     WHERE jsonb_typeof(d) IS DISTINCT FROM 'object'
+        OR jsonb_typeof(d->'id') IS DISTINCT FROM 'string'
+        OR length(d->>'id') NOT BETWEEN 1 AND 256
+        OR d->>'id' ~ '[[:cntrl:]]|^[[:space:]]|[[:space:]]$')
+    OR (SELECT count(DISTINCT d->>'id') FROM jsonb_array_elements(defs) d)<>jsonb_array_length(defs)
+    THEN RETURN false; END IF;
+ RETURN (SELECT count(*) FROM jsonb_array_elements(defs) d WHERE d->>'id'=def_id)=1;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.retained_definition_state_ok(text,jsonb,boolean,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.retained_definition_state_ok(text,jsonb,boolean,jsonb) TO wf_revision_writer;
+
 -- A2C: typed checklist edits of a single ordinary, mapped checklist need not rewrite
 -- or convert co-resident board metadata, Vault/Code, reviews, Cost or groups.
 -- This is deliberately NOT a mixed-board mount/admission decision. Unknown
@@ -228,7 +255,10 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog 
    WHERE e.user_id=p_owner AND e.board_id=p_board
      AND e.item_key !~ '^(app|study|office):.+$'
      AND e.item_key NOT IN ('__board','__timeline','__inbox')
-     AND e.item_key !~ '^(__v|__c|__week_review):.+$')
+     AND e.item_key !~ '^(__v|__c|__week_review):.+$'
+     AND NOT EXISTS(SELECT FROM public.weekly_focus_entries b
+       WHERE b.user_id=e.user_id AND b.board_id=e.board_id AND b.item_key='__board' AND NOT b.removed
+         AND wf_revision_private.retained_definition_state_ok(e.item_key,e.payload,e.removed,b.payload)))
  AND NOT EXISTS(SELECT FROM public.weekly_focus_entries e
    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(e.payload->'subtasks')='array'
      THEN e.payload->'subtasks' ELSE '[]'::jsonb END) t

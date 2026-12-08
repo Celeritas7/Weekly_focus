@@ -21,3 +21,6 @@ Base: merged PR #145 / e7e54eab2fe67f237d2a625aa434456b5c42bf5e, all four requir
 9. Final consolidated hosted qualification.
 
 A1 Roadmap runs independently; A2D device acceptance and hosted installation/activation require separate approval. Both guards remain UNQUALIFIED; release switch remains false. No hosted changes, new paid service, automatic merge or live migration.
+
+## Admission correction
+The PostgreSQL 17.6 rehearsal exposed that routine/place state fixtures were classified as unknown mixed-board rows. Admit only nonremoved object state records whose exact ID resolves uniquely in the corresponding same-owner, same-board definition array. Other unknown row kinds, missing/duplicate definitions, malformed state and shared tasks remain held. State payloads remain opaque; existing writer fence and full-lifecycle restrictions are unchanged. Added positive scope/projection, state-write denial and orphan/ambiguous/malformed scope tests. No live qualification performed.
