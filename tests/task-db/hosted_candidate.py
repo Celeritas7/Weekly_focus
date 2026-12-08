@@ -129,7 +129,16 @@ def check_hosted_candidate(admin,connect,pwd):
     second_goal={"id":"go_second","name":"Other goal","ord":5}
     inline_vault={"id":"inline","cat":"note","f":{"t":"Inline title","body":"SYNTHETIC_INLINE_ONLY"}}
     original_meta={"targetOrder":[ITEM,OTHER],"meta":{"goals":[goal,second_goal],"fgLead":{"go_first":ITEM},"wish":[{"id":"keep","done":False}],"cvault":[inline_vault]},"u":7,"b":"fixture"}
+    old_personal={"id":"personal-old","t":"SYNTHETIC private link","url":"C:\\Synthetic\\Project folder","extension":{"keep":True}}
+    old_routine={"id":"routine-old","name":"Original routine","days":[1,3,5],"cat":"Study","mode":"personal",
+        "links":[{"label":"Original link","url":"https://example.invalid/routine","extension":{"keep":True}}],"extension":{"keep":True}}
+    old_place={"id":"place-old","name":"Original place","lat":12.5,"lng":34.5,"rad":650,
+        "ask":{"d":4,"t":"18:00","extension":"keep"},"items":[{"id":"pi-old","t":"Original checklist","extension":{"keep":True}}]}
+    original_meta["meta"].update(links=[old_personal],routines=[old_routine],places=[old_place])
     admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported','__board',%s::jsonb)",(FIRST,json.dumps(original_meta)))
+    for key,payload in (("routine:routine-old",{"streak":4,"doneDate":"2026-12-07","hist":["2026-12-07"],"u":22,"extension":{"keep":True}}),
+                        ("place:place-old",{"plan":"2026-12-08","done":{"pi-old":True},"askedDate":"2026-12-07","u":23,"extension":{"keep":True}})):
+        admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported',%s,%s::jsonb)",(FIRST,key,json.dumps(payload)))
     admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,note,hue,ord,focus) values(%s,'unsupported','g','Original group','Retain note',90,2,true),(%s,'unsupported','g2','Other group','Keep other',30,4,false)",(FIRST,FIRST))
     admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,ord,archived_at) values(%s,'unsupported','g3','Archived group',7,now())",(FIRST,))
     admin.execute("insert into public.weekly_focus_group_apps(user_id,board_id,item_key,group_id) values(%s,'unsupported',%s,'g'),(%s,'unsupported',%s,'g2'),(%s,'unsupported',%s,'g2'),(%s,'unsupported',%s,'g3')",(FIRST,ITEM,FIRST,ITEM,FIRST,OTHER,FIRST,OTHER))
@@ -298,7 +307,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==22
+    assert len(endpoints)==23
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -1529,6 +1538,85 @@ def check_hosted_candidate(admin,connect,pwd):
             assert db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key not in ('__timeline','__inbox','__board') order by item_key").fetchall()==other_rows
             print("PASS A2C ancillary: atomic Inbox paste, exact note edit/place/removal, goal edit and detach, replay and source preservation")
 
+            # Board definitions, not separate streak or place state writers.
+            def extras(board="unsupported"):
+                return db.execute("select * from public.wf_rev_read_board_extras(%s)",(board,)).fetchone()
+            base=ancillary()[3]
+            assert base==67
+            initial_extra=extras()
+            assert initial_extra[:4]==(UUID(FIRST),"unsupported",EPOCH,base)
+            assert initial_extra[4]["links"]==[{k:old_personal[k] for k in ("id","t","url")}]
+            assert initial_extra[4]["routines"][0]["links"]==[{"label":"Original link","url":"https://example.invalid/routine"}]
+            assert initial_extra[4]["places"][0]["coords"]==[12.5,34.5] and initial_extra[4]["places"][0]["ask"]=={"d":4,"t":"18:00"}
+            assert "extension" not in json.dumps(initial_extra[4])
+            assert "SYNTHETIC private link" not in json.dumps(ancillary()[4])
+            assert extras("legacy") is None
+            assert extras("mixed-due")[4]=={"links":[],"routines":[],"places":[]}
+            denied(db,"select wf_revision_private.extra_rows('{}','links')")
+            before_defs=saved_record("__board")
+            before_states=db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key<>'__board' order by item_key").fetchall()
+            def extra_change(n,base,kind,section,id,**kw):
+                return rename_meta(n,base,dict(kind=kind,section=section,id=id,**kw))
+            link_new_id=str(UUID(int=5400));routine_new_id=str(UUID(int=5401));place_new_id=str(UUID(int=5402));item_new_id=str(UUID(int=5403))
+            link_new={"id":link_new_id,"t":"New link","url":"https://example.invalid/personal"}
+            routine_new={"id":routine_new_id,"name":"New routine","cat":"","days":[0,6],"mode":"office","links":[]}
+            place_new={"id":place_new_id,"name":"New place","items":[]}
+            bad_cases=[
+              dict(kind="edit_board_extra",section="places",id="place-old",field="coords",value=[91,0]),
+              dict(kind="edit_board_extra",section="places",id="place-old",field="coords",value={"lat":1}),
+              dict(kind="edit_board_extra",section="places",id="place-old",field="name",value="Other"),
+              dict(kind="edit_board_extra",section="routines",id="routine-old",field="days",value=[1,1]),
+              dict(kind="edit_board_extra",section="routines",id="routine-old",field="days",value=[7]),
+              dict(kind="edit_board_extra",section="links",id="personal-old",field="url",value="javascript:alert(1)"),
+              dict(kind="create_board_extra",section="routines",id=routine_new_id,value={**routine_new,"streak":0}),
+              dict(kind="create_board_extra",section="places",id=place_new_id,value={**place_new,"items":[{"id":"new","t":"x"}]}),
+              dict(kind="remove_board_link",section="places",id="place-old"),
+              dict(kind="append_place_item",section="places",id="place-old",value={"id":item_new_id,"t":"x","done":True})]
+            for i,bad in enumerate(bad_cases):
+                assert rename_meta(5410+i,base,bad)==("refused",None),bad
+            assert extra_change(5420,base,"edit_board_extra","places","place-old",field="ask",value=None)==("blocked",base)
+            assert extra_change(5421,base,"create_board_extra","places",place_new_id,value={**place_new,"name":"ORIGINAL PLACE"})==("blocked",base)
+            assert saved_record("__board")==before_defs
+            assert extra_change(5422,base-1,"create_board_extra","links",link_new_id,value=link_new)==("conflict",base)
+            commands=[
+              ("create_board_extra","links",link_new_id,{"value":link_new}),
+              ("edit_board_extra","links","personal-old",{"field":"t","value":"Revised PC link"}),
+              ("edit_board_extra","links","personal-old",{"field":"url","value":"D:\\Synthetic\\New folder"}),
+              ("remove_board_link","links",link_new_id,{}),
+              ("create_board_extra","routines",routine_new_id,{"value":routine_new}),
+              ("edit_board_extra","routines","routine-old",{"field":"name","value":"Revised routine"}),
+              ("edit_board_extra","routines","routine-old",{"field":"days","value":[1,2,6]}),
+              ("edit_board_extra","routines","routine-old",{"field":"cat","value":"Revised study"}),
+              ("edit_board_extra","routines","routine-old",{"field":"mode","value":"office"}),
+              ("append_routine_link","routines","routine-old",{"value":{"label":"Second","url":"https://example.invalid/second"}}),
+              ("edit_routine_link","routines","routine-old",{"position":0,"value":{"label":"Revised","url":"https://example.invalid/revised-routine"}}),
+              ("remove_routine_link","routines","routine-old",{"position":1}),
+              ("create_board_extra","places",place_new_id,{"value":place_new}),
+              ("edit_board_extra","places","place-old",{"field":"coords","value":[20.1,-30.2]}),
+              ("edit_board_extra","places","place-old",{"field":"ask","value":{"d":5,"t":"20:00"}}),
+              ("append_place_item","places","place-old",{"value":{"id":item_new_id,"t":"New checklist"}}),
+              ("edit_place_item","places","place-old",{"value":{"id":"pi-old","t":"Revised checklist"}}),
+              ("edit_board_extra","places",place_new_id,{"field":"coords","value":[10,20]}),
+              ("edit_board_extra","places",place_new_id,{"field":"coords","value":None}),
+              ("edit_board_extra","places",place_new_id,{"field":"ask","value":{"d":0,"t":"09:00"}}),
+              ("edit_board_extra","places",place_new_id,{"field":"ask","value":None})]
+            for i,(kind,section,id,kw) in enumerate(commands):
+                assert extra_change(5430+i,base+i,kind,section,id,**kw)==("applied",base+i+1),(kind,section,id,kw)
+            assert extra_change(5430,base,"create_board_extra","links",link_new_id,value=link_new)==("replayed",base+1)
+            assert extra_change(5430,base,"create_board_extra","links",link_new_id,value={**link_new,"t":"Changed"})==("id-reused",base+len(commands))
+            expected_defs=json.loads(json.dumps(before_defs[1]))
+            expected_defs["meta"]["links"]=[{**old_personal,"t":"Revised PC link","url":"D:\\Synthetic\\New folder"}]
+            expected_defs["meta"]["routines"]=[{**old_routine,"name":"Revised routine","days":[1,2,6],"cat":"Revised study","mode":"office",
+                "links":[{**old_routine["links"][0],"label":"Revised","url":"https://example.invalid/revised-routine"}]},routine_new]
+            expected_defs["meta"]["places"]=[{**old_place,"lat":20.1,"lng":-30.2,"ask":{**old_place["ask"],"d":5,"t":"20:00"},
+                "items":[{**old_place["items"][0],"t":"Revised checklist"},{"id":item_new_id,"t":"New checklist"}]},place_new]
+            assert saved_record("__board")==(before_defs[0]+len(commands),expected_defs)
+            assert db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key<>'__board' order by item_key").fetchall()==before_states
+            denied(db,"update public.weekly_focus_entries set payload='{}' where board_id='unsupported' and item_key='routine:routine-old'")
+            assert "extension" not in json.dumps(extras()[4])
+            print("PASS A2C personal links, routine and place definitions: exact typed transitions, original state/history references and scoped projection")
+
+
 
 
 
@@ -1556,6 +1644,8 @@ def check_hosted_candidate(admin,connect,pwd):
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
+            assert not db.execute("select * from public.wf_rev_read_board_extras('unsupported')").fetchall()
+            assert extra_change(5499,88,"remove_board_link","links","personal-old")==("refused",None)
             assert create(5249,25,dict(kind="remove_record_folder",id="new custom folder",active=0,trash=0))==("refused",None)
             assert not db.execute("select * from public.wf_rev_read_tapal_refs('mixed-address')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_editor('unsupported','__v:restore')").fetchall()
@@ -1603,7 +1693,10 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(130,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(151,)
+    assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5433),)).fetchone()==(
+        {"section":"links","id":link_new_id,"previous":link_new,"previousPresent":True,"position":1,"sectionPresent":True},)
+    assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5440),)).fetchone()[0]["previous"]["links"][0]==old_routine["links"][0]
     assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5325),)).fetchone()==(
         {"key":"__timeline","record":{**before_tl[1]["notes"][0],"t":"Revised note","loc":"Library"},"position":0},)
     assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5326),)).fetchone()==(

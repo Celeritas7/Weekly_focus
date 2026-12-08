@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the twenty-two namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the twenty-three namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,22);assert.equal(client.from,undefined);
+  assert.equal(calls.length,23);assert.equal(client.from,undefined);
 });
 
 
@@ -977,4 +977,33 @@ test("Tapal imports and refreshes use a strict source grammar and never inject a
   assert.throws(()=>validateTapalRefs([{...row,owner_id:OTHER}],scope,current),/changed/);
   assert.throws(()=>validateTapalRefs([{...row,revision:4}],scope,current),/changed/);
   assert.throws(()=>validateTapalRefs([{...row,payload:{ready:true,refs:[ref,ref]}}],scope,current),/held/);
+});
+
+test("board definition grammar and on-demand projection hold unsafe replacements",async()=>{
+  const {validBoardExtraChange,validAncillaryChange,eligibleAncillaryChange,validateBoardExtras}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH},observed={revision:7,payload:{}};
+  const payload={links:[{id:"old-link",t:"Original",url:"C:\\Synthetic\\folder"}],
+    routines:[{id:"old-routine",name:"Routine",cat:"",mode:"personal",days:[1,5],links:[{label:"Old",url:"https://example.invalid"}]}],
+    places:[{id:"old-place",name:"Place",coords:[10,20],ask:{d:1,t:"18:00"},items:[{id:"item-old",t:"Original"}]}]};
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload};
+  assert.deepEqual(validateBoardExtras([row],scope,observed),payload);
+  const newLink={kind:"create_board_extra",section:"links",id:EPOCH,value:{id:EPOCH,t:"New",url:"C:\\Synthetic\\New folder"}};
+  const newRoutine={kind:"create_board_extra",section:"routines",id:EPOCH,value:{id:EPOCH,name:"New",cat:"",mode:"personal",days:[1,3],links:[]}};
+  const newPlace={kind:"create_board_extra",section:"places",id:EPOCH,value:{id:EPOCH,name:"New",items:[]}};
+  const edit=(section,id,field,value)=>({kind:"edit_board_extra",section,id,field,value});
+  const place=edit("places","old-place","coords",[20,-45]);
+  const item={kind:"edit_place_item",section:"places",id:"old-place",value:{id:"item-old",t:"Revised"}};
+  const link={kind:"edit_routine_link",section:"routines",id:"old-routine",position:0,value:{label:"Updated",url:"https://example.invalid/new"}};
+  for(const c of [newLink,newRoutine,newPlace,place,{...place,value:null},item,link,
+    edit("routines","old-routine","days",[0,6]),edit("places","old-place","ask",{d:2,t:"12:34"}),
+    {kind:"remove_board_link",section:"links",id:"old-link"}]){
+    assert(validBoardExtraChange(c));assert(validAncillaryChange(c));assert(eligibleAncillaryChange(observed,c));
+  }
+  for(const c of [{...newLink,value:{...newLink.value,url:"javascript:alert(1)"}},{...newRoutine,value:{...newRoutine.value,streak:0}},
+    {...place,value:[91,0]},{...place,value:[1,"2"]},{...place,field:"name",value:"Other"},{...link,position:-1},
+    {...item,value:{...item.value,done:false}},edit("routines","old-routine","days",[1,1]),
+    edit("places","old-place","ask",{d:1,t:"25:00"}),{kind:"remove_board_link",section:"places",id:"old-place"}])assert(!validAncillaryChange(c));
+  for(const bad of [{...row,owner_id:OTHER},{...row,revision:8},{...row,payload:{...payload,links:[{...payload.links[0],extension:"secret"}]}},
+    {...row,payload:{...payload,places:[{...payload.places[0],items:[payload.places[0].items[0],payload.places[0].items[0]]}]}}])
+    assert.throws(()=>validateBoardExtras([bad],scope,observed),/Board definitions need review/);
 });
