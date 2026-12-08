@@ -344,11 +344,15 @@ def check_mounted_revision(connect,browser):
                     c=args["p_change"]
                     category="goals" if c["kind"].endswith("_goal") else "groups"
                     records=ancillary_records[category]
-                    if c["kind"] in ("append_timeline","append_inbox","set_timeline_done","set_inbox_day","set_inbox_loc","move_inbox_to_timeline"):
-                        k="timeline" if c["kind"] in ("append_timeline","set_timeline_done") else "inbox"
+                    if c["kind"] in ("append_timeline","append_inbox","append_inbox_batch","set_timeline_done","set_timeline_loc","edit_timeline_text","edit_inbox_text","delete_timeline","delete_inbox","set_inbox_day","set_inbox_loc","move_inbox_to_timeline"):
+                        k="timeline" if c["kind"] in ("append_timeline","set_timeline_done","set_timeline_loc","edit_timeline_text","delete_timeline") else "inbox"
                         state=ancillary_records["specialState"][k]
                         details=special_details[k]
-                        if c["kind"].startswith("append_"):
+                        if c["kind"]=="append_inbox_batch":
+                            assert set(c)=={"kind","id","items"} and c["id"]==c["items"][0]["id"]
+                            assert len(c["items"])>=2 and not ({x["id"] for x in c["items"]}&{x["id"] for x in details})
+                            details.extend(dict(id=x["id"],text=x["text"],loc="",day="") for x in c["items"])
+                        elif c["kind"].startswith("append_"):
                             assert set(c)=={"kind","id","text"} and not any(x["id"]==c["id"] for x in details)
                             item={"id":c["id"],"text":c["text"],"loc":""}
                             if k=="timeline": item.update(ts="2026-12-07T12:00",done=False)
@@ -358,7 +362,9 @@ def check_mounted_revision(connect,browser):
                             item=next(x for x in details if x["id"]==c["id"])
                             if c["kind"]=="set_timeline_done": item["done"]=c["on"]
                             elif c["kind"]=="set_inbox_day": item["day"]=c["day"]
-                            elif c["kind"]=="set_inbox_loc": item["loc"]=c["loc"]
+                            elif c["kind"] in ("set_inbox_loc","set_timeline_loc"): item["loc"]=c["loc"]
+                            elif c["kind"] in ("edit_timeline_text","edit_inbox_text"): item["text"]=c["text"]
+                            elif c["kind"] in ("delete_timeline","delete_inbox"): details.remove(item)
                             else:
                                 assert c["kind"]=="move_inbox_to_timeline" and set(c)=={"kind","id"}
                                 details.remove(item)
@@ -456,11 +462,19 @@ def check_mounted_revision(connect,browser):
                             assert c["id"] in ancillary_records["assignments"][0]["goals"]
                             leads[c["id"]]=ITEM
                         ancillary_records["assignments"][0]["leadGoals"]=sorted(k for k,v in leads.items() if v==ITEM)
-                    elif c["kind"] in ("add_goal_link","set_link_off"):
+                    elif c["kind"] in ("add_goal_link","set_link_off","edit_goal_link","remove_goal_link"):
                         links=next(g["links"] for g in ancillary_records["goalDetails"] if g["id"]==c["id"])
                         if c["kind"]=="add_goal_link":
                             assert set(c)=={"id","kind","link","name","url"}
                             links.append(dict(id=c["link"],title=c["name"],url=c["url"],kind="web",off=False,linked=False))
+                        elif c["kind"]=="edit_goal_link":
+                            assert set(c)=={"id","kind","link","name","url"}
+                            item=next(l for l in links if l["id"]==c["link"])
+                            assert item["kind"]=="web" and not item["linked"]
+                            item.update(title=c["name"],url=c["url"])
+                        elif c["kind"]=="remove_goal_link":
+                            assert set(c)=={"id","kind","link"}
+                            links.remove(next(l for l in links if l["id"]==c["link"]))
                         else:
                             assert set(c)=={"id","kind","link","off"}
                             next(l for l in links if l["id"]==c["link"])["off"]=c["off"]
@@ -1559,6 +1573,60 @@ def check_mounted_revision(connect,browser):
         assert custom_flags[key]==[] and "custom:0:value" not in private_values[key]
         assert private_values[key]["cred_pw"]=="SYNTHETIC_CREATED_PASSWORD"
         assert record_order["vault"]==before_order+[key[4:]]
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        # Original operation identity survives a lost bulk append response.
+        load_special()
+        pc.get_by_label("Paste Inbox items",exact=True).fill("SYNTHETIC Paste first\n\nSYNTHETIC Paste second")
+        ancillary_drop_reply.add("append_inbox_batch")
+        click(pc,"Add pasted Inbox items")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending)==1 and pending[0]["intent"]["change"]["kind"]=="append_inbox_batch"
+        original_batch=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_batch
+        assert [x["text"] for x in special_details["inbox"]].count("SYNTHETIC Paste first")==1
+        assert "SYNTHETIC Paste first" not in pc.evaluate("JSON.stringify(localStorage)")
+        load_special()
+        pc.once("dialog",lambda d:d.accept("Edited note"))
+        click(pc,"Edit text: SYNTHETIC Timeline note")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_special()
+        pc.once("dialog",lambda d:d.accept("Library"))
+        click(pc,"Set Timeline place: Edited note")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_special()
+        pc.once("dialog",lambda d:d.dismiss())
+        click(pc,"Delete note: Edited note")
+        assert next(x for x in special_details["timeline"] if x["id"]=="note-old")["loc"]=="Library"
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Delete note: Edited note")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert not any(x["id"]=="note-old" for x in special_details["timeline"])
+        load_special()
+        pc.once("dialog",lambda d:d.accept("Revised pasted item"))
+        click(pc,"Edit text: SYNTHETIC Paste first")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_special()
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Delete Inbox item: Revised pasted item")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert not any(x["text"]=="Revised pasted item" for x in special_details["inbox"])
+        goal_detail()
+        answers=iter(["Revised browser link","https://example.invalid/revised-browser"])
+        pc.on("dialog",link_prompt)
+        try:
+            click(pc,"Edit link: Browser reference")
+        finally:
+            pc.remove_listener("dialog",link_prompt)
+        status(pc,"Mixed checklist ready · other records retained")
+        assert browser_links[0]["title"]=="Revised browser link"
+        goal_detail()
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Remove link: Revised browser link")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert browser_links==[]
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
