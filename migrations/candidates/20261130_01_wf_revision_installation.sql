@@ -3344,7 +3344,7 @@ BEGIN
  IF NOT coalesce(wf_revision_private.activity_intent_ok(c),false)
     OR p_now IS NULL OR c->>'day' IS DISTINCT FROM day
     OR p_def IS NULL OR p_def->'id' IS DISTINCT FROM c->'id'
-    OR p_key IS DISTINCT FROM (CASE WHEN k='set_routine_done' THEN 'routine:' ELSE 'place:' END)||c->>'id'
+    OR p_key IS DISTINCT FROM ((CASE WHEN k='set_routine_done' THEN 'routine:' ELSE 'place:' END)||(c->>'id'))
     OR NOT wf_revision_private.activity_state_ok(p_key,p_old,day) THEN RETURN NULL; END IF;
  on_value:=(c->>'on')::boolean;
  IF k='set_routine_done' THEN
@@ -3396,7 +3396,7 @@ BEGIN
    IF jsonb_typeof(p_def->'ask') IS DISTINCT FROM 'object'
       OR (p_def#>>'{ask,d}')::int<>extract(dow FROM p_now)::int
       OR to_char(p_now,'HH24:MI')<p_def#>>'{ask,t}'
-      OR coalesce(p_old->>'askedDate','')>=day OR p_old->>'plan'=day THEN RETURN NULL; END IF;
+      OR coalesce(p_old->>'askedDate','')>=day OR coalesce(p_old->>'plan','')=day THEN RETURN NULL; END IF;
    IF on_value AND coalesce(p_old->>'plan','')>day THEN RETURN NULL; END IF;
    RETURN p_old||jsonb_build_object('askedDate',day)||CASE WHEN on_value THEN jsonb_build_object('plan',day) ELSE '{}'::jsonb END;
  END IF;
