@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the twenty-three namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the twenty-four namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,23);assert.equal(client.from,undefined);
+  assert.equal(calls.length,24);assert.equal(client.from,undefined);
 });
 
 
@@ -1006,4 +1006,27 @@ test("board definition grammar and on-demand projection hold unsafe replacements
   for(const bad of [{...row,owner_id:OTHER},{...row,revision:8},{...row,payload:{...payload,links:[{...payload.links[0],extension:"secret"}]}},
     {...row,payload:{...payload,places:[{...payload.places[0],items:[payload.places[0].items[0],payload.places[0].items[0]]}]}}])
     assert.throws(()=>validateBoardExtras([bad],scope,observed),/Board definitions need review/);
+});
+
+test("routine/place activity pins date and row version; on-demand projection rejects extra data",async()=>{
+  const {validBoardActivityChange,validAncillaryChange,eligibleAncillaryChange,validateBoardActivity}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH},observed={revision:7,payload:{}};
+  const day="2026-12-08",r={kind:"set_routine_done",id:"r",base:3,day,on:true};
+  const p={kind:"set_place_check",id:"p",base:1,day,item:"item",on:false};
+  for(const c of [r,{...r,on:false},p,{kind:"set_place_plan",id:"p",base:0,day,on:true},
+    {kind:"reset_place_checks",id:"p",base:1,day},{kind:"answer_place_checkin",id:"p",base:1,day,on:false}]){
+    assert(validBoardActivityChange(c));assert(validAncillaryChange(c));assert(eligibleAncillaryChange(observed,c));
+  }
+  for(const c of [{...r,day:""},{...r,day:"2026-02-30"},{...r,base:-1},{...r,base:1.1},{...r,base:Number.MAX_SAFE_INTEGER},
+    {...r,streak:100},{...p,item:123},{...p,on:1},{...p,done:{}}])assert(!validAncillaryChange(c));
+  const payload={day,routines:[{id:"r",name:"Routine",revision:3,state:{done:false,streak:2,recent:["2026-12-07"],scheduled:true,canComplete:true,canReopen:false}}],
+    places:[{id:"p",name:"Place",revision:1,state:{plan:null,askedDate:null,items:[{id:"item",text:"Check",done:true}],
+      canPlan:true,canUnplan:false,canReset:true,canYes:false,canNo:false}}]};
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload};
+  assert.deepEqual(validateBoardActivity([row],scope,observed),payload);
+  assert.deepEqual(validateBoardActivity([{...row,payload:{...payload,routines:null,places:[{...payload.places[0],state:null}]}}],scope,observed).routines,null);
+  for(const bad of [{...row,owner_id:OTHER},{...row,revision:8},{...row,payload:{...payload,day:""}},
+    {...row,payload:{...payload,routines:[{...payload.routines[0],state:{...payload.routines[0].state,prev:{secret:true}}}]}},
+    {...row,payload:{...payload,places:[{...payload.places[0],state:{...payload.places[0].state,canReset:false}}]}}])
+    assert.throws(()=>validateBoardActivity([bad],scope,observed),/Routine\/place activity needs review/);
 });
