@@ -801,7 +801,7 @@ def check_hosted_candidate(admin,connect,pwd):
                 "inbox":[{"id":"inbox-old","text":inbox_note["t"],"day":"","loc":""},
                          {"id":"inbox-sibling","text":inbox_sibling["t"],"day":"","loc":""}]})
             assert special_details("legacy") is None
-            assert special_details("mixed-due")[4]=={"timeline":None,"inbox":None}
+            assert special_details("mixed-due")[4]=={"timeline":[],"inbox":[]}
             denied(db,"select * from wf_revision_private.read_special_details('unsupported')")
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id='unsupported' and item_key='__timeline'")
             blocked_move={"kind":"move_inbox_to_timeline","id":"inbox-old"}
@@ -1873,7 +1873,7 @@ def check_hosted_candidate(admin,connect,pwd):
     assert admin.execute("select retained->>'previous' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=221),)).fetchone()==("290",)
     assert admin.execute("select retained->>'previous' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=190),)).fetchone()==("SYNTHETIC_VAULT_PRIVATE",)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=181),)).fetchone()==(
-      {"key":"__inbox","record":{**inbox_note,"day":"2026-12-09","loc":"Office"},"destination":str(UUID(int=181))},)
+      {"key":"__inbox","record":{**inbox_note,"day":"2026-12-09","loc":"Office"},"destination":str(UUID(int=181)),"position":0},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=160),)).fetchone()==({"id":"__v:restore","del":14,"u":15},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=163),)).fetchone()==({"id":"__c:star","star":False,"u":16},)
     assert admin.execute("select retained from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=124),)).fetchone()==({"item":OTHER,"goals":[goal_id]},)
@@ -1883,6 +1883,7 @@ def check_hosted_candidate(admin,connect,pwd):
     print("PASS A2C authoritative scope disposition: owner-isolated legacy/revision/held, incomplete enrollment and retained private evidence holds")
     check_ordinary_lifecycle(admin,connect)
     check_goal_chat_attachments(admin,connect)
+    check_special_first_use(admin,connect)
     try:
         with admin.transaction():
             admin.execute("delete from auth.users where id=%s",(FIRST,))
@@ -1891,6 +1892,216 @@ def check_hosted_candidate(admin,connect,pwd):
     else:
         raise AssertionError("enrolled owner deletion bypassed retention fence")
     print("PASS hosted-shaped install: unqualified/drift refusal, unchanged legacy rows/history, scoped RPC grants, original-table writes, inventory mirror, mixed completion boundary, lifecycle hold, owner/service/truncate fences")
+
+
+def check_special_first_use(admin,connect):
+    """First-use original documents and atomic transfer, on isolated boards."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    prefix="mixed-special-first-"
+    absent=object()
+    card={"id":ITEM,"name":"First-use fixture","extension":{"keep":True}}
+    source_note={"id":"historical-source","t":"  "+"Historical text\n"*400+"  ","day":"2026-12-31",
+                 "loc":"  Historical place "+"x"*160,"extension":{"private":"SYNTHETIC_RETAINED_SOURCE"}}
+    sibling={"id":"sibling","t":"Keep sibling","extension":{"keep":True}}
+    inbox_original={"items":[sibling,source_note],"u":7,"extension":{"keep":True}}
+    timeline_original={"notes":[],"u":8,"extension":{"keep":True}}
+    def seed(name,timeline=absent,inbox=absent,removed=None,owner=FIRST):
+        board=prefix+name
+        admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps) values(%s,%s,%s::jsonb)",(owner,board,json.dumps([card])))
+        records=[(ITEM,{"subtasks":[],"notes":"Keep original project"}),("__board",{"meta":{"keep":True},"u":5})]
+        if timeline is not absent: records.append(("__timeline",timeline))
+        if inbox is not absent: records.append(("__inbox",inbox))
+        for key,payload in records:
+            admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,%s,%s::jsonb)",(owner,board,key,json.dumps(payload)))
+        if removed:
+            # Disposable retained-row fixture only, before enrollment. The
+            # ordinary-write fence intentionally resets this column.
+            assert not admin.execute("select 1 from wf_revision_private.enrollment where user_id=%s and board_id=%s",(owner,board)).fetchall()
+            admin.execute("alter table public.weekly_focus_entries disable trigger zz_wf_revision_fence")
+            admin.execute("update public.weekly_focus_entries set removed=true where user_id=%s and board_id=%s and item_key=%s",(owner,board,removed))
+            admin.execute("alter table public.weekly_focus_entries enable trigger zz_wf_revision_fence")
+        admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(owner,board,EPOCH))
+        admin.execute("insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects) values(%s,%s,1,true,%s::jsonb)",(owner,board,json.dumps({ITEM:card})))
+    with admin.transaction():
+        for name in ("empty","batch","absent-source","fence","concurrent"): seed(name)
+        seed("absent-source",inbox=inbox_original,owner=SECOND)
+        for name in ("move","rollback"): seed(name,inbox=inbox_original)
+        seed("malformed-timeline",timeline={"notes":{},"u":8},inbox=inbox_original)
+        seed("malformed-inbox",inbox={"items":{},"u":7})
+        seed("removed-timeline",timeline=timeline_original,inbox=inbox_original,removed="__timeline")
+        seed("removed-inbox",inbox=inbox_original,removed="__inbox")
+        seed("source-clock",inbox={**inbox_original,"u":9007199254740990})
+        seed("target-clock",timeline={**timeline_original,"u":9007199254740990},inbox=inbox_original)
+        seed("collision",timeline={"notes":[{"id":str(UUID(int=7100)),"t":"Keep destination","ts":"2026-12-08","done":False,"loc":""}],"u":8},inbox=inbox_original)
+    def change(db,name,n,base,intent,epoch=EPOCH):
+        return db.execute("select * from public.wf_rev_change_ancillary(%s,%s,%s,%s,%s::jsonb)",(prefix+name,epoch,UUID(int=n),base,json.dumps(intent))).fetchone()
+    def state(db,name):
+        return db.execute("select payload->'specialState' from public.wf_rev_read_ancillary(%s)",(prefix+name,)).fetchone()[0]
+    def saved(db,name,key):
+        return db.execute("select revision,payload,removed from public.weekly_focus_entries where user_id=%s and board_id=%s and item_key=%s",(FIRST,prefix+name,key)).fetchone()
+    def snapshot(name):
+        board=prefix+name
+        return (admin.execute("select to_jsonb(e) from public.weekly_focus_entries e where user_id=%s and board_id=%s order by item_key",(FIRST,board)).fetchall(),
+                admin.execute("select to_jsonb(i) from wf_revision_private.inventory i where user_id=%s and board_id=%s",(FIRST,board)).fetchall(),
+                admin.execute("select to_jsonb(r) from wf_revision_private.receipts r where user_id=%s and board_id=%s order by operation",(FIRST,board)).fetchall(),
+                admin.execute("select to_jsonb(h) from public.weekly_focus_history h where user_id=%s and board_id=%s order by id",(FIRST,board)).fetchall())
+    note={"kind":"append_timeline","id":str(UUID(int=7001)),"text":"First timeline note"}
+    item={"kind":"append_inbox","id":str(UUID(int=7002)),"text":"First inbox item"}
+    batch={"kind":"append_inbox_batch","id":str(UUID(int=7003)),"items":[
+        {"id":str(UUID(int=7003)),"text":"Batch first"},{"id":str(UUID(int=7004)),"text":"Batch second"}]}
+    move={"kind":"move_inbox_to_timeline","id":source_note["id"]}
+    empty_state={"timeline":{"revision":0,"items":[]},"inbox":{"revision":0,"items":[]}}
+    with connect("authenticator") as db:
+        with auth_request(db):
+            assert state(db,"empty")==empty_state
+            assert db.execute("select payload from public.wf_rev_read_special_details(%s)",(prefix+"empty",)).fetchone()==({"timeline":[],"inbox":[]},)
+            assert saved(db,"empty","__timeline") is None and saved(db,"empty","__inbox") is None
+            denied(db,"select wf_revision_private.timeline_inbox_insert_ok('__timeline','{}')")
+            assert change(db,"empty",7000,1,{**note,"items":[]})==("refused",None)
+            assert change(db,"empty",7000,1,note,epoch=UUID(int=1))==("refused",None)
+            assert saved(db,"empty","__timeline") is None
+            unchanged=db.execute("select to_jsonb(e) from public.weekly_focus_entries e where board_id=%s order by item_key",(prefix+"empty",)).fetchall()
+            before_minute=db.execute("select to_char(statement_timestamp() at time zone 'Asia/Tokyo','YYYY-MM-DD\"T\"HH24:MI')").fetchone()[0]
+            assert change(db,"empty",7001,1,note)==("applied",2)
+            assert change(db,"empty",7001,1,note)==("replayed",2)
+            timeline=saved(db,"empty","__timeline")
+            assert timeline[0]==1 and timeline[2] is False and set(timeline[1])=={"notes","u"} and timeline[1]["u"]>0
+            after_minute=db.execute("select to_char(statement_timestamp() at time zone 'Asia/Tokyo','YYYY-MM-DD\"T\"HH24:MI')").fetchone()[0]
+            assert timeline[1]["notes"][0]["ts"] in (before_minute,after_minute)
+            assert timeline[1]["notes"]==[{"id":note["id"],"t":note["text"],"ts":timeline[1]["notes"][0]["ts"],"done":False,"loc":""}]
+            assert change(db,"empty",7002,1,item)==("conflict",2)
+            assert saved(db,"empty","__inbox") is None
+            assert change(db,"empty",7002,2,item)==("applied",3)
+            assert change(db,"empty",7002,2,item)==("replayed",3)
+            inbox=saved(db,"empty","__inbox")
+            assert inbox[0]==1 and inbox[2] is False and set(inbox[1])=={"items","u"}
+            assert inbox[1]["items"]==[{"id":item["id"],"t":item["text"]}]
+            assert state(db,"empty")=={"timeline":{"revision":1,"items":[{"id":note["id"],"done":False}]},"inbox":{"revision":1,"items":[{"id":item["id"]}]}}
+            assert db.execute("select to_jsonb(e) from public.weekly_focus_entries e where board_id=%s and item_key not in ('__timeline','__inbox') order by item_key",(prefix+"empty",)).fetchall()==unchanged
+            assert change(db,"batch",7003,1,batch)==("applied",2)
+            assert change(db,"batch",7003,1,batch)==("replayed",2)
+            batch_row=saved(db,"batch","__inbox")
+            assert batch_row[0]==1 and batch_row[1]["items"]==[{"id":x["id"],"t":x["text"]} for x in batch["items"]]
+            assert saved(db,"batch","__timeline") is None
+            assert change(db,"move",7010,1,move)==("applied",2)
+            assert change(db,"move",7010,1,move)==("replayed",2)
+            moved=saved(db,"move","__timeline")
+            assert moved[0]==1 and set(moved[1])=={"notes","u"}
+            assert moved[1]["notes"]==[{"id":str(UUID(int=7010)),"t":source_note["t"],"ts":source_note["day"],"done":False,"loc":source_note["loc"]}]
+            remaining=saved(db,"move","__inbox")
+            assert remaining[0]==2 and remaining[1]["items"]==[sibling] and remaining[1]["extension"]==inbox_original["extension"]
+            assert remaining[1]["u"]>inbox_original["u"]
+            assert change(db,"move",7011,2,move)==("blocked",2)
+            assert change(db,"absent-source",7012,1,move)==("blocked",1)
+            assert saved(db,"absent-source","__timeline") is None and saved(db,"absent-source","__inbox") is None
+            for name,key in (("malformed-timeline","timeline"),("malformed-inbox","inbox"),("removed-timeline","timeline"),("removed-inbox","inbox")):
+                assert state(db,name)[key] is None
+                assert db.execute("select payload from public.wf_rev_read_special_details(%s)",(prefix+name,)).fetchone()[0][key] is None
+        for n,name in enumerate(("malformed-timeline","malformed-inbox","removed-timeline","removed-inbox","source-clock","target-clock","collision"),7100):
+            before=snapshot(name)
+            with auth_request(db):
+                operation=7100 if name=="collision" else n
+                assert change(db,name,operation,1,move)==("blocked",1),name
+                if name in ("malformed-timeline","removed-timeline"):
+                    assert change(db,name,n+30,1,note)==("blocked",1)
+                if name in ("malformed-inbox","removed-inbox"):
+                    assert change(db,name,n+30,1,item)==("blocked",1)
+            assert snapshot(name)==before,name
+        assert admin.execute("select retained from wf_revision_private.receipts where user_id=%s and board_id=%s and operation=%s",(FIRST,prefix+"move",UUID(int=7010))).fetchone()==({"key":"__inbox","record":source_note,"position":1,"destination":str(UUID(int=7010))},)
+        # Actual INSERT fence, with a real authenticated subject and writer
+        # authority. A zero-row RLS no-op cannot stand in for this assertion.
+        admin.execute("""
+          CREATE FUNCTION public.fixture_special_insert(p_board text,p_key text,p_payload jsonb)
+          RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+          DECLARE actor uuid:=wf_revision_private.subject(); n integer;
+          BEGIN
+            IF actor IS NULL OR NOT EXISTS(SELECT FROM public.weekly_focus_entries e
+              WHERE e.user_id=actor AND e.board_id=p_board AND e.item_key='__board') THEN RAISE EXCEPTION 'Fixture subject unavailable'; END IF;
+            INSERT INTO public.weekly_focus_entries(user_id,board_id,item_key,payload) VALUES(actor,p_board,p_key,p_payload);
+            GET DIAGNOSTICS n=ROW_COUNT; RETURN n;
+          END $$;
+          REVOKE ALL ON FUNCTION public.fixture_special_insert(text,text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+          ALTER FUNCTION public.fixture_special_insert(text,text,jsonb) OWNER TO wf_revision_writer;
+          GRANT EXECUTE ON FUNCTION public.fixture_special_insert(text,text,jsonb) TO authenticated;
+        """)
+        before=snapshot("fence")
+        forged_note={"id":str(UUID(int=7150)),"t":"Fixture","ts":"2026-12-08","done":False,"loc":""}
+        try:
+            with auth_request(db):
+                for key,payload in (("__timeline",{"notes":[],"u":1}),
+                    ("__timeline",{"notes":[forged_note],"u":1,"extra":"not allowed"}),
+                    ("__timeline",{"notes":[{**forged_note,"done":True}],"u":1}),
+                    ("__timeline",{"notes":[{k:v for k,v in forged_note.items() if k!="loc"}],"u":1}),
+                    ("__timeline",{"notes":[forged_note,forged_note],"u":1}),
+                    ("__inbox",{"items":[],"u":1}),
+                    ("__inbox",{"items":[{"id":str(UUID(int=7150)),"t":"Fixture","day":"2026-12-08"}],"u":1}),
+                    ("__inbox",{"items":[{"id":str(UUID(int=7150)),"t":"Fixture"}],"u":0})):
+                    try:
+                        with db.transaction(): db.execute("select public.fixture_special_insert(%s,%s,%s::jsonb)",(prefix+"fence",key,json.dumps(payload)))
+                    except InsufficientPrivilege as exc:
+                        assert "Only exact populated Timeline/Inbox creation is admitted" in str(exc),str(exc)
+                    else: raise AssertionError("Invalid first-use document passed the INSERT fence")
+        finally:
+            admin.execute("drop function public.fixture_special_insert(text,text,jsonb)")
+        assert snapshot("fence")==before
+        # Suppress the second write only after proving the new Timeline is
+        # visible in this transaction. The writer must raise and undo both.
+        admin.execute("""
+          CREATE FUNCTION public.fixture_skip_first_use_inbox() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+          BEGIN
+            IF NEW.board_id='mixed-special-first-rollback' AND NEW.item_key='__inbox' THEN
+              IF NOT EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=NEW.user_id AND e.board_id=NEW.board_id AND e.item_key='__timeline') THEN
+                RAISE EXCEPTION 'Fixture source update preceded destination insert';
+              END IF;
+              RETURN NULL;
+            END IF; RETURN NEW;
+          END $$;
+          CREATE TRIGGER zzzz_fixture_skip_first_use_inbox BEFORE UPDATE ON public.weekly_focus_entries
+            FOR EACH ROW EXECUTE FUNCTION public.fixture_skip_first_use_inbox();
+        """)
+        before=snapshot("rollback")
+        try:
+            with auth_request(db):
+                try:
+                    with db.transaction(): change(db,"rollback",7160,1,move)
+                except RaiseException as exc:
+                    assert "Timeline/Inbox record change not confirmed" in str(exc),str(exc)
+                else: raise AssertionError("Interrupted transfer did not roll back")
+        finally:
+            admin.execute("drop trigger zzzz_fixture_skip_first_use_inbox on public.weekly_focus_entries")
+            admin.execute("drop function public.fixture_skip_first_use_inbox()")
+        assert snapshot("rollback")==before
+        with auth_request(db):
+            assert change(db,"rollback",7160,1,move)==("applied",2)
+            assert change(db,"rollback",7160,1,move)==("replayed",2)
+        # Two first-use attempts at the same board revision serialize. The
+        # loser is an ordinary conflict and cannot overwrite the first row.
+        with connect("authenticator") as competitor, ThreadPoolExecutor(max_workers=1) as pool:
+            second_note={**note,"id":str(UUID(int=7171)),"text":"Competing first note"}
+            def compete():
+                with auth_request(competitor): return change(competitor,"concurrent",7171,1,second_note)
+            with auth_request(db):
+                assert change(db,"concurrent",7170,1,note)==("applied",2)
+                pending=pool.submit(compete)
+                limit=time.monotonic()+4
+                while db.info.backend_pid not in admin.execute("select pg_blocking_pids(%s)",(competitor.info.backend_pid,)).fetchone()[0]:
+                    if pending.done() or time.monotonic()>limit: raise AssertionError("Concurrent first-use did not wait on the board lock")
+                    time.sleep(0.02)
+            assert pending.result(timeout=5)==("conflict",2)
+            with auth_request(db):
+                assert saved(db,"concurrent","__timeline")[0]==1
+                assert len(saved(db,"concurrent","__timeline")[1]["notes"])==1
+                assert change(db,"concurrent",7170,1,note)==("replayed",2)
+                assert change(db,"concurrent",7171,2,second_note)==("applied",3)
+                assert saved(db,"concurrent","__timeline")[0]==2
+        with auth_request(db,SECOND):
+            assert not db.execute("select * from public.wf_rev_read_special_details(%s)",(prefix+"empty",)).fetchall()
+            assert change(db,"empty",7180,1,note)==("refused",None)
+        for role in ("anon","service_role"):
+            with auth_request(db,role=role):
+                denied(db,"select * from public.wf_rev_change_ancillary(%s,%s,%s,1,%s::jsonb)",(prefix+"fence",EPOCH,UUID(int=7181),json.dumps(note)))
+    print("PASS A2C Timeline/Inbox first use: exact absent-row creation, missing/removed distinction, historical transfer preservation, receipt replay, concurrent conflict, INSERT fence and complete rollback")
 
 
 def check_goal_chat_attachments(admin,connect):

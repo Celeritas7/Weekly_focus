@@ -15,6 +15,12 @@ ROOT=Path(__file__).resolve().parents[2]
 BOARD="mount-board"
 RESERVED="mount-reserved"
 MIXED="mount-mixed"
+FIRST_EMPTY="mount-first-empty"
+FIRST_PASTE="mount-first-paste"
+FIRST_BATCH="mount-first-batch"
+FIRST_TRANSFER="mount-first-transfer"
+FIRST_HELD="mount-first-held"
+FIRST_BOARDS=(FIRST_EMPTY,FIRST_PASTE,FIRST_BATCH,FIRST_TRANSFER,FIRST_HELD)
 ITEM="app:mount"
 PREVIOUS="11111111-aaaa-4111-8111-111111111111"
 
@@ -37,6 +43,8 @@ def check_mounted_revision(connect,browser):
         insert(admin,FIRST,BOARD,EPOCH,"Owner A project")
         insert(admin,FIRST,RESERVED,EPOCH)
         insert(admin,FIRST,MIXED,EPOCH,"Mixed project")
+        for board in FIRST_BOARDS:
+            insert(admin,FIRST,board,EPOCH,"First-use project")
         insert(admin,SECOND,BOARD,OTHER,"Owner B private project")
     calls=[]; pending=[]; acks=[]; defers=[]; held_scopes=set()
     ordinary_created=set(); ordinary_retired=set()
@@ -87,6 +95,31 @@ def check_mounted_revision(connect,browser):
     # projection exposes only the existing linked flag and safe link fields.
     goal_chat_sources={}
     chat_source_private={"__c:star":{"note":"SYNTHETIC_CHAT_ATTACHMENT_NOTE","custom":{"preserve":True}}}
+    # Independent first-use fixtures leave the earlier mixed-board rows
+    # and receipt counts intact. Absence is distinct from a retained row
+    # that is removed or malformed. Payloads use the original blob shapes.
+    first_rows={FIRST_EMPTY:{},FIRST_PASTE:{},FIRST_BATCH:{},
+        FIRST_TRANSFER:{"inbox":{"revision":4,"removed":False,"payload":{"u":10,"extension":"keep",
+            "items":[{"id":"first-transfer","t":"First-use transfer","day":"2026-12-09","loc":"Library","custom":{"keep":True}},
+                     {"id":"first-sibling","t":"Keep sibling","custom":{"value":7}}]}}},
+        FIRST_HELD:{"timeline":{"revision":3,"removed":True,"payload":{"u":7,"notes":[{"id":"held-note","t":"Retained removed note","ts":"2026-12-07T12:00"}]}},
+                    "inbox":{"revision":2,"removed":False,"payload":{"u":8,"items":"malformed retained value","extension":"keep"}}}}
+    first_receipts={b:{} for b in FIRST_BOARDS}
+    first_drop_before=set();first_drop_after=set()
+    def first_special(board):
+        result={}
+        for kind,field in (("timeline","notes"),("inbox","items")):
+            row=first_rows[board].get(kind)
+            if row is None:
+                result[kind]={"revision":0,"items":[]}
+            elif row["removed"] or not isinstance(row["payload"].get(field),list):
+                result[kind]=None
+            else:
+                result[kind]={"revision":row["revision"],"items":[dict(id=x["id"],done=x.get("done",False)) if kind=="timeline" else dict(id=x["id"]) for x in row["payload"][field]]}
+        return result
+    def first_projection(board):
+        return dict(goals=[],groups=[],liveGroups=[],archiveReady=[],restoreReady=[],leads={},goalDetails=[],assignments=[],
+            recordState={"held":0,"records":[]},recordCreate={"chat":True,"vault":True},specialState=first_special(board))
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
         "row":{"board_id":BOARD,"item_key":ITEM,"payload":{"notes":"Original offline draft"}}}})
     prior=json.dumps({"snapshots":[],"operations":[{"id":"older","item":ITEM,"status":"pending","intent":{"field":"done","value":True}}]})
@@ -223,16 +256,79 @@ def check_mounted_revision(connect,browser):
                                              mode="held" if (owner,board) in held_scopes or (owner,board) in ordinary_retired else "legacy")],"error":None}
                     rows=db.execute("select * from wf_activation.read_mount(%s)",(board,)).fetchall()
                     return {"data":[dict(owner_id=str(o),board_id=b,epoch=str(e),protocol=p,
-                                         mode="held" if (str(o),b) in held_scopes else "mixed" if b==MIXED else "revision") for o,b,e,p in rows],"error":None}
+                                         mode="held" if (str(o),b) in held_scopes else "mixed" if b==MIXED or b in FIRST_BOARDS else "revision") for o,b,e,p in rows],"error":None}
                 if name=="read_mount":
                     raise AssertionError("Mount must use explicit scope disposition")
                 if name=="read_mixed":
                     # This browser fixture uses the isolated activation writer;
                     # hosted_candidate.py exercises the actual mixed SQL projection.
-                    assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
+                    assert owner==FIRST and (board==MIXED or board in FIRST_BOARDS) and (owner,board) not in held_scopes
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
+                if board in FIRST_BOARDS and name in ("read_ancillary","read_special_details","change_ancillary"):
+                    assert owner==FIRST and (owner,board) not in held_scopes
+                    e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
+                    receipts=first_receipts[board]
+                    current=v+len(receipts)
+                    if name=="read_ancillary":
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=first_projection(board))],"error":None}
+                    if name=="read_special_details":
+                        state=first_special(board);details={}
+                        for kind,field in (("timeline","notes"),("inbox","items")):
+                            row=first_rows[board].get(kind)
+                            details[kind]=None if state[kind] is None else [dict(id=x["id"],text=x["t"],loc=x.get("loc",""),
+                                **(dict(ts=x["ts"],done=x.get("done",False)) if kind=="timeline" else dict(day=x.get("day","")))) for x in row["payload"][field]] if row else []
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=details)],"error":None}
+                    assert args["p_epoch"]==str(e)
+                    op=args["p_operation"];c=args["p_change"]
+                    if op in receipts:
+                        saved=receipts[op]
+                        assert saved["request"]==args
+                        return {"data":[dict(status="replayed",version=saved["version"])],"error":None}
+                    if args["p_base"]!=current:
+                        return {"data":[dict(status="conflict",version=current)],"error":None}
+                    dropped=(board,c["kind"])
+                    if dropped in first_drop_before:
+                        first_drop_before.remove(dropped)
+                        return {"data":None,"error":{"message":"Synthetic first-use request not committed"}}
+                    assert c["kind"] in ("append_timeline","append_inbox","append_inbox_batch","move_inbox_to_timeline")
+                    kind="timeline" if c["kind"]=="append_timeline" else "inbox"
+                    field="notes" if kind=="timeline" else "items"
+                    state=first_special(board)
+                    if state[kind] is None or c["kind"]=="move_inbox_to_timeline" and state["timeline"] is None:
+                        return {"data":[dict(status="blocked",version=current)],"error":None}
+                    # Build the complete transaction before publishing either
+                    # row. The actual SQL atomicity is separately exercised.
+                    changed=json.loads(json.dumps(first_rows[board]))
+                    row=changed.setdefault(kind,{"revision":0,"removed":False,"payload":{field:[],"u":0}})
+                    retained=None
+                    if c["kind"]=="move_inbox_to_timeline":
+                        assert set(c)=={"kind","id"} and row["revision"]>0
+                        item=next(x for x in row["payload"]["items"] if x["id"]==c["id"])
+                        retained=json.loads(json.dumps(item))
+                        row["payload"]["items"].remove(item)
+                        destination=changed.setdefault("timeline",{"revision":0,"removed":False,"payload":{"notes":[],"u":0}})
+                        destination["payload"]["notes"].append(dict(id=op,t=item["t"],ts=item.get("day") or "2026-12-08T12:00",done=False,loc=item.get("loc","")))
+                        destination["revision"]+=1;destination["payload"]["u"]=max(destination["payload"]["u"]+1,10000)
+                    else:
+                        if c["kind"]=="append_inbox_batch":
+                            assert set(c)=={"kind","id","items"} and c["id"]==c["items"][0]["id"]
+                            added=[dict(id=x["id"],t=x["text"]) for x in c["items"]]
+                        else:
+                            assert set(c)=={"kind","id","text"}
+                            item=dict(id=c["id"],t=c["text"])
+                            if kind=="timeline":item.update(ts="2026-12-08T12:00",done=False,loc="")
+                            added=[item]
+                        assert not ({x["id"] for x in added}&{x["id"] for x in row["payload"][field]})
+                        row["payload"][field].extend(added)
+                    row["revision"]+=1;row["payload"]["u"]=max(row["payload"]["u"]+1,10000)
+                    first_rows[board]=changed
+                    receipts[op]={"request":json.loads(json.dumps(args)),"version":current+1,"retained":retained}
+                    if dropped in first_drop_after:
+                        first_drop_after.remove(dropped)
+                        return {"data":None,"error":{"message":"Synthetic first-use acknowledgment lost"}}
+                    return {"data":[dict(status="applied",version=current+1)],"error":None}
                 if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_board_extras","read_board_activity"):
                     assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
@@ -1921,6 +2017,166 @@ def check_mounted_revision(connect,browser):
         assert pc.evaluate("window.fixtureCodeReads")==1
         assert read_key(pc,legacy_key)==changed and read_key(pc,prior_key)==prior
         assert read_key(pc,other_key)=='{"private":"Owner B evidence"}'
+        # Fresh boards exercise first-use writes without changing any of
+        # the existing mixed-board data or earlier acceptance checkpoints.
+        first_device,first_page=device()
+        try:
+            status(first_page,"Synced · board revision 10")
+            def first_key(board):
+                return "wf_revision_outbox_v2:"+json.dumps([FIRST,board,str(EPOCH)],separators=(",",":"))
+            def first_calls(board):
+                return [c for c in calls if c[1]=="change_ancillary" and c[2]["p_board"]==board]
+            def seed_old_special_snapshot(board,operations=None):
+                revision,payload,board_revision=saved(board=board)
+                old_projection=first_projection(board)
+                old_projection["specialState"]={"timeline":None,"inbox":None}
+                retained={"snapshots":[dict(item=ITEM,revision=revision,payload=payload),
+                    dict(item="__ancillary",revision=board_revision,payload=old_projection)],"operations":operations or []}
+                raw=json.dumps(retained,separators=(",",":"))
+                first_page.evaluate("([key,raw])=>localStorage.setItem(key,raw)",[first_key(board),raw])
+                return raw
+            original_empty=seed_old_special_snapshot(FIRST_EMPTY)
+            select_board(first_page,FIRST_EMPTY)
+            status(first_page,"Mixed checklist ready · other records retained")
+            first_panel=first_page.locator("#mixed-special")
+            expect(first_panel.get_by_text("Timeline: No notes yet",exact=True)).to_be_visible()
+            expect(first_panel.get_by_text("Inbox: No items yet",exact=True)).to_be_visible()
+            expect(first_panel.get_by_role("button",name="Add Timeline note",exact=True)).to_be_enabled()
+            expect(first_panel.get_by_role("button",name="Add Inbox item",exact=True)).to_be_enabled()
+            assert first_rows[FIRST_EMPTY]=={} and first_calls(FIRST_EMPTY)==[]
+            assert read_key(first_page,first_key(FIRST_EMPTY))==original_empty
+            click(first_page,"Load Timeline and Inbox")
+            status(first_page,"Mixed checklist ready · other records retained")
+            click(first_page,"Sync checklists")
+            status(first_page,"Mixed checklist ready · other records retained")
+            assert first_rows[FIRST_EMPTY]=={} and first_receipts[FIRST_EMPTY]=={}
+            assert read_key(first_page,first_key(FIRST_EMPTY))==original_empty
+            first_page.once("dialog",lambda d:d.dismiss())
+            click(first_page,"Add Timeline note")
+            assert first_calls(FIRST_EMPTY)==[] and first_rows[FIRST_EMPTY]=={}
+            first_drop_after.add((FIRST_EMPTY,"append_timeline"))
+            first_page.once("dialog",lambda d:d.accept("First note on new board"))
+            click(first_page,"Add Timeline note")
+            expect(first_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            note_request=first_calls(FIRST_EMPTY)[-1]
+            note_change=note_request[2]["p_change"]
+            pending=json.loads(read_key(first_page,first_key(FIRST_EMPTY)))["operations"]
+            assert len(pending)==1 and pending[0]["id"]==note_request[2]["p_operation"]
+            assert pending[0]["intent"]==dict(field="ancillary",change=note_change)
+            assert first_rows[FIRST_EMPTY]["timeline"]["revision"]==1 and "inbox" not in first_rows[FIRST_EMPTY]
+            assert set(first_rows[FIRST_EMPTY]["timeline"]["payload"])=={"notes","u"}
+            assert first_rows[FIRST_EMPTY]["timeline"]["payload"]["notes"]==[dict(id=note_change["id"],t="First note on new board",ts="2026-12-08T12:00",done=False,loc="")]
+            click(first_page,"Sync checklists")
+            status(first_page,"Mixed checklist ready · other records retained")
+            assert first_calls(FIRST_EMPTY)[-1]==note_request and len(first_receipts[FIRST_EMPTY])==1
+            saved_timeline=json.loads(json.dumps(first_rows[FIRST_EMPTY]["timeline"]))
+            first_page.once("dialog",lambda d:d.accept("First Inbox item on new board"))
+            click(first_page,"Add Inbox item")
+            status(first_page,"Mixed checklist ready · other records retained")
+            inbox_request=first_calls(FIRST_EMPTY)[-1]
+            assert first_rows[FIRST_EMPTY]["inbox"]["revision"]==1 and len(first_receipts[FIRST_EMPTY])==2
+            assert first_rows[FIRST_EMPTY]["inbox"]["payload"]==dict(items=[dict(id=inbox_request[2]["p_change"]["id"],t="First Inbox item on new board")],u=10000)
+            assert first_rows[FIRST_EMPTY]["timeline"]==saved_timeline
+            assert json.loads(read_key(first_page,first_key(FIRST_EMPTY)))["operations"]==[]
+
+            select_board(first_page,FIRST_PASTE)
+            status(first_page,"Mixed checklist ready · other records retained")
+            expect(first_panel.get_by_text("Inbox: No items yet",exact=True)).to_be_visible()
+            first_panel.get_by_label("Paste Inbox items",exact=True).fill("First UI pasted item\n\nSecond UI pasted item")
+            assert first_rows[FIRST_PASTE]=={} and first_calls(FIRST_PASTE)==[]
+            first_drop_after.add((FIRST_PASTE,"append_inbox_batch"))
+            click(first_page,"Add pasted Inbox items")
+            expect(first_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            paste_request=first_calls(FIRST_PASTE)[-1]
+            paste_change=paste_request[2]["p_change"]
+            assert paste_change["kind"]=="append_inbox_batch" and [x["text"] for x in paste_change["items"]]==["First UI pasted item","Second UI pasted item"]
+            assert first_rows[FIRST_PASTE]["inbox"]["revision"]==1 and "timeline" not in first_rows[FIRST_PASTE]
+            assert first_rows[FIRST_PASTE]["inbox"]["payload"]==dict(items=[dict(id=x["id"],t=x["text"]) for x in paste_change["items"]],u=10000)
+            click(first_page,"Sync checklists")
+            status(first_page,"Mixed checklist ready · other records retained")
+            assert first_calls(FIRST_PASTE)[-1]==paste_request and len(first_receipts[FIRST_PASTE])==1
+            assert first_rows[FIRST_PASTE]["inbox"]["revision"]==1
+            assert json.loads(read_key(first_page,first_key(FIRST_PASTE)))["operations"]==[]
+
+            # A previous candidate's same-revision null projection and
+            # pending paste remain byte-for-byte intact when the first
+            # request fails before commit. Reconnect and reload recover
+            # the same operation even when its committed reply is lost.
+            batch_id="c0000000-0000-4000-8000-000000000001"
+            batch_items=[dict(id="c0000000-0000-4000-8000-000000000002",text="First pasted item"),
+                         dict(id="c0000000-0000-4000-8000-000000000003",text="Second pasted item")]
+            batch_change=dict(kind="append_inbox_batch",id=batch_items[0]["id"],items=batch_items)
+            batch_op=dict(id=batch_id,item="__ancillary",base=1,intent=dict(field="ancillary",change=batch_change),status="pending")
+            old_batch=seed_old_special_snapshot(FIRST_BATCH,[batch_op])
+            first_drop_before.add((FIRST_BATCH,"append_inbox_batch"))
+            select_board(first_page,FIRST_BATCH)
+            expect(first_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            batch_request=first_calls(FIRST_BATCH)[-1]
+            assert batch_request[2]==dict(p_board=FIRST_BATCH,p_epoch=str(EPOCH),p_operation=batch_id,p_base=1,p_change=batch_change)
+            assert read_key(first_page,first_key(FIRST_BATCH))==old_batch
+            assert first_rows[FIRST_BATCH]=={} and first_receipts[FIRST_BATCH]=={}
+            first_device.set_offline(True)
+            expect(first_page.locator("#revision-mount-status")).to_contain_text("Offline")
+            assert read_key(first_page,first_key(FIRST_BATCH))==old_batch
+            first_drop_after.add((FIRST_BATCH,"append_inbox_batch"))
+            first_device.set_offline(False)
+            expect(first_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            assert first_calls(FIRST_BATCH)[-1]==batch_request and len(first_receipts[FIRST_BATCH])==1
+            assert first_rows[FIRST_BATCH]["inbox"]["revision"]==1 and "timeline" not in first_rows[FIRST_BATCH]
+            assert json.loads(read_key(first_page,first_key(FIRST_BATCH)))["operations"]==[batch_op]
+            first_page.reload()
+            status(first_page,"Mixed checklist ready · other records retained")
+            assert first_calls(FIRST_BATCH)[-1]==batch_request and len(first_calls(FIRST_BATCH))==3
+            assert first_rows[FIRST_BATCH]["inbox"]["payload"]==dict(items=[dict(id=x["id"],t=x["text"]) for x in batch_items],u=10000)
+            assert first_rows[FIRST_BATCH]["inbox"]["revision"]==1 and len(first_receipts[FIRST_BATCH])==1
+            assert json.loads(read_key(first_page,first_key(FIRST_BATCH)))["operations"]==[]
+            assert "First pasted item" not in first_page.evaluate("JSON.stringify(localStorage)")
+
+            # Moving an existing Inbox item creates the missing Timeline
+            # atomically and preserves the untouched source sibling and
+            # document extensions. Cancellation and replay cannot remove it twice.
+            transfer_before=json.loads(json.dumps(first_rows[FIRST_TRANSFER]))
+            select_board(first_page,FIRST_TRANSFER)
+            status(first_page,"Mixed checklist ready · other records retained")
+            click(first_page,"Load Timeline and Inbox")
+            status(first_page,"Mixed checklist ready · other records retained")
+            expect(first_panel.get_by_role("button",name="Move to Timeline: First-use transfer",exact=True)).to_be_enabled()
+            first_page.once("dialog",lambda d:d.dismiss())
+            click(first_page,"Move to Timeline: First-use transfer")
+            assert first_rows[FIRST_TRANSFER]==transfer_before and first_calls(FIRST_TRANSFER)==[]
+            first_drop_after.add((FIRST_TRANSFER,"move_inbox_to_timeline"))
+            first_page.once("dialog",lambda d:d.accept())
+            click(first_page,"Move to Timeline: First-use transfer")
+            expect(first_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            move_request=first_calls(FIRST_TRANSFER)[-1]
+            moved=json.loads(json.dumps(first_rows[FIRST_TRANSFER]))
+            assert moved["timeline"]["revision"]==1 and moved["inbox"]["revision"]==5
+            assert moved["timeline"]["payload"]==dict(notes=[dict(id=move_request[2]["p_operation"],t="First-use transfer",ts="2026-12-09",loc="Library",done=False)],u=10000)
+            assert moved["inbox"]["payload"]["items"]==transfer_before["inbox"]["payload"]["items"][1:]
+            assert moved["inbox"]["payload"]["extension"]=="keep"
+            assert first_receipts[FIRST_TRANSFER][move_request[2]["p_operation"]]["retained"]==transfer_before["inbox"]["payload"]["items"][0]
+            click(first_page,"Sync checklists")
+            status(first_page,"Mixed checklist ready · other records retained")
+            assert first_calls(FIRST_TRANSFER)[-1]==move_request and len(first_receipts[FIRST_TRANSFER])==1
+            assert first_rows[FIRST_TRANSFER]==moved
+            assert json.loads(read_key(first_page,first_key(FIRST_TRANSFER)))["operations"]==[]
+            assert "First-use transfer" not in first_page.evaluate("JSON.stringify(localStorage)")
+
+            held_before=json.loads(json.dumps(first_rows[FIRST_HELD]))
+            select_board(first_page,FIRST_HELD)
+            status(first_page,"Mixed checklist ready · other records retained")
+            expect(first_panel.get_by_text("Timeline: needs review before editing",exact=True)).to_be_visible()
+            expect(first_panel.get_by_text("Inbox: needs review before editing",exact=True)).to_be_visible()
+            expect(first_panel.get_by_role("button",name="Add Timeline note",exact=True)).to_have_count(0)
+            expect(first_panel.get_by_role("button",name="Add Inbox item",exact=True)).to_have_count(0)
+            expect(first_panel.get_by_role("button",name="Load Timeline and Inbox",exact=True)).to_be_disabled()
+            expect(first_panel.get_by_label("Paste Inbox items",exact=True)).to_have_count(0)
+            click(first_page,"Sync checklists")
+            status(first_page,"Mixed checklist ready · other records retained")
+            assert first_rows[FIRST_HELD]==held_before and first_calls(FIRST_HELD)==[] and first_receipts[FIRST_HELD]=={}
+            print("PASS first-use mounted Timeline/Inbox: no unsolicited rows, cancelled creation/transfer, exact populated shapes, atomic transfer, old-null projection refinement, unchanged pending draft, offline/reload receipt recovery, removed/malformed rows held")
+        finally:
+            first_device.close()
         print("PASS actual mounted Auth: protected/ordinary scope routing, ordinary cold offline reload/expired-session draft retention, flat/nested/lifecycle/run and hub dispatch, offline conflict/reload, board switch, token/account retirement, held reconnect, disabled browser CC")
     finally:
         desktop.close();mobile.close()
