@@ -315,7 +315,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==25
+    assert len(endpoints)==26
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -1885,6 +1885,7 @@ def check_hosted_candidate(admin,connect,pwd):
     check_goal_chat_attachments(admin,connect)
     check_special_first_use(admin,connect)
     check_calendar_schedule(admin,connect)
+    check_sphere_order(admin,connect)
     try:
         with admin.transaction():
             admin.execute("delete from auth.users where id=%s",(FIRST,))
@@ -1893,6 +1894,344 @@ def check_hosted_candidate(admin,connect,pwd):
     else:
         raise AssertionError("enrolled owner deletion bypassed retention fence")
     print("PASS hosted-shaped install: unqualified/drift refusal, unchanged legacy rows/history, scoped RPC grants, original-table writes, inventory mirror, mixed completion boundary, lifecycle hold, owner/service/truncate fences")
+
+
+def check_sphere_order(admin,connect):
+    """Atomic original Five/Sphere flags, rank order, receipt and row fences."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    prefix="mixed-sphere-"
+    core="app:core"
+    second_core="app:second-core-name"
+    a,b,c,d,e,f=[f"app:{x}" for x in "abcdef"]
+    a="app:a:full"
+    special="app:special"
+    study="study:topic"
+    office="office:work"
+    inactive="app:inactive"
+    archived="app:archived"
+    removed="app:removed"
+    missing="study:missing"
+    malformed="study:malformed"
+    cost="app:cost-requests"
+    app_ids=[core,a,b,c,d,e,f,special,second_core,inactive,archived,removed,cost]
+    all_ids=app_ids+[study,missing,malformed,office]
+    cards=[dict(id=k,name="\u00a0 AkAtSuKi \ufeff" if k==core else "akatsuki" if k==second_core else
+                "  Raw exact name  " if k==a else k,
+                group="\u00a0 SpEcIaL \ufeff" if k==special else "Ordinary",extension={"keep":True}) for k in all_ids]
+    targets=[a,study,b,office,c]
+    app_fallback=[f,b,special,d,a,e,c,second_core]
+    template={"active":True,"subtasks":[{"id":"leaf","t":"Retain task","done":False,"extension":{"keep":True}}],
+              "notes":"SYNTHETIC_SPHERE_PRIVATE_NOTES","u":"retain original clock","extension":{"keep":True},
+              "sph":False,"nom":False,"targetDone":False}
+    def seed(name,variant=None,owner=FIRST):
+        board=prefix+name
+        apps=[dict(x) for x in cards if x["id"].startswith("app:")]
+        studies=[dict(x) for x in cards if x["id"].startswith("study:")]
+        offices=[dict(x) for x in cards if x["id"].startswith("office:")]
+        if variant=="ambiguous": apps=apps+[dict(apps[1])]
+        if variant=="wrong-kind": studies=studies+[apps.pop(1)]
+        if variant=="bad-name": apps[1]["name"]=None
+        admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps,study,office) values(%s,%s,%s::jsonb,%s::jsonb,%s::jsonb)",
+                      (owner,board,json.dumps(apps),json.dumps(studies),json.dumps(offices)))
+        board_payload={"meta":{"goals":[],"keep":{"private":"SYNTHETIC_BOARD_PRIVATE"},"seq":["historical-flow-reference"]},
+                       "targetOrder":targets,"u":"retain board clock","b":"original-build","extension":{"keep":True}}
+        if variant=="absent-order": board_payload.pop("targetOrder")
+        if variant=="empty": board_payload["targetOrder"]=[]
+        if variant=="precision": board_payload["targetOrder"]=[a]
+        if variant=="null-order": board_payload["targetOrder"]=None
+        if variant=="duplicate": board_payload["targetOrder"]=[a,a]
+        if variant=="orphan": board_payload["targetOrder"]=[a,"app:orphan"]
+        if variant=="core-target": board_payload["targetOrder"]=[core]
+        if variant=="special-target": board_payload["targetOrder"]=[special]
+        if variant=="inactive-target": board_payload["targetOrder"]=[inactive]
+        if variant=="malformed-board": board_payload=[]
+        if variant!="absent-board":
+            admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,'__board',%s::jsonb)",
+                          (owner,board,json.dumps(board_payload)))
+        for key in all_ids:
+            if key==missing: continue
+            value=json.loads(json.dumps(template))
+            value["active"]=key not in (inactive,cost,malformed)
+            if key in (d,e): value["nom"]=True
+            if key==c: value["targetDone"]=True
+            if key in (a,b,c,d,e,f,special,second_core):
+                value["rank"]={a:1,b:2,c:3,d:6,e:7,f:8,special:9,second_core:10}[key]
+            if key==malformed: value["sph"]="historical invalid flag"
+            if key==inactive: value.update(sph=None,nom=None,targetDone=None,rank="old nonnumeric rank",ord=None,pri="",upd=[])
+            if variant=="invalid-priority" and key==special: value["pri"]="unknown"
+            if variant=="unsafe-rank" and key==b: value["rank"]=9007199254740992
+            if variant=="bad-flag" and key==d: value["nom"]="true"
+            if variant=="active-cost" and key==cost: value["active"]=True
+            if variant=="missing-done" and key==a: value.pop("targetDone")
+            admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,%s,%s::jsonb)",
+                          (owner,board,key,json.dumps(value)))
+        admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,archived_at) values(%s,%s,'archive','Archive',now()),(%s,%s,'live','Live',null)",
+                      (owner,board,owner,board))
+        for item,group in ((archived,"archive"),(d,"archive"),(d,"live")):
+            admin.execute("insert into public.weekly_focus_group_apps(user_id,board_id,item_key,group_id) values(%s,%s,%s,%s)",
+                          (owner,board,item,group))
+        admin.execute("alter table public.weekly_focus_entries disable trigger zz_wf_revision_fence")
+        admin.execute("update public.weekly_focus_entries set removed=true where user_id=%s and board_id=%s and item_key=%s",
+                      (owner,board,removed))
+        if variant=="removed-board":
+            admin.execute("update public.weekly_focus_entries set removed=true where user_id=%s and board_id=%s and item_key='__board'",(owner,board))
+        if variant in ("board-max","row-max"):
+            admin.execute("update public.weekly_focus_entries set revision=9007199254740991 where user_id=%s and board_id=%s and item_key=%s",
+                          (owner,board,"__board" if variant=="board-max" else b))
+        if variant=="precision":
+            for key,number in ((a,"1.0000000000000001"),(b,"1.0000000000000001"),(c,"1")):
+                admin.execute("update public.weekly_focus_entries set payload=jsonb_set(payload,'{rank}',%s::jsonb) where user_id=%s and board_id=%s and item_key=%s",
+                              (number,owner,board,key))
+        if variant=="underflow":
+            admin.execute("update public.weekly_focus_entries set payload=jsonb_set(payload,'{rank}','1e-1000'::jsonb) where user_id=%s and board_id=%s and item_key=%s",(owner,board,b))
+        admin.execute("alter table public.weekly_focus_entries enable trigger zz_wf_revision_fence")
+        admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(owner,board,EPOCH))
+        admin.execute("insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects) values(%s,%s,1,true,%s::jsonb)",
+                      (owner,board,json.dumps({x["id"]:x for x in apps+studies+offices})))
+    held=["null-order","duplicate","orphan","core-target","special-target","inactive-target","malformed-board","absent-board",
+          "removed-board","ambiguous","wrong-kind","bad-name","invalid-priority","unsafe-rank","underflow","bad-flag","active-cost","board-max","row-max"]
+    with admin.transaction():
+        for name in ("normal","concurrent","rollback-row","rollback-board","fence"): seed(name)
+        for name in held+["absent-order","empty","missing-done","precision"]: seed(name,variant=name)
+        seed("owner",owner=SECOND)
+    def read(db,name): return db.execute("select * from public.wf_rev_read_sphere(%s)",(prefix+name,)).fetchone()
+    def record(db,name,key):
+        return db.execute("select to_jsonb(x) from public.weekly_focus_entries x where user_id=%s and board_id=%s and item_key=%s",
+                          (FIRST,prefix+name,key)).fetchone()[0]
+    def command(db,name,kind="sphere_place",item=d,**fields):
+        p=read(db,name)[4]
+        result=dict(kind=kind,id=item,base=p["base"],rows=[dict(id=x["id"],base=x["state"]["revision"]) for x in p["projects"] if x["state"] is not None],
+                    order=app_fallback,**({"at":1} if kind=="sphere_place" else {}))
+        result.update(fields)
+        return result
+    def request(db,name,n,base,change):
+        return db.execute("select * from public.wf_rev_change_ancillary(%s,%s,%s,%s,%s::jsonb)",
+                          (prefix+name,EPOCH,UUID(int=n),base,json.dumps(change))).fetchone()
+    def snapshot(name):
+        board=prefix+name
+        return tuple(admin.execute(query,(FIRST,board)).fetchall() for query in (
+            "select to_jsonb(e) from public.weekly_focus_entries e where user_id=%s and board_id=%s order by item_key",
+            "select to_jsonb(i) from wf_revision_private.inventory i where user_id=%s and board_id=%s",
+            "select to_jsonb(r) from wf_revision_private.receipts r where user_id=%s and board_id=%s order by operation",
+            "select to_jsonb(h) from public.weekly_focus_history h where user_id=%s and board_id=%s order by id"))
+    def payload(db,name,key): return record(db,name,key)["payload"]
+    def five(db,name): return payload(db,name,"__board").get("targetOrder",[])
+    original_inventory=admin.execute("select to_jsonb(i) from public.weekly_focus_inventory i where board_id like %s order by user_id,board_id",(prefix+"%",)).fetchall()
+    with connect("authenticator") as db:
+        original=snapshot("normal")
+        with auth_request(db):
+            found=read(db,"normal")
+            assert found[:4]==(UUID(FIRST),prefix+"normal",EPOCH,1)
+            p=found[4]
+            assert set(p)=={"base","ready","targetOrder","projects"} and p["base"]==1 and p["ready"] and p["targetOrder"]==targets
+            assert [x["id"] for x in p["projects"]]==[k for k in all_ids if k!=cost]
+            projects={x["id"]:x for x in p["projects"]}
+            assert projects[core]["core"] and not projects[core]["available"] and not projects[core]["rankable"]
+            assert not projects[second_core]["core"] and projects[second_core]["available"]
+            assert projects[special]["rankable"] and not projects[special]["available"]
+            assert projects[a]["name"]=="  Raw exact name  "
+            assert projects[inactive]["state"]==dict(revision=1,sph=False,nom=False,targetDone=False,rank=None,ord=None,upd=True,pri=3)
+            assert not projects[inactive]["available"] and not projects[archived]["available"]
+            assert projects[missing]["state"] is None and projects[removed]["state"] is None and projects[malformed]["state"] is None
+            assert "SYNTHETIC_" not in json.dumps(p)
+        assert snapshot("normal")==original
+        with auth_request(db):
+            base=1
+            def apply(kind,item,n,**fields):
+                nonlocal base
+                change=command(db,"normal",kind,item,**fields)
+                assert request(db,"normal",n,base,change)==("applied",base+1)
+                assert request(db,"normal",n,base,change)==("replayed",base+1)
+                base+=1
+                return change
+            board_original=record(db,"normal","__board")
+            first=apply("set_sphere_nomination",b,9000,on=True)
+            apply("set_target_done",a,9001,on=True)
+            assert record(db,"normal","__board")==board_original
+            assert payload(db,"normal",b)["rank"]==2 and payload(db,"normal",a)["targetDone"]
+            apply("sphere_place",b,9002,at=0)
+            assert five(db,"normal")==[b,a,study,office,c] and payload(db,"normal",b)["nom"] is True
+            assert [payload(db,"normal",k)["rank"] for k in (b,a,c)]==[1,2,3]
+            apply("sphere_place",d,9003,at=1)
+            assert five(db,"normal")==[b,d,a,study,office]
+            assert payload(db,"normal",d)["nom"] is False
+            assert payload(db,"normal",c)["sph"] and payload(db,"normal",c)["targetDone"]
+            assert [payload(db,"normal",k)["rank"] for k in (b,d,a,c)]==[1,2,3,6]
+            apply("set_target_done",d,9004,on=True)
+            apply("sphere_orbit",d,9005)
+            assert five(db,"normal")==[b,a,study,office] and payload(db,"normal",d)["sph"] and not payload(db,"normal",d)["targetDone"]
+            apply("sphere_remove",a,9006)
+            assert five(db,"normal")==[b,study,office] and not payload(db,"normal",a)["sph"] and not payload(db,"normal",a)["targetDone"]
+            apply("sphere_orbit",f,9007)
+            assert five(db,"normal")==[b,study,office] and payload(db,"normal",f)["sph"]
+            apply("sphere_add",e,9008)
+            assert five(db,"normal")==[b,study,office,e] and not payload(db,"normal",e)["nom"]
+            apply("set_target_done",e,9009,on=True)
+            apply("set_target_done",e,9010,on=False)
+            apply("set_sphere_nomination",a,9011,on=True)
+            apply("set_app_rank",a,9012,rank=2)
+            assert five(db,"normal")==[b,a,e,study,office] and payload(db,"normal",a)["nom"]
+            assert [payload(db,"normal",k)["rank"] for k in (b,a,e)]==[1,2,3]
+            assert not payload(db,"normal",c)["targetDone"]
+            apply("set_app_rank",b,9013,rank=6)
+            assert five(db,"normal")==[a,e,study,office] and payload(db,"normal",b)["sph"] and payload(db,"normal",b)["rank"]==6
+            assert payload(db,"normal",study).get("rank") is None and payload(db,"normal",office).get("rank") is None
+        latest=snapshot("normal")
+        with auth_request(db):
+            assert request(db,"normal",9000,1,first)==("replayed",2)
+            assert request(db,"normal",9000,1,{**first,"on":False})==("id-reused",base)
+            assert request(db,"normal",9014,base,command(db,"normal","set_sphere_nomination",a,on=True))==("blocked",base)
+            assert request(db,"normal",9015,base-1,command(db,"normal","sphere_remove",a))==("conflict",base)
+            stale=command(db,"normal","sphere_remove",a); stale["rows"][1]["base"]-=1
+            assert request(db,"normal",9016,base,stale)==("blocked",base)
+            bad_board=command(db,"normal","sphere_remove",a); bad_board["base"]=1
+            assert request(db,"normal",9017,base,bad_board)==("blocked",base)
+            incomplete=command(db,"normal","sphere_remove",a); incomplete["rows"]=[x for x in incomplete["rows"] if x["id"]!=inactive]
+            assert request(db,"normal",9018,base,incomplete)==("blocked",base)
+            # Owned field changes never rewrite tasks, notes, clocks or board metadata.
+            old={x[0]["item_key"]:x[0] for x in original[0]}
+            for key in all_ids:
+                if key==missing: continue
+                before=old[key]["payload"]; after=payload(db,"normal",key)
+                assert {k:v for k,v in before.items() if k not in ("sph","rank","targetDone","nom")}=={k:v for k,v in after.items() if k not in ("sph","rank","targetDone","nom")}
+            assert {k:v for k,v in payload(db,"normal","__board").items() if k!="targetOrder"}=={k:v for k,v in board_original["payload"].items() if k!="targetOrder"}
+            assert payload(db,"normal",core)==old[core]["payload"]
+            assert payload(db,"normal",archived)==old[archived]["payload"] and payload(db,"normal",cost)==old[cost]["payload"]
+        assert snapshot("normal")==latest
+        retained=admin.execute("select retained from wf_revision_private.receipts where board_id=%s and operation=%s",(prefix+"normal",UUID(int=9003))).fetchone()[0]["sphere"]
+        assert {x["key"] for x in retained}>={a,b,c,d,study,office,"__board"}
+        assert all(set(x)=={"key","before","after"} and "updated_at" in x["before"] for x in retained)
+        for name in held:
+            before=snapshot(name)
+            with auth_request(db):
+                found=read(db,name)
+                # An invalid mapping may also hold the entire enclosing scope.
+                if found is not None: assert found[4]["ready"] is False,name
+                normal=command(db,"fence")
+                assert request(db,name,9100,1,normal)==("blocked",1),name
+            assert snapshot(name)==before,name
+        with auth_request(db):
+            precision=read(db,"precision")[4]
+            precision_rows={x["id"]:x for x in precision["projects"]}
+            assert precision_rows[a]["state"]["rank"]==precision_rows[b]["state"]["rank"]==precision_rows[c]["state"]["rank"]==1
+            assert request(db,"precision",9109,1,command(db,"precision","sphere_orbit",office))==("applied",2)
+            assert payload(db,"precision",b)["rank"]==6 and payload(db,"precision",c)["rank"]==7
+            assert db.execute("select payload->'rank'='1.0000000000000001'::jsonb from public.weekly_focus_entries where board_id=%s and item_key=%s",
+                              (prefix+"precision",a)).fetchone()==(True,)
+            for name in ("absent-order","empty"):
+                assert read(db,name)[4]["ready"] and read(db,name)[4]["targetOrder"]==[]
+                orbit=command(db,name,"sphere_orbit",d)
+                assert request(db,name,9110,1,orbit)==("applied",2)
+                assert five(db,name)==[]
+                assert ("targetOrder" in payload(db,name,"__board"))==(name=="empty")
+                assert request(db,name,9111,2,command(db,name,"sphere_add",e))==("applied",3)
+                assert five(db,name)==[e]
+            assert "targetDone" not in payload(db,"missing-done",a)
+            assert request(db,"missing-done",9112,1,command(db,"missing-done","sphere_remove",a))==("applied",2)
+            assert payload(db,"missing-done",a)["targetDone"] is False
+            valid=command(db,"fence")
+            invalid=[{**valid,"at":5},{**valid,"extra":True},{**valid,"base":0},{**valid,"base":9007199254740991},
+                     {**valid,"rows":valid["rows"]+[valid["rows"][0]]},{**valid,"order":valid["order"]+[valid["order"][0]]},
+                     {**valid,"id":core,"rows":[]},{**valid,"kind":"set_app_rank","rank":1000001},
+                     {**valid,"kind":"set_sphere_nomination","on":"true"}]
+            before=snapshot("fence")
+            for change in invalid: assert request(db,"fence",9120,1,change)==("refused",None)
+            missing_order={**valid,"order":valid["order"][:-1]}
+            assert request(db,"fence",9121,1,missing_order)==("blocked",1)
+            for item in (core,special,inactive,archived):
+                assert request(db,"fence",9122,1,{**valid,"id":item})==("blocked",1)
+        assert snapshot("fence")==before
+        with auth_request(db,SECOND):
+            assert read(db,"normal") is None
+            assert request(db,"normal",9123,1,valid)==("refused",None)
+        for role in ("anon","service_role"):
+            with auth_request(db,role=role): denied(db,"select * from public.wf_rev_read_sphere(%s)",(prefix+"normal",))
+        # The actual writer-role trigger refuses even locally valid field
+        # changes without the exact current pending multi-row receipt plan.
+        admin.execute("""
+          CREATE FUNCTION public.fixture_sphere_write(p_board text,p_key text,p_payload jsonb)
+          RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+          DECLARE actor uuid:=wf_revision_private.subject(); n integer;
+          BEGIN
+            IF actor IS NULL OR NOT EXISTS(SELECT FROM public.weekly_focus_entries WHERE user_id=actor AND board_id=p_board AND item_key=p_key) THEN RAISE EXCEPTION 'Fixture target missing'; END IF;
+            UPDATE public.weekly_focus_entries SET payload=p_payload WHERE user_id=actor AND board_id=p_board AND item_key=p_key;
+            GET DIAGNOSTICS n=ROW_COUNT; RETURN n;
+          END $$;
+          REVOKE ALL ON FUNCTION public.fixture_sphere_write(text,text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+          ALTER FUNCTION public.fixture_sphere_write(text,text,jsonb) OWNER TO wf_revision_writer;
+          GRANT EXECUTE ON FUNCTION public.fixture_sphere_write(text,text,jsonb) TO authenticated;
+        """)
+        before=snapshot("fence")
+        retired_before=snapshot("normal")
+        try:
+            with auth_request(db):
+                for key,changes in ((a,{"sph":True}),(a,{"rank":9}),(a,{"targetDone":True}),(a,{"nom":True}),("__board",{"targetOrder":[d]})):
+                    desired={**payload(db,"fence",key),**changes}
+                    try:
+                        with db.transaction(): db.execute("select public.fixture_sphere_write(%s,%s,%s::jsonb)",(prefix+"fence",key,json.dumps(desired)))
+                    except InsufficientPrivilege as exc: assert "exact atomic Sphere" in str(exc),str(exc)
+                    else: raise AssertionError("Sphere direct row write passed without a pending plan")
+                # Completed receipts remain available for replay but their
+                # write permits expire when the board revision advances.
+                desired={**payload(db,"normal",a),"nom":False}
+                try:
+                    with db.transaction(): db.execute("select public.fixture_sphere_write(%s,%s,%s::jsonb)",(prefix+"normal",a,json.dumps(desired)))
+                except InsufficientPrivilege as exc: assert "exact atomic Sphere" in str(exc),str(exc)
+                else: raise AssertionError("A retired Sphere receipt authorized a new direct write")
+        finally: admin.execute("drop function public.fixture_sphere_write(text,text,jsonb)")
+        assert snapshot("fence")==before
+        assert snapshot("normal")==retired_before
+        # First failure follows project mutation but suppresses the board
+        # row; second follows both mutations and suppresses private revision.
+        admin.execute("""
+          CREATE FUNCTION public.fixture_sphere_rollback() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+          BEGIN
+            IF TG_TABLE_NAME='weekly_focus_entries' AND NEW.board_id='mixed-sphere-rollback-row' AND NEW.item_key='__board' THEN
+              IF NOT EXISTS(SELECT FROM public.weekly_focus_entries WHERE user_id=NEW.user_id AND board_id=NEW.board_id AND item_key='app:d' AND payload->'sph'='true')
+                OR NOT EXISTS(SELECT FROM wf_revision_private.receipts WHERE user_id=NEW.user_id AND board_id=NEW.board_id AND retained ? 'sphere') THEN RAISE EXCEPTION 'Fixture did not observe project and receipt'; END IF;
+              RETURN NULL;
+            ELSIF TG_TABLE_NAME='inventory' AND NEW.board_id='mixed-sphere-rollback-board' THEN
+              IF NOT EXISTS(SELECT FROM public.weekly_focus_entries WHERE user_id=NEW.user_id AND board_id=NEW.board_id AND item_key='__board' AND payload->'targetOrder' ? 'app:d') THEN RAISE EXCEPTION 'Fixture did not observe board write'; END IF;
+              RETURN NULL;
+            END IF;
+            RETURN NEW;
+          END $$;
+          CREATE TRIGGER fixture_sphere_rollback BEFORE UPDATE ON public.weekly_focus_entries FOR EACH ROW EXECUTE FUNCTION public.fixture_sphere_rollback();
+          CREATE TRIGGER fixture_sphere_rollback BEFORE UPDATE ON wf_revision_private.inventory FOR EACH ROW EXECUTE FUNCTION public.fixture_sphere_rollback();
+        """)
+        try:
+            for name,message in (("rollback-row","Sphere row change not confirmed"),("rollback-board","Ancillary revision not confirmed")):
+                before=snapshot(name)
+                with auth_request(db):
+                    intent=command(db,name)
+                    try:
+                        with db.transaction(): request(db,name,9200,1,intent)
+                    except RaiseException as exc: assert message in str(exc),str(exc)
+                    else: raise AssertionError("Sphere partial write failed to roll back")
+                assert snapshot(name)==before
+        finally:
+            admin.execute("drop trigger fixture_sphere_rollback on public.weekly_focus_entries")
+            admin.execute("drop trigger fixture_sphere_rollback on wf_revision_private.inventory")
+            admin.execute("drop function public.fixture_sphere_rollback()")
+        with connect("authenticator") as competitor,ThreadPoolExecutor(max_workers=1) as pool:
+            with auth_request(db):
+                left=command(db,"concurrent")
+                right=command(db,"concurrent","sphere_remove",a)
+                assert request(db,"concurrent",9300,1,left)==("applied",2)
+                def compete():
+                    with auth_request(competitor): return request(competitor,"concurrent",9301,1,right)
+                pending=pool.submit(compete); limit=time.monotonic()+4
+                while db.info.backend_pid not in admin.execute("select pg_blocking_pids(%s)",(competitor.info.backend_pid,)).fetchone()[0]:
+                    if pending.done() or time.monotonic()>limit: raise AssertionError("Sphere competitor did not wait for the board lock")
+                    time.sleep(0.02)
+            assert pending.result(timeout=5)==("conflict",2)
+            with auth_request(db):
+                assert five(db,"concurrent")==[a,d,study,b,office]
+                assert request(db,"concurrent",9300,1,left)==("replayed",2)
+            assert len(admin.execute("select 1 from wf_revision_private.receipts where board_id=%s",(prefix+"concurrent",)).fetchall())==1
+    assert admin.execute("select to_jsonb(i) from public.weekly_focus_inventory i where board_id like %s order by user_id,board_id",(prefix+"%",)).fetchall()==original_inventory
+    print("PASS A2C Sphere ordering: original mixed-kind Five, core and Special rules, exact flags/ranks, retained source fields, typed pins, no-op/held states, independent plan fences, replay, concurrent conflict and complete multi-row rollback")
 
 
 def check_calendar_schedule(admin,connect):

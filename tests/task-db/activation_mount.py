@@ -30,6 +30,18 @@ CALENDAR_APP="app:inactive:with:colon"
 CALENDAR_STUDY="study:Japanese/Practice"
 CALENDAR_OFFICE="office:Supplier:review"
 CALENDAR_RETAINED="app:calendar-retained"
+SPHERE="mount-sphere"
+SPHERE_ROW="mount-sphere-row-conflict"
+SPHERE_BOARD="mount-sphere-board-conflict"
+SPHERE_HELD="mount-sphere-held"
+SPHERE_BOARDS=(SPHERE,SPHERE_ROW,SPHERE_BOARD,SPHERE_HELD)
+SPHERE_ALPHA="app:sphere:alpha"
+SPHERE_BETA="app:sphere-beta"
+SPHERE_GAMMA="app:sphere-gamma"
+SPHERE_DELTA="app:sphere-delta"
+SPHERE_ORBIT="app:sphere-orbit"
+SPHERE_STUDY="study:sphere:Japanese"
+SPHERE_OFFICE="office:sphere:Supplier"
 ITEM="app:mount"
 PREVIOUS="11111111-aaaa-4111-8111-111111111111"
 
@@ -56,6 +68,8 @@ def check_mounted_revision(connect,browser):
             insert(admin,FIRST,board,EPOCH,"First-use project")
         for board in CALENDAR_BOARDS:
             insert(admin,FIRST,board,EPOCH,"Calendar project")
+        for board in SPHERE_BOARDS:
+            insert(admin,FIRST,board,EPOCH,"Sphere project")
         insert(admin,SECOND,BOARD,OTHER,"Owner B private project")
     calls=[]; pending=[]; acks=[]; defers=[]; held_scopes=set()
     ordinary_created=set(); ordinary_retired=set()
@@ -162,6 +176,135 @@ def check_mounted_revision(connect,browser):
         return dict(goals=[],groups=[],liveGroups=[],archiveReady=[],restoreReady=[],leads={},goalDetails=[],assignments=[],
             recordState={"held":0,"records":[]},recordCreate={"chat":True,"vault":True},
             specialState={"timeline":{"revision":0,"items":[]},"inbox":{"revision":0,"items":[]}})
+    # The mounted UI gets only a scoped projection. The disposable hosted
+    # fixture separately proves the SQL transition and its independent fences.
+    sphere_projects=[
+        dict(id="app:sphere-core",name="Akatsuki",core=True,available=False,rankable=False),
+        dict(id=SPHERE_ALPHA,name="Sphere alpha",core=False,available=True,rankable=True),
+        dict(id=SPHERE_BETA,name="Sphere beta",core=False,available=True,rankable=True),
+        dict(id=SPHERE_GAMMA,name="Sphere gamma",core=False,available=True,rankable=True),
+        dict(id=SPHERE_DELTA,name="Sphere delta",core=False,available=True,rankable=True),
+        dict(id=SPHERE_ORBIT,name="Sphere orbit",core=False,available=True,rankable=True),
+        dict(id="app:sphere-special",name="Sphere special",core=False,available=False,rankable=True),
+        dict(id="app:sphere-inactive",name="Sphere inactive",core=False,available=False,rankable=False),
+        dict(id="app:sphere-archived",name="Sphere archived",core=False,available=False,rankable=False),
+        dict(id="app:sphere-removed",name="Sphere removed",core=False,available=False,rankable=False),
+        dict(id="app:sphere-malformed",name="Sphere malformed",core=False,available=False,rankable=False),
+        dict(id=SPHERE_STUDY,name="Sphere study",core=False,available=True,rankable=False),
+        dict(id=SPHERE_OFFICE,name="Sphere office",core=False,available=True,rankable=False)]
+    sphere_initial_five=[SPHERE_ALPHA,SPHERE_BETA,SPHERE_STUDY,SPHERE_OFFICE,SPHERE_DELTA]
+    sphere_initial={p["id"]:dict(revision=i+2,removed=False,payload={
+        "active":p["id"]!="app:sphere-inactive","notes":"Retained sphere note: "+p["id"],
+        "subtasks":[{"id":"sphere-root","t":"Keep original checklist","done":False,"u":17}],
+        "custom":{"keep":[p["id"],True]},"u":"original clock","sph":p["id"] in sphere_initial_five[1:]+[SPHERE_ORBIT],
+        "nom":p["id"]==SPHERE_ALPHA,"targetDone":p["id"] in (SPHERE_ALPHA,SPHERE_DELTA),
+        "rank":{SPHERE_ALPHA:1,SPHERE_BETA:2,SPHERE_DELTA:3,SPHERE_ORBIT:6,SPHERE_GAMMA:8,
+            SPHERE_STUDY:123,SPHERE_OFFICE:77}.get(p["id"],7),
+        "upd":p["id"]==SPHERE_ALPHA,"pri":{SPHERE_ALPHA:"H",SPHERE_BETA:"M",SPHERE_DELTA:"M",SPHERE_ORBIT:"L"}.get(p["id"],""),
+        "ord":i}) for i,p in enumerate(sphere_projects)}
+    sphere_initial["app:sphere-removed"]["removed"]=True
+    sphere_initial["app:sphere-malformed"]["payload"]["nom"]="ambiguous"
+    sphere_rows={board:json.loads(json.dumps(sphere_initial)) for board in SPHERE_BOARDS}
+    sphere_boards={board:dict(revision=3,removed=False,payload={"targetOrder":sphere_initial_five[:],
+        "meta":{"seq":["historical-reference"],"custom":{"keep":True}},"u":"board original clock","extension":[1,2]})
+        for board in SPHERE_BOARDS if board!=SPHERE_HELD}
+    sphere_receipts={board:{} for board in SPHERE_BOARDS}
+    sphere_external={board:0 for board in SPHERE_BOARDS}
+    sphere_drop_after=set();sphere_races=set()
+    def sphere_state(board,item):
+        row=sphere_rows[board][item];payload=row["payload"]
+        if row["removed"] or any(k in payload and payload[k] is not None and not isinstance(payload[k],bool)
+            for k in ("sph","nom","targetDone")):return None
+        return dict(revision=row["revision"],sph=payload.get("sph") is True,nom=payload.get("nom") is True,
+            targetDone=payload.get("targetDone") is True,rank=payload.get("rank"),upd=bool(payload.get("upd")),
+            pri={"H":0,"M":1,"L":2}.get(payload.get("pri"),3),ord=payload.get("ord"))
+    def sphere_projection(board):
+        row=sphere_boards.get(board)
+        return dict(base=row["revision"] if row else 0,ready=row is not None,
+            targetOrder=row["payload"]["targetOrder"][:] if row else None,
+            projects=[dict(p,state=sphere_state(board,p["id"])) for p in sphere_projects])
+    def sphere_transition(board,change):
+        # Accept only the exact observed bases and an explicit fallback order.
+        # Names in this isolated fixture are ASCII with unique ordering keys.
+        projection=sphere_projection(board);item=change["id"];kind=change["kind"]
+        project=next((p for p in projection["projects"] if p["id"]==item),None)
+        pins=[dict(id=p["id"],base=p["state"]["revision"]) for p in projection["projects"] if p["state"] is not None]
+        fallback=[p["id"] for p in sorted((p for p in projection["projects"] if p["rankable"]),
+            key=lambda p:(not p["state"]["upd"],p["state"]["pri"],p["name"].lower(),p["state"]["ord"]))]
+        if not projection["ready"] or change["base"]!=projection["base"] or change["rows"]!=pins or change["order"]!=fallback:
+            return None
+        if not project or not project["available"] or project["state"] is None:return None
+        old=json.loads(json.dumps(sphere_rows[board]));changed=json.loads(json.dumps(old))
+        five=projection["targetOrder"][:];was_five=five[:]
+        def field(key,name,value):changed[key]["payload"][name]=value
+        def flag(key):
+            if changed[key]["payload"].get("sph") is not True:field(key,"sph",True)
+        def ranked():
+            apps=[k for k in five if k.startswith("app:")]
+            rest=[k for k in fallback if k not in apps]
+            rest.sort(key=lambda k:(changed[k]["payload"].get("sph") is not True,
+                changed[k]["payload"].get("rank") is None,changed[k]["payload"].get("rank") or 0))
+            return apps,rest
+        def sync():
+            apps,rest=ranked()
+            for i,key in enumerate(apps):field(key,"rank",i+1)
+            for i,key in enumerate(rest):field(key,"rank",i+6)
+        inside=item in five or changed[item]["payload"].get("sph") is True
+        if kind=="set_sphere_nomination":
+            if project["state"]["nom"]==change["on"]:return None
+            field(item,"nom",change["on"])
+        elif kind=="set_target_done":
+            if item not in five or project["state"]["targetDone"]==change["on"]:return None
+            field(item,"targetDone",change["on"])
+        elif kind in ("sphere_add","sphere_place"):
+            if kind=="sphere_add" and inside:return None
+            if kind=="sphere_place" and item in five:
+                if five.index(item)==change["at"]:return None
+                five.remove(item);five.insert(min(change["at"],len(five)),item)
+            else:
+                for key in five:flag(key)
+                flag(item)
+                if kind=="sphere_place":
+                    if len(five)==5:five.pop()
+                    five.insert(min(change["at"],len(five)),item)
+                elif len(five)<5:five.append(item)
+                if item in five and changed[item]["payload"].get("nom") is True:field(item,"nom",False)
+            sync()
+        elif kind=="sphere_orbit":
+            if inside and item not in five:return None
+            if not inside:
+                for key in five:flag(key)
+                flag(item)
+            else:
+                five.remove(item);flag(item)
+                if changed[item]["payload"].get("targetDone"):field(item,"targetDone",False)
+                if item.startswith("app:"):field(item,"rank",9999)
+            sync()
+        elif kind=="sphere_remove":
+            if not inside:return None
+            if item in five:five.remove(item);field(item,"targetDone",False)
+            if changed[item]["payload"].get("sph"):field(item,"sph",False)
+            sync()
+        elif kind=="set_app_rank":
+            if not project["rankable"]:return None
+            apps,rest=ranked();apps=[k for k in apps if k!=item];rest=[k for k in rest if k!=item]
+            other=[k for k in five if not k.startswith("app:")]
+            for key in five:flag(key)
+            if change["rank"]<=5:apps.insert(min(change["rank"]-1,len(apps)),item)
+            else:rest.insert(min(change["rank"]-6,len(rest)),item)
+            while len(apps)+len(other)>5:rest.insert(0,apps.pop())
+            five=apps+other
+            for i,key in enumerate(apps):flag(key);field(key,"rank",i+1)
+            for i,key in enumerate(rest):
+                field(key,"rank",i+6)
+                if changed[key]["payload"].get("targetDone"):field(key,"targetDone",False)
+        else:raise AssertionError(kind)
+        if changed==old and five==was_five:return None
+        for key,row in changed.items():
+            if row["payload"]!=old[key]["payload"]:row["revision"]+=1
+        board_row=json.loads(json.dumps(sphere_boards[board]))
+        if five!=was_five:board_row["payload"]["targetOrder"]=five;board_row["revision"]+=1
+        return changed,board_row
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
         "row":{"board_id":BOARD,"item_key":ITEM,"payload":{"notes":"Original offline draft"}}}})
     prior=json.dumps({"snapshots":[],"operations":[{"id":"older","item":ITEM,"status":"pending","intent":{"field":"done","value":True}}]})
@@ -298,16 +441,53 @@ def check_mounted_revision(connect,browser):
                                              mode="held" if (owner,board) in held_scopes or (owner,board) in ordinary_retired else "legacy")],"error":None}
                     rows=db.execute("select * from wf_activation.read_mount(%s)",(board,)).fetchall()
                     return {"data":[dict(owner_id=str(o),board_id=b,epoch=str(e),protocol=p,
-                                         mode="held" if (str(o),b) in held_scopes else "mixed" if b==MIXED or b in FIRST_BOARDS or b in CALENDAR_BOARDS else "revision") for o,b,e,p in rows],"error":None}
+                                         mode="held" if (str(o),b) in held_scopes else "mixed" if b==MIXED or b in FIRST_BOARDS or b in CALENDAR_BOARDS or b in SPHERE_BOARDS else "revision") for o,b,e,p in rows],"error":None}
                 if name=="read_mount":
                     raise AssertionError("Mount must use explicit scope disposition")
                 if name=="read_mixed":
                     # This browser fixture uses the isolated activation writer;
                     # hosted_candidate.py exercises the actual mixed SQL projection.
-                    assert owner==FIRST and (board==MIXED or board in FIRST_BOARDS or board in CALENDAR_BOARDS) and (owner,board) not in held_scopes
+                    assert owner==FIRST and (board==MIXED or board in FIRST_BOARDS or board in CALENDAR_BOARDS or board in SPHERE_BOARDS) and (owner,board) not in held_scopes
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
+                if board in SPHERE_BOARDS and name in ("read_ancillary","read_sphere","change_ancillary"):
+                    assert owner==FIRST and (owner,board) not in held_scopes
+                    e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
+                    receipts=sphere_receipts[board];current=v+len(receipts)+sphere_external[board]
+                    if name in ("read_ancillary","read_sphere"):
+                        assert set(args)=={"p_board"}
+                        payload=calendar_ancillary() if name=="read_ancillary" else sphere_projection(board)
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=payload)],"error":None}
+                    assert args["p_epoch"]==str(e)
+                    op=args["p_operation"];change=args["p_change"]
+                    if op in receipts:
+                        retained=receipts[op]
+                        assert retained["request"]==args
+                        return {"data":[dict(status="replayed",version=retained["version"])],"error":None}
+                    assert change["kind"] in ("sphere_add","sphere_place","sphere_orbit","sphere_remove",
+                        "set_sphere_nomination","set_target_done","set_app_rank")
+                    extra={"at"} if change["kind"]=="sphere_place" else {"on"} if change["kind"] in ("set_sphere_nomination","set_target_done") else {"rank"} if change["kind"]=="set_app_rank" else set()
+                    assert set(change)=={"kind","id","base","rows","order"}|extra
+                    if board in sphere_races:
+                        sphere_races.remove(board)
+                        if board==SPHERE_BOARD:sphere_external[board]+=1;current+=1
+                        else:
+                            # A different pinned project changes after the
+                            # fresh read: the original command must stay held.
+                            sphere_rows[board][SPHERE_ALPHA]["revision"]+=1
+                            sphere_rows[board][SPHERE_ALPHA]["payload"]["concurrent"]="retain other-row edit"
+                    if args["p_base"]!=current:return {"data":[dict(status="conflict",version=current)],"error":None}
+                    result=sphere_transition(board,change)
+                    if result is None:return {"data":[dict(status="blocked",version=current)],"error":None}
+                    prior_rows=json.loads(json.dumps(sphere_rows[board]));prior_board=json.loads(json.dumps(sphere_boards[board]))
+                    sphere_rows[board],sphere_boards[board]=result
+                    receipts[op]={"request":json.loads(json.dumps(args)),"version":current+1,"retained":{"board":prior_board,"rows":prior_rows}}
+                    dropped=(board,change["kind"])
+                    if dropped in sphere_drop_after:
+                        sphere_drop_after.remove(dropped)
+                        return {"data":None,"error":{"message":"Synthetic Sphere acknowledgment lost"}}
+                    return {"data":[dict(status="applied",version=current+1)],"error":None}
                 if board in CALENDAR_BOARDS and name in ("read_ancillary","read_schedule","change_ancillary"):
                     assert owner==FIRST and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
@@ -2484,6 +2664,214 @@ def check_mounted_revision(connect,browser):
             print("PASS mounted calendar scheduling: original day/project keys, inactive/app/study/office creation, complete/reopen, retained remove/re-add, held targets, cancelled actions, stale row/board review, late day reply discard, offline/reload receipt recovery and scope cleanup")
         finally:
             calendar_device.close()
+        sphere_device,sphere_page=device()
+        try:
+            status(sphere_page,"Synced · board revision 10")
+            originals={board:saved(board=board) for board in SPHERE_BOARDS}
+            initial_board=json.loads(json.dumps(sphere_boards[SPHERE]))
+            def sphere_key(board):
+                return "wf_revision_outbox_v2:"+json.dumps([FIRST,board,str(EPOCH)],separators=(",",":"))
+            def sphere_calls(board):
+                return [c for c in calls if c[1]=="change_ancillary" and c[2]["p_board"]==board]
+            def sphere_queue(board):
+                return json.loads(read_key(sphere_page,sphere_key(board)))["operations"]
+            panel=sphere_page.locator("#mixed-sphere")
+            def load_sphere():
+                click(sphere_page,"Load Sphere controls")
+                status(sphere_page,"Mixed checklist ready · other records retained")
+            def sphere_action(label):
+                load_sphere();click(sphere_page,label)
+                status(sphere_page,"Mixed checklist ready · other records retained")
+            def sphere_place(name,at):
+                load_sphere();panel.get_by_label("Target slot: "+name,exact=True).select_option(str(at))
+                click(sphere_page,"Place in the Five: "+name)
+                status(sphere_page,"Mixed checklist ready · other records retained")
+            def sphere_rank(name,value):
+                load_sphere();panel.get_by_label("App rank: "+name,exact=True).fill(str(value))
+                click(sphere_page,"Set app rank: "+name)
+                status(sphere_page,"Mixed checklist ready · other records retained")
+            def five(board=SPHERE):return sphere_boards[board]["payload"]["targetOrder"]
+            def payload(item,board=SPHERE):return sphere_rows[board][item]["payload"]
+            select_board(sphere_page,SPHERE)
+            status(sphere_page,"Mixed checklist ready · other records retained")
+            assert not any(c[1]=="read_sphere" for c in calls)
+            assert sphere_calls(SPHERE)==[] and sphere_rows[SPHERE]==sphere_initial
+            load_sphere()
+            assert sphere_calls(SPHERE)==[] and sphere_rows[SPHERE]==sphere_initial
+            for label in ("Akatsuki","Sphere special","Sphere inactive","Sphere archived","Sphere removed","Sphere malformed"):
+                for action in ("Add to Sphere: ","Move to orbit: ","Return to table: ","Nominate for the Five: ",
+                    "Place in the Five: ","Complete target: ","Set app rank: "):
+                    controls=panel.get_by_role("button",name=action+label,exact=True)
+                    for i in range(controls.count()):expect(controls.nth(i)).to_be_disabled()
+
+            # Observe the durable typed intent at the very first RPC after
+            # the click, before admission refresh or the write can start.
+            sphere_page.evaluate("""([board,key])=>{
+              window.fixtureSphereOriginal=window.fixtureMountRpc;
+              window.fixtureSphereCaptured=null;
+              window.fixtureMountRpc=(name,args,auth)=>{
+                if(args.p_board===board&&window.fixtureSphereCaptured===null)
+                  window.fixtureSphereCaptured={name,operations:JSON.parse(localStorage.getItem(key)||'{}').operations};
+                return window.fixtureSphereOriginal(name,args,auth);
+              };
+            }""",[SPHERE,sphere_key(SPHERE)])
+            sphere_drop_after.add((SPHERE,"set_sphere_nomination"))
+            click(sphere_page,"Nominate for the Five: Sphere gamma")
+            expect(sphere_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            first_request=sphere_calls(SPHERE)[-1]
+            first_change=first_request[2]["p_change"]
+            assert first_change["kind"]=="set_sphere_nomination" and first_change["id"]==SPHERE_GAMMA and first_change["on"] is True
+            assert first_change["base"]==3 and first_request[2]["p_base"]==1
+            assert first_change["rows"]==[dict(id=p["id"],base=sphere_initial[p["id"]]["revision"])
+                for p in sphere_projects if p["id"] not in ("app:sphere-removed","app:sphere-malformed")]
+            assert first_change["order"]==[SPHERE_ALPHA,SPHERE_BETA,SPHERE_DELTA,SPHERE_ORBIT,SPHERE_GAMMA,"app:sphere-special"]
+            captured=sphere_page.evaluate("fixtureSphereCaptured")
+            assert captured["name"]!="wf_rev_change_ancillary" and len(captured["operations"])==1
+            original_operation=captured["operations"][0]
+            assert original_operation["id"]==first_request[2]["p_operation"] and original_operation["base"]==1
+            assert original_operation["intent"]==dict(field="ancillary",change=first_change)
+            assert sphere_queue(SPHERE)==[original_operation]
+            assert payload(SPHERE_GAMMA)["nom"] is True and payload(SPHERE_GAMMA)["sph"] is False
+            assert sphere_boards[SPHERE]==initial_board
+            committed=json.loads(json.dumps(sphere_rows[SPHERE]))
+            sphere_page.reload()
+            status(sphere_page,"Mixed checklist ready · other records retained")
+            assert sphere_calls(SPHERE)[-1]==first_request and len(sphere_receipts[SPHERE])==1
+            assert sphere_rows[SPHERE]==committed and sphere_queue(SPHERE)==[]
+
+            # Full Five: add leaves the nominee in orbit; explicit placement
+            # displaces the last target without erasing its membership or done.
+            sphere_action("Add to Sphere: Sphere gamma")
+            assert five()==sphere_initial_five and payload(SPHERE_GAMMA)["sph"] is True and payload(SPHERE_GAMMA)["nom"] is True
+            assert payload(SPHERE_ALPHA)["sph"] is True
+            sphere_place("Sphere gamma",1)
+            assert five()==[SPHERE_ALPHA,SPHERE_GAMMA,SPHERE_BETA,SPHERE_STUDY,SPHERE_OFFICE]
+            assert payload(SPHERE_GAMMA)["nom"] is False
+            assert payload(SPHERE_DELTA)["sph"] is True and payload(SPHERE_DELTA)["targetDone"] is True
+            sphere_place("Sphere alpha",2)
+            assert five()==[SPHERE_GAMMA,SPHERE_BETA,SPHERE_ALPHA,SPHERE_STUDY,SPHERE_OFFICE]
+            assert payload(SPHERE_ALPHA)["nom"] is True
+            load_sphere()
+            panel.get_by_label("Target slot: Sphere alpha",exact=True).select_option("2")
+            expect(panel.get_by_role("button",name="Place in the Five: Sphere alpha",exact=True)).to_be_disabled()
+            no_op_count=len(sphere_calls(SPHERE))
+            before_completion=json.loads(json.dumps(sphere_boards[SPHERE]))
+            click(sphere_page,"Complete target: Sphere gamma")
+            status(sphere_page,"Mixed checklist ready · other records retained")
+            assert len(sphere_calls(SPHERE))==no_op_count+1 and payload(SPHERE_GAMMA)["targetDone"] is True
+            sphere_action("Reopen target: Sphere gamma")
+            assert payload(SPHERE_GAMMA)["targetDone"] is False and sphere_boards[SPHERE]==before_completion
+            sphere_action("Move to orbit: Sphere alpha")
+            assert five()==[SPHERE_GAMMA,SPHERE_BETA,SPHERE_STUDY,SPHERE_OFFICE]
+            assert payload(SPHERE_ALPHA)["sph"] is True and payload(SPHERE_ALPHA)["targetDone"] is False and payload(SPHERE_ALPHA)["nom"] is True
+            assert payload(SPHERE_ALPHA)["rank"]>=6
+
+            # Confirmed removal keeps original records. Cancellation sends
+            # nothing; lost acknowledgment and offline recovery replay exactly.
+            load_sphere();before=len(sphere_calls(SPHERE))
+            before_remove=json.loads(json.dumps({"board":sphere_boards[SPHERE],"rows":sphere_rows[SPHERE]}))
+            sphere_page.once("dialog",lambda d:d.dismiss())
+            click(sphere_page,"Return to table: Sphere gamma")
+            assert len(sphere_calls(SPHERE))==before and sphere_rows[SPHERE]==before_remove["rows"]
+            sphere_drop_after.add((SPHERE,"sphere_remove"))
+            sphere_page.once("dialog",lambda d:d.accept())
+            click(sphere_page,"Return to table: Sphere gamma")
+            expect(sphere_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            remove_request=sphere_calls(SPHERE)[-1]
+            assert remove_request[2]["p_change"]["kind"]=="sphere_remove" and remove_request[2]["p_change"]["id"]==SPHERE_GAMMA
+            assert sphere_receipts[SPHERE][remove_request[2]["p_operation"]]["retained"]==before_remove
+            assert five()==[SPHERE_BETA,SPHERE_STUDY,SPHERE_OFFICE] and payload(SPHERE_GAMMA)["sph"] is False
+            retained_queue=read_key(sphere_page,sphere_key(SPHERE))
+            removed=json.loads(json.dumps({"board":sphere_boards[SPHERE],"rows":sphere_rows[SPHERE]}))
+            sphere_device.set_offline(True)
+            expect(sphere_page.locator("#revision-mount-status")).to_contain_text("Offline")
+            expect(panel.get_by_role("button",name="Load Sphere controls",exact=True)).to_be_disabled()
+            assert read_key(sphere_page,sphere_key(SPHERE))==retained_queue
+            sphere_device.set_offline(False)
+            status(sphere_page,"Mixed checklist ready · other records retained")
+            assert sphere_calls(SPHERE)[-1]==remove_request and sphere_queue(SPHERE)==[]
+            assert {"board":sphere_boards[SPHERE],"rows":sphere_rows[SPHERE]}==removed
+            sphere_page.reload();status(sphere_page,"Mixed checklist ready · other records retained")
+            assert {"board":sphere_boards[SPHERE],"rows":sphere_rows[SPHERE]}==removed
+
+            # Explicit orbit preserves a vacancy; add fills it. A rank change
+            # can promote/demote and has its own completion/nomination rules.
+            sphere_action("Move to orbit: Sphere gamma")
+            assert five()==[SPHERE_BETA,SPHERE_STUDY,SPHERE_OFFICE] and payload(SPHERE_GAMMA)["sph"] is True
+            load_sphere();sphere_page.once("dialog",lambda d:d.accept())
+            click(sphere_page,"Return to table: Sphere gamma")
+            status(sphere_page,"Mixed checklist ready · other records retained")
+            sphere_action("Add to Sphere: Sphere gamma")
+            assert five()==[SPHERE_BETA,SPHERE_STUDY,SPHERE_OFFICE,SPHERE_GAMMA]
+            sphere_action("Complete target: Sphere gamma")
+            sphere_rank("Sphere gamma",6)
+            assert five()==[SPHERE_BETA,SPHERE_STUDY,SPHERE_OFFICE] and payload(SPHERE_GAMMA)["rank"]==6
+            assert payload(SPHERE_GAMMA)["targetDone"] is False and payload(SPHERE_DELTA)["targetDone"] is False
+            sphere_action("Nominate for the Five: Sphere gamma")
+            sphere_rank("Sphere gamma",1)
+            assert five()==[SPHERE_GAMMA,SPHERE_BETA,SPHERE_STUDY,SPHERE_OFFICE]
+            assert payload(SPHERE_GAMMA)["rank"]==1 and payload(SPHERE_GAMMA)["nom"] is True
+            assert payload(SPHERE_STUDY)["rank"]==123 and payload(SPHERE_OFFICE)["rank"]==77
+            for item,row in sphere_rows[SPHERE].items():
+                owned={"sph","rank","nom","targetDone"}
+                assert {k:v for k,v in row["payload"].items() if k not in owned}=={k:v for k,v in sphere_initial[item]["payload"].items() if k not in owned}
+                assert row["removed"]==sphere_initial[item]["removed"]
+            assert {k:v for k,v in sphere_boards[SPHERE]["payload"].items() if k!="targetOrder"}=={k:v for k,v in initial_board["payload"].items() if k!="targetOrder"}
+            assert sphere_queue(SPHERE)==[]
+            assert "Sphere alpha" not in sphere_page.evaluate("JSON.stringify(localStorage)")
+            assert "Retained sphere note" not in sphere_page.evaluate("JSON.stringify(localStorage)")
+
+            # Either another pinned project or the board changes after the
+            # fresh read. Review retains the exact original rows/order/base.
+            for board,reason in ((SPHERE_ROW,"blocked"),(SPHERE_BOARD,"conflict")):
+                select_board(sphere_page,board)
+                status(sphere_page,"Mixed checklist ready · other records retained")
+                load_sphere();sphere_races.add(board)
+                click(sphere_page,"Nominate for the Five: Sphere gamma")
+                expect(sphere_page.locator("#revision-mount-status")).to_contain_text("Review needed")
+                request=sphere_calls(board)[-1];operation=sphere_queue(board)[0]
+                assert operation["status"]=="review" and operation["reason"]==reason
+                assert operation["base"]==1 and operation["id"]==request[2]["p_operation"]
+                assert operation["intent"]==dict(field="ancillary",change=request[2]["p_change"])
+                assert request[2]["p_change"]["base"]==3 and request[2]["p_change"]["id"]==SPHERE_GAMMA
+                assert sphere_receipts[board]=={} and payload(SPHERE_GAMMA,board)["nom"] is False
+                assert five(board)==sphere_initial_five
+                if board==SPHERE_ROW:
+                    assert payload(SPHERE_ALPHA,board)["concurrent"]=="retain other-row edit"
+                    assert next(x for x in operation["intent"]["change"]["rows"] if x["id"]==SPHERE_ALPHA)["base"]==sphere_initial[SPHERE_ALPHA]["revision"]
+                sphere_page.reload()
+                expect(sphere_page.locator("#revision-mount-status")).to_contain_text("Review needed")
+                assert sphere_queue(board)==[operation]
+                sphere_page.once("dialog",lambda d:d.accept())
+                click(sphere_page,"Keep saved task")
+                status(sphere_page,"Mixed checklist ready · other records retained")
+                assert sphere_queue(board)==[] and sphere_receipts[board]=={}
+
+            select_board(sphere_page,SPHERE_HELD)
+            status(sphere_page,"Mixed checklist ready · other records retained")
+            load_sphere()
+            assert sphere_calls(SPHERE_HELD)==[] and sphere_rows[SPHERE_HELD]==sphere_initial
+            for name in ("Sphere alpha","Sphere gamma","Sphere study","Sphere office"):
+                for action in ("Add to Sphere: ","Move to orbit: ","Place in the Five: ","Nominate for the Five: ","Complete target: "):
+                    controls=panel.get_by_role("button",name=action+name,exact=True)
+                    for i in range(controls.count()):expect(controls.nth(i)).to_be_disabled()
+            select_board(sphere_page,SPHERE)
+            status(sphere_page,"Mixed checklist ready · other records retained")
+            load_sphere()
+            expect(panel.get_by_label("Target slot: Sphere gamma",exact=True)).to_be_visible()
+            before_scope=len(sphere_calls(SPHERE))
+            select_board(sphere_page,FIRST_EMPTY)
+            status(sphere_page,"Mixed checklist ready · other records retained")
+            expect(panel.get_by_label("Target slot: Sphere gamma",exact=True)).to_have_count(0)
+            sphere_page.evaluate("fixtureAuth(null,'SIGNED_OUT')")
+            expect(sphere_page.locator("#revisionMountHost")).to_have_count(0)
+            assert len(sphere_calls(SPHERE))==before_scope
+            for board in SPHERE_BOARDS:
+                assert saved(board=board)==originals[board]
+                assert not [c for c in writes() if c[2].get("p_board")==board]
+            print("PASS mounted Target/Sphere: original mixed-kind Five, add/place/orbit/remove, displacement, vacancy, nomination/completion/rank rules, cancellation, queue before first refresh, lost acknowledgment/reload, offline recovery, exact stale row/board review, held targets, source preservation and scope cleanup")
+        finally:
+            sphere_device.close()
         print("PASS actual mounted Auth: protected/ordinary scope routing, ordinary cold offline reload/expired-session draft retention, flat/nested/lifecycle/run and hub dispatch, offline conflict/reload, board switch, token/account retirement, held reconnect, disabled browser CC")
     finally:
         desktop.close();mobile.close()

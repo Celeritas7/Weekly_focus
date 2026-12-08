@@ -439,7 +439,12 @@ BEGIN
        IF OLD.removed OR NEW.removed THEN
          RAISE EXCEPTION 'Protected board cannot be removed' USING ERRCODE='42501';
        END IF;
-       IF wf_revision_private.record_order_append_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
+       IF (OLD.payload ? 'targetOrder') IS DISTINCT FROM (NEW.payload ? 'targetOrder')
+          OR OLD.payload->'targetOrder' IS DISTINCT FROM NEW.payload->'targetOrder' THEN
+         IF NOT wf_revision_private.sphere_write_ok(OLD.user_id,OLD.board_id,OLD.item_key,OLD.payload,OLD.revision,OLD.removed,NEW.payload,NEW.removed) THEN
+           RAISE EXCEPTION 'Only an exact atomic Sphere board plan is admitted' USING ERRCODE='42501';
+         END IF;
+       ELSIF wf_revision_private.record_order_append_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
          -- The exact order append is paired with the new separated row.
          NULL;
        ELSIF wf_revision_private.record_layout_change_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload)
@@ -519,6 +524,11 @@ BEGIN
           OR wf_revision_private.record_folder_member_ok(OLD.user_id,OLD.board_id,OLD.item_key,OLD.payload,NEW.payload))
           OR (OLD.payload#>'{r,src}' IS DISTINCT FROM NEW.payload#>'{r,src}' AND wf_revision_private.tapal_source_conflict(NEW.user_id,NEW.board_id,NEW.payload#>'{r,src}',NEW.item_key)) THEN
          RAISE EXCEPTION 'Only typed retained record trash, restore, star or exact field edit is admitted' USING ERRCODE='42501';
+       END IF;
+     ELSIF TG_OP='UPDATE' AND OLD.item_key=NEW.item_key AND NEW.item_key ~ '^(app|study|office):.+'
+       AND wf_revision_private.sphere_fields(OLD.payload) IS DISTINCT FROM wf_revision_private.sphere_fields(NEW.payload) THEN
+       IF NOT wf_revision_private.sphere_write_ok(OLD.user_id,OLD.board_id,OLD.item_key,OLD.payload,OLD.revision,OLD.removed,NEW.payload,NEW.removed) THEN
+         RAISE EXCEPTION 'Only an exact atomic Sphere project plan is admitted' USING ERRCODE='42501';
        END IF;
      ELSIF NEW.item_key !~ '^(app|study|office):.+' OR (TG_OP='UPDATE' AND OLD.item_key IS DISTINCT FROM NEW.item_key) THEN
        RAISE EXCEPTION 'Protected item identity cannot change' USING ERRCODE='42501';
@@ -3713,6 +3723,276 @@ GRANT EXECUTE ON FUNCTION wf_revision_private.schedule_intent_ok(jsonb) TO wf_re
 
 -- Selected-day details are fetched explicitly and never extend durable
 -- ancillary snapshots with existing Calendar payloads or private fields.
+-- Sphere actions retain the original inventory order. Browser locale sorting
+-- is an explicit pinned fallback vector, never guessed by SQL collation.
+CREATE FUNCTION wf_revision_private.sphere_truthy(v jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(v NOT IN ('null'::jsonb,'false'::jsonb,'0'::jsonb,'""'::jsonb),false)
+$$;
+CREATE FUNCTION wf_revision_private.sphere_fields(v jsonb)
+RETURNS jsonb LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(jsonb_object_agg(x.key,x.value),'{}'::jsonb)
+ FROM jsonb_each(CASE WHEN jsonb_typeof(v)='object' THEN v ELSE '{}'::jsonb END) x
+ WHERE x.key IN ('sph','nom','targetDone','rank')
+$$;
+CREATE FUNCTION wf_revision_private.sphere_state(v jsonb,r bigint,removed boolean)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE f text; rank_value jsonb:='null'; ord_value jsonb:='null'; pri_value jsonb;
+BEGIN
+ IF removed IS DISTINCT FROM false OR r NOT BETWEEN 1 AND 9007199254740991 OR jsonb_typeof(v) IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ FOREACH f IN ARRAY ARRAY['sph','nom','targetDone'] LOOP
+   IF v ? f AND v->f<>'null'::jsonb AND jsonb_typeof(v->f)<>'boolean' THEN RETURN NULL; END IF;
+ END LOOP;
+ FOREACH f IN ARRAY ARRAY['rank','ord'] LOOP
+   IF jsonb_typeof(v->f)='number' THEN
+     IF abs((v->>f)::numeric)>9007199254740991 THEN RETURN NULL; END IF;
+     -- The original browser compares IEEE-754 Numbers. Keep the effective
+     -- value here while retaining the raw JSONB payload unless it changes.
+     IF f='rank' THEN rank_value:=to_jsonb((v->>f)::double precision);
+     ELSE ord_value:=to_jsonb((v->>f)::double precision); END IF;
+   END IF;
+ END LOOP;
+ pri_value:=CASE v->>'pri' WHEN 'H' THEN '0'::jsonb WHEN 'M' THEN '1'::jsonb WHEN 'L' THEN '2'::jsonb
+   ELSE CASE WHEN wf_revision_private.sphere_truthy(v->'pri') THEN 'null'::jsonb ELSE '3'::jsonb END END;
+ RETURN jsonb_build_object('revision',r,'sph',coalesce(v->'sph'='true'::jsonb,false),
+   'nom',coalesce(v->'nom'='true'::jsonb,false),'targetDone',coalesce(v->'targetDone'='true'::jsonb,false),
+   'rank',rank_value,'ord',ord_value,'upd',wf_revision_private.sphere_truthy(v->'upd'),'pri',pri_value);
+EXCEPTION WHEN numeric_value_out_of_range THEN RETURN NULL;
+END $$;
+CREATE FUNCTION wf_revision_private.sphere_snapshot(p_owner uuid,p_board text)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE inv public.weekly_focus_inventory%ROWTYPE; board public.weekly_focus_entries%ROWTYPE;
+ e public.weekly_focus_entries%ROWTYPE; private_board wf_revision_private.inventory%ROWTYPE;
+ projects jsonb:='[]'; targets jsonb; card jsonb; state_value jsonb; core_id text; item text; kind text;
+ ready boolean:=true; visible boolean; active boolean; special boolean; is_core boolean; rankable boolean; available boolean; count_items integer:=0;
+BEGIN
+ SELECT * INTO inv FROM public.weekly_focus_inventory i WHERE i.user_id=p_owner AND i.board_id=p_board;
+ IF NOT FOUND OR jsonb_typeof(inv.apps) IS DISTINCT FROM 'array' OR jsonb_typeof(inv.study) IS DISTINCT FROM 'array'
+    OR jsonb_typeof(inv.office) IS DISTINCT FROM 'array' THEN
+   RETURN jsonb_build_object('base',0,'ready',false,'targetOrder',NULL,'projects',projects);
+ END IF;
+ SELECT * INTO private_board FROM wf_revision_private.inventory i WHERE i.user_id=p_owner AND i.board_id=p_board;
+ IF NOT FOUND OR private_board.closed OR NOT private_board.created OR private_board.revision>=9007199254740991 THEN ready:=false; END IF;
+ SELECT * INTO board FROM public.weekly_focus_entries x WHERE x.user_id=p_owner AND x.board_id=p_board AND x.item_key='__board';
+ IF NOT FOUND OR board.removed OR board.revision>=9007199254740991 OR jsonb_typeof(board.payload) IS DISTINCT FROM 'object' THEN
+   ready:=false; targets:=NULL;
+ ELSE
+   targets:=CASE WHEN board.payload ? 'targetOrder' THEN board.payload->'targetOrder' ELSE '[]'::jsonb END;
+   IF jsonb_typeof(targets) IS DISTINCT FROM 'array' THEN targets:=NULL; ready:=false;
+   ELSIF jsonb_array_length(targets)>5 OR EXISTS(SELECT FROM jsonb_array_elements(targets) x WHERE jsonb_typeof(x)<>'string'
+       OR NOT wf_revision_private.schedule_id_ok(x#>>'{}'))
+      OR (SELECT count(*)<>count(DISTINCT x) FROM jsonb_array_elements(targets) x) THEN targets:=NULL; ready:=false; END IF;
+ END IF;
+ SELECT x->>'id' INTO core_id FROM jsonb_array_elements(inv.apps) WITH ORDINALITY a(x,ord)
+   WHERE jsonb_typeof(x->'name')='string' AND lower(wf_revision_private.schedule_trim(x->>'name'))='akatsuki' ORDER BY ord LIMIT 1;
+ FOR kind,card IN SELECT a.kind,n.card FROM (VALUES ('app',inv.apps,1),('study',inv.study,2),('office',inv.office,3)) a(kind,items,kind_order)
+     CROSS JOIN LATERAL jsonb_array_elements(a.items) WITH ORDINALITY n(card,ord) ORDER BY a.kind_order,n.ord LOOP
+   count_items:=count_items+1; item:=card->>'id';
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=p_owner AND x.board_id=p_board AND x.item_key=item;
+   active:=coalesce(NOT e.removed AND e.payload->'active'='true'::jsonb,false);
+   visible:=NOT EXISTS(SELECT FROM public.weekly_focus_group_apps a WHERE a.user_id=p_owner AND a.board_id=p_board AND a.item_key=item)
+     OR EXISTS(SELECT FROM public.weekly_focus_group_apps a JOIN public.weekly_focus_groups g
+       ON (g.user_id,g.board_id,g.id)=(a.user_id,a.board_id,a.group_id)
+       WHERE a.user_id=p_owner AND a.board_id=p_board AND a.item_key=item AND g.archived_at IS NULL);
+   IF item='app:cost-requests' THEN IF active AND visible THEN ready:=false; END IF; CONTINUE; END IF;
+   IF jsonb_typeof(card) IS DISTINCT FROM 'object' OR jsonb_typeof(card->'id') IS DISTINCT FROM 'string'
+      OR NOT wf_revision_private.schedule_id_ok(item) OR split_part(item,':',1)<>kind
+      OR wf_revision_private.schedule_project(p_owner,p_board,item) IS DISTINCT FROM card
+      OR jsonb_typeof(card->'name') IS DISTINCT FROM 'string' OR nullif(wf_revision_private.schedule_trim(card->>'name'),'') IS NULL THEN
+     ready:=false; CONTINUE;
+   END IF;
+   IF card ? 'group' AND card->'group'<>'null'::jsonb AND jsonb_typeof(card->'group')<>'string' THEN ready:=false; END IF;
+   special:=lower(wf_revision_private.schedule_trim(coalesce(card->>'group','')))='special';
+   is_core:=coalesce(item=core_id,false);
+   state_value:=wf_revision_private.sphere_state(e.payload,e.revision,e.removed);
+   rankable:=active AND visible AND kind='app' AND NOT is_core;
+   available:=active AND visible AND NOT special AND NOT is_core AND state_value IS NOT NULL;
+   IF rankable AND (state_value IS NULL OR state_value->'pri'='null'::jsonb)
+      OR state_value IS NOT NULL AND e.revision>=9007199254740991 THEN ready:=false; END IF;
+   projects:=projects||jsonb_build_array(jsonb_build_object('id',item,'name',card->>'name','core',is_core,
+     'available',available,'rankable',rankable,'state',state_value));
+ END LOOP;
+ IF count_items>500 THEN ready:=false; END IF;
+ IF targets IS NOT NULL AND EXISTS(SELECT FROM jsonb_array_elements_text(targets) t(id)
+   WHERE NOT EXISTS(SELECT FROM jsonb_array_elements(projects) p WHERE p->>'id'=t.id AND p->'available'='true'::jsonb)) THEN
+   targets:=NULL; ready:=false;
+ END IF;
+ RETURN jsonb_build_object('base',coalesce(board.revision,0),'ready',ready,'targetOrder',targets,'projects',projects);
+END $$;
+CREATE FUNCTION wf_revision_private.sphere_intent_ok(c jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE kind text:=c->>'kind'; fields text[]:=ARRAY['kind','id','base','rows','order'];
+BEGIN
+ IF jsonb_typeof(c) IS DISTINCT FROM 'object' OR kind IS NULL OR kind NOT IN ('sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank')
+    OR jsonb_typeof(c->'id') IS DISTINCT FROM 'string' OR NOT wf_revision_private.schedule_id_ok(c->>'id')
+    OR jsonb_typeof(c->'base') IS DISTINCT FROM 'number' OR c->>'base' !~ '^[1-9][0-9]{0,15}$' OR c->'base'>='9007199254740991'::jsonb
+    OR jsonb_typeof(c->'rows') IS DISTINCT FROM 'array' OR jsonb_typeof(c->'order') IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+ IF jsonb_array_length(c->'rows') NOT BETWEEN 1 AND 500 OR jsonb_array_length(c->'order')>500 THEN RETURN false; END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(c->'rows') r WHERE jsonb_typeof(r)<>'object') THEN RETURN false; END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(c->'rows') r WHERE r-ARRAY['id','base']<>'{}'::jsonb
+      OR jsonb_typeof(r->'id') IS DISTINCT FROM 'string' OR NOT wf_revision_private.schedule_id_ok(r->>'id')
+      OR jsonb_typeof(r->'base') IS DISTINCT FROM 'number' OR r->>'base' !~ '^[1-9][0-9]{0,15}$' OR r->'base'>='9007199254740991'::jsonb)
+    OR (SELECT count(*)<>count(DISTINCT r->>'id') FROM jsonb_array_elements(c->'rows') r)
+    OR NOT EXISTS(SELECT FROM jsonb_array_elements(c->'rows') r WHERE r->>'id'=c->>'id')
+    OR EXISTS(SELECT FROM jsonb_array_elements(c->'order') r WHERE jsonb_typeof(r)<>'string' OR NOT wf_revision_private.schedule_id_ok(r#>>'{}')
+      OR left(r#>>'{}',4)<>'app:' OR NOT EXISTS(SELECT FROM jsonb_array_elements(c->'rows') x WHERE x->'id'=r))
+    OR (SELECT count(*)<>count(DISTINCT r) FROM jsonb_array_elements(c->'order') r) THEN RETURN false; END IF;
+ IF kind='sphere_place' THEN
+   fields:=array_append(fields,'at'); IF jsonb_typeof(c->'at') IS DISTINCT FROM 'number' OR c->>'at' !~ '^[0-4]$' THEN RETURN false; END IF;
+ ELSIF kind IN ('set_sphere_nomination','set_target_done') THEN
+   fields:=array_append(fields,'on'); IF jsonb_typeof(c->'on') IS DISTINCT FROM 'boolean' THEN RETURN false; END IF;
+ ELSIF kind='set_app_rank' THEN
+   fields:=array_append(fields,'rank'); IF left(c->>'id',4)<>'app:' OR jsonb_typeof(c->'rank') IS DISTINCT FROM 'number'
+     OR c->>'rank' !~ '^[1-9][0-9]{0,6}$' OR c->'rank'>'1000000'::jsonb THEN RETURN false; END IF;
+ END IF;
+ RETURN c-fields='{}'::jsonb;
+END $$;
+CREATE FUNCTION wf_revision_private.sphere_ranked(five text[],fallback jsonb,states jsonb)
+RETURNS text[] LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT ARRAY(SELECT id FROM unnest(five) WITH ORDINALITY x(id,ord) WHERE left(id,4)='app:' ORDER BY ord)
+   ||ARRAY(SELECT id FROM jsonb_array_elements_text(fallback) WITH ORDINALITY x(id,ord) WHERE NOT(id=ANY(five))
+       ORDER BY CASE WHEN states#>ARRAY[id,'sph']='true'::jsonb THEN 0 ELSE 1 END,
+         (states#>>ARRAY[id,'rank'])::numeric NULLS LAST,ord)
+$$;
+CREATE FUNCTION wf_revision_private.sphere_plan(p_owner uuid,p_board text,c jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE snap jsonb:=wf_revision_private.sphere_snapshot(p_owner,p_board); expected_rows jsonb; project jsonb;
+ before_states jsonb; states jsonb; before_five text[]; five text[]; apps text[]; others text[]; rest text[]; ranked text[];
+ id text:=c->>'id'; kind text:=c->>'kind'; key text; f text; position integer; i integer; n integer; r integer;
+ force_done boolean:=false; normalize boolean:=true; changes jsonb:='[]'; fields jsonb; changed jsonb;
+ e public.weekly_focus_entries%ROWTYPE;
+BEGIN
+ IF NOT wf_revision_private.sphere_intent_ok(c) OR snap->'ready'<>'true'::jsonb OR snap->'base'<>c->'base' THEN RETURN NULL; END IF;
+ SELECT coalesce(jsonb_agg(jsonb_build_object('id',p->'id','base',p#>'{state,revision}') ORDER BY ord),'[]'::jsonb),
+        coalesce(jsonb_object_agg(p->>'id',p->'state'),'{}'::jsonb)
+   INTO expected_rows,before_states FROM jsonb_array_elements(snap->'projects') WITH ORDINALITY x(p,ord) WHERE p->'state'<>'null'::jsonb;
+ IF expected_rows IS DISTINCT FROM c->'rows'
+    OR (SELECT coalesce(jsonb_agg(p->'id' ORDER BY p->>'id'),'[]'::jsonb) FROM jsonb_array_elements(snap->'projects') p WHERE p->'rankable'='true'::jsonb)
+       IS DISTINCT FROM (SELECT coalesce(jsonb_agg(x ORDER BY x#>>'{}'),'[]'::jsonb) FROM jsonb_array_elements(c->'order') x) THEN RETURN NULL; END IF;
+ SELECT p INTO project FROM jsonb_array_elements(snap->'projects') p WHERE p->>'id'=id;
+ IF project IS NULL OR project->'available'<>'true'::jsonb OR project#>'{state,revision}'>='9007199254740991'::jsonb THEN RETURN NULL; END IF;
+ states:=before_states; before_five:=ARRAY(SELECT jsonb_array_elements_text(snap->'targetOrder')); five:=before_five;
+ position:=array_position(five,id);
+ IF kind='sphere_add' THEN
+   IF position IS NOT NULL OR states#>ARRAY[id,'sph']='true'::jsonb THEN RETURN NULL; END IF;
+   FOREACH key IN ARRAY five LOOP states:=jsonb_set(states,ARRAY[key,'sph'],'true'); END LOOP;
+   states:=jsonb_set(states,ARRAY[id,'sph'],'true');
+   IF cardinality(five)<5 THEN five:=array_append(five,id); END IF;
+   IF id=ANY(five) AND states#>ARRAY[id,'nom']='true'::jsonb THEN states:=jsonb_set(states,ARRAY[id,'nom'],'false'); END IF;
+ ELSIF kind='sphere_place' THEN
+   IF position IS NOT NULL THEN
+     IF position-1=(c->>'at')::int THEN RETURN NULL; END IF;
+     five:=array_remove(five,id);
+   ELSE
+     FOREACH key IN ARRAY five LOOP states:=jsonb_set(states,ARRAY[key,'sph'],'true'); END LOOP;
+     states:=jsonb_set(states,ARRAY[id,'sph'],'true');
+     IF cardinality(five)>=5 THEN five:=five[1:cardinality(five)-1]; END IF;
+     IF states#>ARRAY[id,'nom']='true'::jsonb THEN states:=jsonb_set(states,ARRAY[id,'nom'],'false'); END IF;
+   END IF;
+   n:=least((c->>'at')::int,cardinality(five)); five:=five[1:n]||ARRAY[id]||five[n+1:cardinality(five)];
+ ELSIF kind='sphere_orbit' THEN
+   IF position IS NULL AND states#>ARRAY[id,'sph']='true'::jsonb THEN RETURN NULL; END IF;
+   IF position IS NULL THEN
+     FOREACH key IN ARRAY five LOOP states:=jsonb_set(states,ARRAY[key,'sph'],'true'); END LOOP;
+   ELSE
+     five:=array_remove(five,id);
+     IF states#>ARRAY[id,'targetDone']='true'::jsonb THEN states:=jsonb_set(states,ARRAY[id,'targetDone'],'false'); END IF;
+     IF left(id,4)='app:' THEN states:=jsonb_set(states,ARRAY[id,'rank'],'9999'); END IF;
+   END IF;
+   states:=jsonb_set(states,ARRAY[id,'sph'],'true');
+ ELSIF kind='sphere_remove' THEN
+   IF position IS NULL AND states#>ARRAY[id,'sph']<>'true'::jsonb THEN RETURN NULL; END IF;
+   IF position IS NOT NULL THEN five:=array_remove(five,id); states:=jsonb_set(states,ARRAY[id,'targetDone'],'false'); force_done:=true; END IF;
+   IF states#>ARRAY[id,'sph']='true'::jsonb THEN states:=jsonb_set(states,ARRAY[id,'sph'],'false'); END IF;
+ ELSIF kind='set_sphere_nomination' THEN
+   IF states#>ARRAY[id,'nom']=c->'on' THEN RETURN NULL; END IF;
+   states:=jsonb_set(states,ARRAY[id,'nom'],c->'on'); normalize:=false;
+ ELSIF kind='set_target_done' THEN
+   IF position IS NULL OR states#>ARRAY[id,'targetDone']=c->'on' THEN RETURN NULL; END IF;
+   states:=jsonb_set(states,ARRAY[id,'targetDone'],c->'on'); normalize:=false;
+ ELSIF kind='set_app_rank' THEN
+   IF project->'rankable'<>'true'::jsonb THEN RETURN NULL; END IF;
+   apps:=ARRAY(SELECT x FROM unnest(five) WITH ORDINALITY a(x,ord) WHERE left(x,4)='app:' AND x<>id ORDER BY ord);
+   others:=ARRAY(SELECT x FROM unnest(five) WITH ORDINALITY a(x,ord) WHERE left(x,4)<>'app:' ORDER BY ord);
+   rest:=ARRAY(SELECT x FROM unnest(wf_revision_private.sphere_ranked(five,c->'order',states)) WITH ORDINALITY a(x,ord)
+      WHERE x<>id AND NOT(x=ANY(apps)) ORDER BY ord);
+   FOREACH key IN ARRAY five LOOP states:=jsonb_set(states,ARRAY[key,'sph'],'true'); END LOOP;
+   r:=(c->>'rank')::int;
+   IF r<=5 THEN n:=least(r-1,cardinality(apps)); apps:=apps[1:n]||ARRAY[id]||apps[n+1:cardinality(apps)];
+   ELSE n:=least(r-6,cardinality(rest)); rest:=rest[1:n]||ARRAY[id]||rest[n+1:cardinality(rest)]; END IF;
+   WHILE cardinality(apps)+cardinality(others)>5 LOOP
+     rest:=array_prepend(apps[cardinality(apps)],rest); apps:=apps[1:cardinality(apps)-1];
+   END LOOP;
+   five:=apps||others;
+   FOR i IN 1..cardinality(apps) LOOP key:=apps[i]; states:=jsonb_set(states,ARRAY[key,'sph'],'true'); states:=jsonb_set(states,ARRAY[key,'rank'],to_jsonb(i)); END LOOP;
+   FOR i IN 1..cardinality(rest) LOOP key:=rest[i]; states:=jsonb_set(states,ARRAY[key,'rank'],to_jsonb(i+5));
+     IF states#>ARRAY[key,'targetDone']='true'::jsonb THEN states:=jsonb_set(states,ARRAY[key,'targetDone'],'false'); END IF;
+   END LOOP;
+   normalize:=false;
+ END IF;
+ IF normalize THEN
+   ranked:=wf_revision_private.sphere_ranked(five,c->'order',states);
+   n:=(SELECT count(*) FROM unnest(five) x WHERE left(x,4)='app:');
+   FOR i IN 1..cardinality(ranked) LOOP
+     states:=jsonb_set(states,ARRAY[ranked[i],'rank'],to_jsonb(CASE WHEN i<=n THEN i ELSE 5+i-n END));
+   END LOOP;
+ END IF;
+ FOR key IN SELECT p->>'id' FROM jsonb_array_elements(snap->'projects') p WHERE p->'state'<>'null'::jsonb LOOP
+   fields:='{}';
+   FOREACH f IN ARRAY ARRAY['sph','rank','targetDone','nom'] LOOP
+     IF states#>ARRAY[key,f] IS DISTINCT FROM before_states#>ARRAY[key,f] OR force_done AND key=id AND f='targetDone' THEN
+       fields:=fields||jsonb_build_object(f,states#>ARRAY[key,f]);
+     END IF;
+   END LOOP;
+   IF fields<>'{}'::jsonb THEN
+     SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=p_owner AND x.board_id=p_board AND x.item_key=key;
+     changed:=e.payload||fields;
+     IF changed IS DISTINCT FROM e.payload THEN
+       IF e.revision>=9007199254740991 THEN RETURN NULL; END IF;
+       changes:=changes||jsonb_build_array(jsonb_build_object('key',key,'before',to_jsonb(e),'after',changed));
+     END IF;
+   END IF;
+ END LOOP;
+ IF five IS DISTINCT FROM before_five THEN
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=p_owner AND x.board_id=p_board AND x.item_key='__board';
+   changes:=changes||jsonb_build_array(jsonb_build_object('key','__board','before',to_jsonb(e),'after',jsonb_set(e.payload,'{targetOrder}',to_jsonb(five),true)));
+ END IF;
+ IF changes='[]'::jsonb THEN RETURN NULL; END IF;
+ RETURN changes;
+END $$;
+-- A receipt for the next board revision is a transaction-local exact plan.
+-- Advancing the board revision retires its write authority permanently.
+CREATE FUNCTION wf_revision_private.sphere_write_ok(p_owner uuid,p_board text,p_key text,p_old jsonb,p_revision bigint,p_old_removed boolean,p_new jsonb,p_new_removed boolean)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT p_old_removed IS FALSE AND p_new_removed IS FALSE AND EXISTS(
+   SELECT FROM wf_revision_private.receipts r JOIN wf_revision_private.inventory i USING(user_id,board_id)
+   JOIN wf_revision_private.enrollment n ON (n.user_id,n.board_id,n.epoch)=(r.user_id,r.board_id,r.epoch)
+   CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.retained->'sphere')='array' THEN r.retained->'sphere' ELSE '[]'::jsonb END) p
+   WHERE r.user_id=p_owner AND r.board_id=p_board AND r.item_key='__ancillary'
+     AND r.applied_revision=i.revision+1 AND r.intent->0='"ancillary-v1"'::jsonb AND r.intent->1=to_jsonb(i.revision)
+     AND r.intent#>>'{2,kind}' IN ('sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank')
+     AND p->>'key'=p_key AND p#>'{before,payload}'=p_old AND p#>'{before,revision}'=to_jsonb(p_revision)
+     AND p#>'{before,removed}'='false'::jsonb AND p->'after'=p_new)
+$$;
+REVOKE ALL ON FUNCTION wf_revision_private.sphere_truthy(jsonb),wf_revision_private.sphere_fields(jsonb),
+ wf_revision_private.sphere_state(jsonb,bigint,boolean),wf_revision_private.sphere_snapshot(uuid,text),wf_revision_private.sphere_intent_ok(jsonb),
+ wf_revision_private.sphere_ranked(text[],jsonb,jsonb),wf_revision_private.sphere_plan(uuid,text,jsonb),
+ wf_revision_private.sphere_write_ok(uuid,text,text,jsonb,bigint,boolean,jsonb,boolean) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.sphere_truthy(jsonb),wf_revision_private.sphere_fields(jsonb),
+ wf_revision_private.sphere_state(jsonb,bigint,boolean),wf_revision_private.sphere_snapshot(uuid,text),wf_revision_private.sphere_intent_ok(jsonb),
+ wf_revision_private.sphere_ranked(text[],jsonb,jsonb),wf_revision_private.sphere_plan(uuid,text,jsonb),
+ wf_revision_private.sphere_write_ok(uuid,text,text,jsonb,bigint,boolean,jsonb,boolean) TO wf_revision_writer;
+CREATE FUNCTION public.wf_rev_read_sphere(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,i.revision,wf_revision_private.sphere_snapshot(s.owner_id,s.board_id)
+ FROM wf_revision_private.read_scope(p_board) s JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
+ WHERE s.mode='mixed'
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_sphere(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_sphere(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_sphere(text) TO authenticated;
+
 CREATE FUNCTION public.wf_rev_read_schedule(p_board text,p_day text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
@@ -3794,14 +4074,16 @@ DECLARE actor uuid:=wf_revision_private.subject(); b wf_revision_private.invento
  folder_destination jsonb; folder_plan jsonb; folder_next jsonb;
  activity_key text; activity_def jsonb; activity_old jsonb; activity_base bigint; activity_now timestamp;
  schedule_key text; schedule_base bigint; schedule_new boolean; schedule_removed boolean; actual_removed boolean;
+ sphere_changes jsonb; sphere_row jsonb; sphere_receipt boolean:=false;
  intent jsonb:=jsonb_build_array('ancillary-v1',p_base,p_change);
 BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','attach_goal_chat','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','create_schedule','set_schedule_done','remove_schedule','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','attach_goal_chat','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','create_schedule','set_schedule_done','remove_schedule','sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','create_chat','create_vault','import_tapal','refresh_tapal','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
     OR (kind IN ('create_schedule','set_schedule_done','remove_schedule') AND NOT coalesce(wf_revision_private.schedule_intent_ok(p_change),false))
+    OR (kind IN ('sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank') AND NOT coalesce(wf_revision_private.sphere_intent_ok(p_change),false))
     OR (kind IN ('set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin') AND NOT coalesce(wf_revision_private.activity_intent_ok(p_change),false))
     OR (kind IN ('create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item') AND NOT coalesce(wf_revision_private.extra_intent_ok(p_change),false))
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
@@ -3908,7 +4190,33 @@ BEGIN
  IF b.closed OR NOT EXISTS(SELECT FROM wf_revision_private.read_scope(p_board) sc WHERE sc.mode='mixed' AND sc.epoch=p_epoch) THEN
    RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
  END IF;
- IF kind IN ('create_schedule','set_schedule_done','remove_schedule') THEN
+ IF kind IN ('sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank') THEN
+   -- Lock the original board and every pinned project in one deterministic
+   -- order, then derive the exact plan from current original payloads.
+   PERFORM 1 FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND (x.item_key='__board' OR EXISTS(SELECT FROM jsonb_array_elements(p_change->'rows') r WHERE r->>'id'=x.item_key))
+     ORDER BY x.item_key FOR UPDATE;
+   sphere_changes:=wf_revision_private.sphere_plan(actor,p_board,p_change);
+   IF sphere_changes IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   retained:=jsonb_build_object('sphere',sphere_changes);
+   INSERT INTO wf_revision_private.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision,retained)
+     VALUES(actor,p_board,p_epoch,'__ancillary',p_operation,intent,p_base+1,retained);
+   sphere_receipt:=true;
+   FOR sphere_row IN SELECT value FROM jsonb_array_elements(sphere_changes) WITH ORDINALITY x(value,ord) ORDER BY ord LOOP
+     actual:=NULL; next_version:=NULL; actual_removed:=NULL;
+     UPDATE public.weekly_focus_entries x SET payload=sphere_row->'after',updated_at=statement_timestamp()
+       WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=sphere_row->>'key'
+         AND x.revision=(sphere_row#>>'{before,revision}')::bigint AND NOT x.removed
+         AND x.payload=sphere_row#>'{before,payload}'
+       RETURNING x.payload,x.revision,x.removed INTO actual,next_version,actual_removed;
+     IF actual IS DISTINCT FROM sphere_row->'after' OR next_version IS DISTINCT FROM (sphere_row#>>'{before,revision}')::bigint+1
+        OR actual_removed IS DISTINCT FROM false THEN RAISE EXCEPTION 'Sphere row change not confirmed'; END IF;
+   END LOOP;
+   IF EXISTS(SELECT FROM jsonb_array_elements(sphere_changes) p LEFT JOIN public.weekly_focus_entries x
+       ON x.user_id=actor AND x.board_id=p_board AND x.item_key=p->>'key'
+       WHERE x.payload IS DISTINCT FROM p->'after' OR x.revision IS DISTINCT FROM (p#>>'{before,revision}')::bigint+1
+         OR x.removed IS DISTINCT FROM false) THEN RAISE EXCEPTION 'Sphere final rows not confirmed'; END IF;
+ ELSIF kind IN ('create_schedule','set_schedule_done','remove_schedule') THEN
    -- The original receipt was checked above before current mapping,
    -- visibility, occurrence presence, removal and row-revision checks.
    IF NOT wf_revision_private.schedule_available(actor,p_board,target_id) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
@@ -4445,8 +4753,10 @@ BEGIN
  UPDATE wf_revision_private.inventory i SET revision=i.revision+1
    WHERE i.user_id=actor AND i.board_id=p_board RETURNING i.revision INTO next_version;
  IF next_version IS DISTINCT FROM p_base+1 THEN RAISE EXCEPTION 'Ancillary revision not confirmed'; END IF;
- INSERT INTO wf_revision_private.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision,retained)
-   VALUES(actor,p_board,p_epoch,'__ancillary',p_operation,intent,next_version,retained);
+ IF NOT sphere_receipt THEN
+   INSERT INTO wf_revision_private.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision,retained)
+     VALUES(actor,p_board,p_epoch,'__ancillary',p_operation,intent,next_version,retained);
+ END IF;
  RETURN QUERY SELECT 'applied'::text,next_version;
 END $$;
 REVOKE ALL ON FUNCTION wf_revision_private.change_ancillary(text,uuid,uuid,bigint,jsonb) FROM PUBLIC,anon,authenticated,service_role;

@@ -4,6 +4,9 @@ Base: merged PR #149, `dcd9f02d9bcffa3600bc7abaf6662ce58c7f7d44`.
 First-use Timeline/Inbox and transfer into an absent Timeline are merged.
 This checkpoint continues [the previous phase](a2c-timeline-inbox-first-use.md).
 
+Status: merged as PR #150. Continue with
+[Target/Sphere membership and ordering](a2c-target-sphere-ordering.md).
+
 ## Original application behavior
 
 Calendar scheduling assigns one inventory project to one civil day. The
@@ -122,8 +125,8 @@ enrollment, production activation and automatic merge are outside this phase.
 | Personal links and routine/place definitions #146; routine/place activity #147 | Merged |
 | Saved Chat references on goals #148 | Merged |
 | First-use Timeline/Inbox and transfer into an absent Timeline #149 | Merged |
-| Calendar scheduling lifecycle | This candidate; review and required checks |
-| Target/Sphere membership and ordering | Pending; atomic changes across target order and project flags/ranks |
+| Calendar scheduling lifecycle #150 | Merged |
+| Target/Sphere membership and ordering | [Next checkpoint](a2c-target-sphere-ordering.md); atomic changes across target order and project flags/ranks |
 | Special Flow ordering | Pending; preserve historical sequence references and handle ambiguous task IDs |
 | Other ancillary operations | Pending: Wishlist/Cost ownership, other reserved rows, held rename/delete and historical compatibility |
 | Mixed-board offline editing and complete original-interface integration | Pending |
