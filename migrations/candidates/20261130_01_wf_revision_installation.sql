@@ -315,8 +315,9 @@ BEGIN
        IF wf_revision_private.record_order_append_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
          -- The exact order append is paired with the new separated row.
          NULL;
-       ELSIF wf_revision_private.record_layout_change_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
-         -- Exact folder metadata edit or adjacent active-record swap.
+       ELSIF wf_revision_private.record_layout_change_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload)
+          OR wf_revision_private.record_folder_board_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
+         -- Exact folder metadata edit, lifecycle transition or adjacent active-record swap.
          NULL;
        ELSIF wf_revision_private.goal_aux_change_ok(OLD.payload,NEW.payload) THEN
          -- Exact one-link or one-lead transition; no unrelated field change.
@@ -362,7 +363,8 @@ BEGIN
          RAISE EXCEPTION 'Only exact new separated record creation is admitted' USING ERRCODE='42501';
        END IF;
      ELSIF TG_OP='UPDATE' AND OLD.item_key=NEW.item_key AND OLD.item_key ~ '^(__v|__c):.+$' THEN
-       IF OLD.removed OR NEW.removed OR NOT wf_revision_private.record_change_ok(OLD.item_key,OLD.payload,NEW.payload)
+       IF OLD.removed OR NEW.removed OR NOT (wf_revision_private.record_change_ok(OLD.item_key,OLD.payload,NEW.payload)
+          OR wf_revision_private.record_folder_member_ok(OLD.user_id,OLD.board_id,OLD.item_key,OLD.payload,NEW.payload))
           OR (OLD.payload#>'{r,src}' IS DISTINCT FROM NEW.payload#>'{r,src}' AND wf_revision_private.tapal_source_conflict(NEW.user_id,NEW.board_id,NEW.payload#>'{r,src}',NEW.item_key)) THEN
          RAISE EXCEPTION 'Only typed retained record trash, restore, star or exact field edit is admitted' USING ERRCODE='42501';
        END IF;
@@ -1867,13 +1869,161 @@ BEGIN
         AND coalesce(e.payload#>>'{r,fold}','')<>''
  ), unique_names AS (
    SELECT DISTINCT ON (lower(name)) lower(name) AS id,name FROM names ORDER BY lower(name),priority,name
+ ), member_counts AS (
+   SELECT lower(coalesce(nullif(e.payload#>>'{r,fold}',''),'Unsorted')) AS id,
+     count(*) FILTER(WHERE NOT wf_revision_private.record_trashed(e.payload)) AS active,
+     count(*) FILTER(WHERE wf_revision_private.record_trashed(e.payload)) AS trash,
+     bool_and(e.revision<9007199254740991 AND (e.payload->>'u')::bigint<9007199254740990) AS writable
+   FROM public.weekly_focus_entries e
+   WHERE e.user_id=p_owner AND e.board_id=p_board AND left(e.item_key,4) IN ('__c:','__v:')
+   GROUP BY 1
  )
  SELECT coalesce(jsonb_agg(jsonb_build_object('id',n.id,'name',n.name,'custom',
     EXISTS(SELECT FROM jsonb_array_elements_text(custom_folders) x WHERE lower(x)=n.id),
-    'hue',coalesce(hues->>n.id,'')) ORDER BY n.id),'[]'::jsonb) INTO result
- FROM unique_names n;
+    'hue',coalesce(hues->>n.id,''),
+    'active',coalesce(m.active,0),'trash',coalesce(m.trash,0),
+    'managed',n.id<>'unsorted' AND coalesce(m.writable,true)
+       AND coalesce(m.active,0)+coalesce(m.trash,0)<=500
+       AND NOT EXISTS(SELECT FROM jsonb_array_elements(cards) c WHERE lower(c->>'group')=n.id))
+    ORDER BY n.id),'[]'::jsonb) INTO result
+ FROM unique_names n LEFT JOIN member_counts m ON m.id=n.id;
  RETURN result;
 END $$;
+
+-- Folder lifecycle is a typed batch, not a record delete. The original
+-- membership counts are confirmed on the exact board revision. A destination
+-- cannot be an existing folder, a project group, a hue-only reserved name,
+-- or a legacy route delimiter. No merging or case-only renames.
+CREATE FUNCTION wf_revision_private.record_folder_intent_ok(p_change jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE k text:=p_change->>'kind'; id text:=p_change->>'id'; dest text:=p_change->>'name';
+BEGIN
+ IF jsonb_typeof(p_change) IS DISTINCT FROM 'object' OR k IS NULL
+    OR k NOT IN ('rename_record_folder','remove_record_folder')
+    OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string'
+    OR NOT wf_revision_private.record_folder_name_ok(id) OR id<>lower(id) OR id='unsorted'
+    OR jsonb_typeof(p_change->'active') IS DISTINCT FROM 'number'
+    OR jsonb_typeof(p_change->'trash') IS DISTINCT FROM 'number'
+    OR p_change->>'active' !~ '^[0-9]{1,3}$' OR p_change->>'trash' !~ '^[0-9]{1,3}$'
+    THEN RETURN false; END IF;
+ IF (p_change->>'active')::integer+(p_change->>'trash')::integer>500 THEN RETURN false; END IF;
+ IF k='remove_record_folder' THEN RETURN p_change-ARRAY['kind','id','active','trash']='{}'::jsonb; END IF;
+ RETURN p_change-ARRAY['kind','id','name','active','trash']='{}'::jsonb
+    AND jsonb_typeof(p_change->'name')='string' AND wf_revision_private.record_folder_name_ok(dest)
+    AND strpos(dest,':')=0 AND lower(dest) NOT IN ('unsorted',id);
+END $$;
+
+-- Pure exact member update: preserve embedded activity time (and thus
+-- recent ordering), Trash marker/age, all source fields and all private data.
+CREATE FUNCTION wf_revision_private.record_folder_member_payload(p_key text,p_old jsonb,p_dest jsonb,p_clock bigint)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE src text:=p_old#>>'{r,fold}';
+BEGIN
+ IF NOT wf_revision_private.record_ready(p_key,p_old,NULL)
+    OR jsonb_typeof(p_old#>'{r,fold}') IS DISTINCT FROM 'string'
+    OR NOT wf_revision_private.record_folder_name_ok(src) OR lower(src)='unsorted'
+    OR p_dest IS NULL OR jsonb_typeof(p_dest) NOT IN ('string','null')
+    OR (jsonb_typeof(p_dest)='string' AND (NOT wf_revision_private.record_folder_name_ok(p_dest#>>'{}')
+      OR strpos(p_dest#>>'{}',':')>0 OR lower(p_dest#>>'{}') IN ('unsorted',lower(src))))
+    OR p_clock IS NULL OR p_clock NOT BETWEEN 1 AND 9007199254740990 OR to_jsonb(p_clock)<=p_old->'u'
+    THEN RETURN NULL; END IF;
+ RETURN jsonb_set(jsonb_set(p_old,'{r,fold}',p_dest,true),'{u}',to_jsonb(p_clock),true);
+END $$;
+
+-- Compute only the exact board metadata delta before touching any rows.
+-- Renames replace the custom definition in place, or add one for a
+-- record-derived folder. Remove clears that definition and its own hue.
+CREATE FUNCTION wf_revision_private.record_folder_transition(p_owner uuid,p_board text,p_old jsonb,p_change jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE folders jsonb; source jsonb; id text:=p_change->>'id'; dest text:=p_change->>'name';
+ kind text:=p_change->>'kind'; custom jsonb; hues jsonb; result jsonb:=p_old; next_custom jsonb;
+BEGIN
+ IF NOT wf_revision_private.record_folder_intent_ok(p_change) THEN RETURN NULL; END IF;
+ folders:=wf_revision_private.record_folder_layout(p_owner,p_board,p_old);
+ IF folders IS NULL THEN RETURN NULL; END IF;
+ SELECT f INTO source FROM jsonb_array_elements(folders) f WHERE f->>'id'=id;
+ IF source IS NULL OR source->'managed' IS DISTINCT FROM 'true'::jsonb
+    OR source->'active' IS DISTINCT FROM p_change->'active'
+    OR source->'trash' IS DISTINCT FROM p_change->'trash' THEN RETURN NULL; END IF;
+ custom:=coalesce(p_old#>'{meta,cfolders}','[]'::jsonb);
+ hues:=coalesce(p_old#>'{meta,cfoldHue}','{}'::jsonb);
+ IF kind='rename_record_folder' THEN
+   IF hues ? lower(dest) OR EXISTS(SELECT FROM jsonb_array_elements(folders) f WHERE f->>'id'=lower(dest))
+      THEN RETURN NULL; END IF;
+   IF source->'custom'='true'::jsonb THEN
+     SELECT jsonb_agg(CASE WHEN lower(x)=id THEN to_jsonb(dest) ELSE to_jsonb(x) END ORDER BY ord)
+       INTO next_custom FROM jsonb_array_elements_text(custom) WITH ORDINALITY q(x,ord);
+   ELSE next_custom:=custom||jsonb_build_array(dest); END IF;
+   result:=jsonb_set(result,'{meta,cfolders}',next_custom,true);
+   IF hues ? id THEN result:=jsonb_set(result,'{meta,cfoldHue}',(hues-id)||jsonb_build_object(lower(dest),hues->id),true); END IF;
+ ELSE
+   IF source->'custom'='true'::jsonb THEN
+     SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY ord),'[]'::jsonb) INTO next_custom
+       FROM jsonb_array_elements_text(custom) WITH ORDINALITY q(x,ord) WHERE lower(x)<>id;
+     result:=jsonb_set(result,'{meta,cfolders}',next_custom,true);
+   END IF;
+   IF hues ? id THEN result:=jsonb_set(result,'{meta,cfoldHue}',hues-id,true); END IF;
+ END IF;
+ RETURN result;
+END $$;
+
+-- Row fence verifies a folder lifecycle membership change independently
+-- of the RPC. The definition must already have been removed/renamed,
+-- and a non-null destination must be an admitted custom folder.
+CREATE FUNCTION wf_revision_private.record_folder_member_ok(p_owner uuid,p_board text,p_key text,p_old jsonb,p_new jsonb)
+RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE src text:=lower(p_old#>>'{r,fold}'); dest jsonb:=p_new#>'{r,fold}'; expected jsonb; board_meta jsonb; folders jsonb;
+BEGIN
+ IF NOT wf_revision_private.record_ready(p_key,p_new,NULL)
+    OR p_old#>'{r,fold}' IS NOT DISTINCT FROM dest THEN RETURN false; END IF;
+ expected:=wf_revision_private.record_folder_member_payload(p_key,p_old,dest,(p_new->>'u')::bigint);
+ IF expected IS NULL OR expected IS DISTINCT FROM p_new THEN RETURN false; END IF;
+ SELECT b.payload INTO board_meta FROM public.weekly_focus_entries b
+ WHERE b.user_id=p_owner AND b.board_id=p_board AND b.item_key='__board' AND NOT b.removed;
+ folders:=wf_revision_private.record_folder_layout(p_owner,p_board,board_meta);
+ IF folders IS NULL OR NOT EXISTS(SELECT FROM jsonb_array_elements(folders) f
+     WHERE f->>'id'=src AND f->'managed'='true'::jsonb AND f->'custom'='false'::jsonb) THEN RETURN false; END IF;
+ RETURN dest='null'::jsonb OR EXISTS(SELECT FROM jsonb_array_elements(folders) f
+     WHERE f->>'id'=lower(dest#>>'{}') AND f->>'name'=dest#>>'{}'
+       AND f->'managed'='true'::jsonb AND f->'custom'='true'::jsonb);
+END $$;
+
+-- The board fence reconstructs a single lifecycle operation from the
+-- old and new folder definitions. It admits no unrelated payload delta.
+CREATE FUNCTION wf_revision_private.record_folder_board_ok(p_owner uuid,p_board text,p_old jsonb,p_new jsonb)
+RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE f jsonb; new_name text; intent jsonb; expected jsonb; folders jsonb; old_custom jsonb; new_custom jsonb;
+BEGIN
+ IF (p_old#>'{meta,cfolders}') IS NOT DISTINCT FROM (p_new#>'{meta,cfolders}')
+    AND (p_old#>'{meta,cfoldHue}') IS NOT DISTINCT FROM (p_new#>'{meta,cfoldHue}') THEN RETURN false; END IF;
+ folders:=wf_revision_private.record_folder_layout(p_owner,p_board,p_old);
+ old_custom:=coalesce(p_old#>'{meta,cfolders}','[]'::jsonb);
+ new_custom:=coalesce(p_new#>'{meta,cfolders}','[]'::jsonb);
+ IF folders IS NULL OR jsonb_typeof(new_custom) IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+ FOR f IN SELECT x FROM jsonb_array_elements(folders) x WHERE x->'managed'='true'::jsonb LOOP
+   intent:=jsonb_build_object('kind','remove_record_folder','id',f->'id','active',f->'active','trash',f->'trash');
+   expected:=wf_revision_private.record_folder_transition(p_owner,p_board,p_old,intent);
+   IF expected IS NOT NULL AND expected=p_new THEN RETURN true; END IF;
+   FOR new_name IN SELECT x FROM jsonb_array_elements_text(new_custom) x
+      WHERE NOT EXISTS(SELECT FROM jsonb_array_elements_text(old_custom) y WHERE lower(y)=lower(x)) LOOP
+     expected:=wf_revision_private.record_folder_transition(p_owner,p_board,p_old,
+       intent||jsonb_build_object('kind','rename_record_folder','name',new_name));
+     IF expected IS NOT NULL AND expected=p_new THEN RETURN true; END IF;
+   END LOOP;
+ END LOOP;
+ RETURN false;
+END $$;
+
+REVOKE ALL ON FUNCTION wf_revision_private.record_folder_intent_ok(jsonb),
+ wf_revision_private.record_folder_member_payload(text,jsonb,jsonb,bigint),
+ wf_revision_private.record_folder_transition(uuid,text,jsonb,jsonb),
+ wf_revision_private.record_folder_member_ok(uuid,text,text,jsonb,jsonb),
+ wf_revision_private.record_folder_board_ok(uuid,text,jsonb,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.record_folder_intent_ok(jsonb),
+ wf_revision_private.record_folder_member_payload(text,jsonb,jsonb,bigint),
+ wf_revision_private.record_folder_transition(uuid,text,jsonb,jsonb),
+ wf_revision_private.record_folder_member_ok(uuid,text,text,jsonb,jsonb),
+ wf_revision_private.record_folder_board_ok(uuid,text,jsonb,jsonb) TO wf_revision_writer;
 
 -- Both the typed writer and the independent row fence reconstruct only
 -- a permitted exact transformation. No arbitrary order or metadata JSON.
@@ -2711,12 +2861,14 @@ DECLARE actor uuid:=wf_revision_private.subject(); b wf_revision_private.invento
  note_text text:=p_change->>'text'; note_day text:=p_change->>'day'; note_loc text:=p_change->>'loc';
  edit_field text:=p_change->>'field'; edit_path text[]; edit_value jsonb; edit_clock bigint;
  record_list jsonb; new_record jsonb; order_field text; record_prefix text; record_clock bigint;
+ folder_record public.weekly_focus_entries%ROWTYPE; folder_members jsonb:='[]'::jsonb;
+ folder_destination jsonb; folder_plan jsonb; folder_next jsonb;
  intent jsonb:=jsonb_build_array('ancillary-v1',p_base,p_change);
 BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','swap_records','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
@@ -2745,6 +2897,7 @@ BEGIN
     OR (kind IN ('create_chat','create_vault','import_tapal') AND wf_revision_private.record_new_payload(p_change,1) IS NULL)
     OR (kind='refresh_tapal' AND (p_change-ARRAY['kind','id','source']<>'{}'::jsonb OR target_id !~ '^__v:[^[:cntrl:]]+$'
       OR length(target_id)>256 OR NOT wf_revision_private.tapal_source_ok(p_change->'source')))
+    OR (kind IN ('rename_record_folder','remove_record_folder') AND NOT wf_revision_private.record_folder_intent_ok(p_change))
     OR (kind='create_record_folder' AND ((p_change-ARRAY['kind','id'])<>'{}'::jsonb
       OR NOT wf_revision_private.record_folder_name_ok(target_id) OR lower(target_id)='unsorted'))
     OR (kind='set_record_folder_hue' AND ((p_change-ARRAY['kind','id','value'])<>'{}'::jsonb
@@ -2859,6 +3012,50 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=special_key RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Timeline/Inbox record change not confirmed'; END IF;
+ ELSIF kind IN ('rename_record_folder','remove_record_folder') THEN
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
+   IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   folder_plan:=wf_revision_private.record_folder_transition(actor,p_board,e.payload,p_change);
+   IF folder_plan IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   folder_destination:=CASE WHEN kind='rename_record_folder' THEN p_change->'name' ELSE 'null'::jsonb END;
+   -- Preflight and lock every member before the first mutation. Capture
+   -- only previous assignments and clocks, not old Vault/Chat contents.
+   FOR folder_record IN SELECT x.* FROM public.weekly_focus_entries x
+      WHERE x.user_id=actor AND x.board_id=p_board AND left(x.item_key,4) IN ('__v:','__c:')
+        AND lower(x.payload#>>'{r,fold}')=target_id ORDER BY x.item_key FOR UPDATE LOOP
+     record_clock:=greatest((folder_record.payload->>'u')::bigint+1,floor(extract(epoch FROM statement_timestamp())*1000)::bigint);
+     folder_next:=wf_revision_private.record_folder_member_payload(folder_record.item_key,folder_record.payload,folder_destination,record_clock);
+     IF folder_record.removed OR folder_record.revision>=9007199254740991 OR folder_next IS NULL
+        THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     folder_members:=folder_members||jsonb_build_array(jsonb_build_object('id',folder_record.item_key,
+       'fold',folder_record.payload#>'{r,fold}','u',folder_record.payload->'u','revision',folder_record.revision));
+   END LOOP;
+   IF jsonb_array_length(folder_members)<>(p_change->>'active')::int+(p_change->>'trash')::int
+      THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   retained:=jsonb_build_object('cfolders',e.payload#>'{meta,cfolders}','cfoldersPresent',(e.payload#>'{meta,cfolders}' IS NOT NULL),
+     'cfoldHue',e.payload#>'{meta,cfoldHue}','cfoldHuePresent',(e.payload#>'{meta,cfoldHue}' IS NOT NULL),
+     'members',folder_members);
+   IF folder_plan IS DISTINCT FROM e.payload THEN
+     UPDATE public.weekly_focus_entries x SET payload=folder_plan,updated_at=statement_timestamp()
+       WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
+     IF actual IS DISTINCT FROM folder_plan OR next_version IS DISTINCT FROM e.revision+1
+       THEN RAISE EXCEPTION 'Folder definition change not confirmed'; END IF;
+   END IF;
+   FOR folder_record IN SELECT x.* FROM public.weekly_focus_entries x
+      WHERE x.user_id=actor AND x.board_id=p_board AND left(x.item_key,4) IN ('__v:','__c:')
+        AND lower(x.payload#>>'{r,fold}')=target_id ORDER BY x.item_key FOR UPDATE LOOP
+     record_clock:=greatest((folder_record.payload->>'u')::bigint+1,floor(extract(epoch FROM statement_timestamp())*1000)::bigint);
+     folder_next:=wf_revision_private.record_folder_member_payload(folder_record.item_key,folder_record.payload,folder_destination,record_clock);
+     IF folder_next IS NULL THEN RAISE EXCEPTION 'Folder member changed after preflight'; END IF;
+     UPDATE public.weekly_focus_entries x SET payload=folder_next,updated_at=statement_timestamp()
+       WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=folder_record.item_key RETURNING x.payload,x.revision INTO actual,next_version;
+     IF actual IS DISTINCT FROM folder_next OR next_version IS DISTINCT FROM folder_record.revision+1
+       THEN RAISE EXCEPTION 'Folder member change not confirmed'; END IF;
+   END LOOP;
+   IF EXISTS(SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+      AND left(x.item_key,4) IN ('__c:','__v:') AND lower(x.payload#>>'{r,fold}')=target_id)
+      THEN RAISE EXCEPTION 'Folder member remained after transition'; END IF;
  ELSIF kind IN ('create_record_folder','set_record_folder_hue','swap_records') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key='__board' AND NOT x.removed FOR UPDATE;

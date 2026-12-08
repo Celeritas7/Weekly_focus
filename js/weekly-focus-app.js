@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v198", BUILD_N = 198;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v199", BUILD_N = 199;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -7602,15 +7602,19 @@
     var seen = {}, secs = [{ k: "app", label: "Apps", fs: [] }, { k: "study", label: "Study", fs: [] }, { k: "office", label: "Office", fs: [] }];
     secs.forEach(function (s) { (arrFor(s.k) || []).forEach(function (it) { var g = (it.group || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; s.fs.push(g); } }); });
     var extra = [];
-    chatCustomFolds().concat(chatsArr().map(function (c) { return c.fold || ""; })).forEach(function (g) { g = (g || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; extra.push(g); } });
+    sharedRecordFolds().forEach(function (g) { g = (g || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; extra.push(g); } });
     if (extra.length) secs.push({ k: "other", label: "My folders", fs: extra });
     return secs;
   }
   function chatCustomFolds() { if (!Array.isArray(meta.cfolders)) meta.cfolders = []; return meta.cfolders; }
+  function sharedRecordFolds() {
+    return chatCustomFolds().concat(chatsArr().map(function(c){return c.fold || "";}),
+      vaultArr().map(function(v){return vfoldOf(v);}));
+  }
   function chatFolderList() {
     var seen = {}, out = [];
     [state.apps, state.study, state.office || []].forEach(function (arr) { (arr || []).forEach(function (it) { var g = (it.group || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; out.push(g); } }); });
-    chatCustomFolds().concat(chatsArr().map(function (c) { return c.fold || ""; })).forEach(function (g) { g = (g || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; out.push(g); } });
+    sharedRecordFolds().forEach(function (g) { g = (g || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; out.push(g); } });
     out.sort(function (a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()); });
     return out;
   }
@@ -8517,13 +8521,14 @@
     }
     var unsorted = chatsIn("");
     /* card: colored by folder, active folders first (most recent chat wins), empty ones quiet + dashed */
-    function fcard(label, key, nIn) {
-      var h = foldHue(label), on = nIn > 0;
+    function fcard(label, key, nIn, nVault) {
+      var h = foldHue(label), on = nIn > 0 || nVault > 0;
+      var countLabel = [nIn ? nIn + (nIn === 1 ? " chat" : " chats") : "", nVault ? nVault + " Vault" : ""].filter(Boolean).join(" · ") || "empty";
       var cardSt = on ? ' style="background:oklch(0.975 0.02 ' + h + ');border-color:oklch(0.88 0.06 ' + h + ')"' : '';
       var icSt = on ? ' style="color:oklch(0.55 0.16 ' + h + ')"' : '';
       var cntSt = on ? ' style="background:oklch(0.55 0.16 ' + h + ');color:#fff"' : '';
       var em = foldEmo(label);
-      return '<button type="button" class="chat-fcard' + (on ? "" : " empty") + '" data-cfold="' + esc(key) + '"' + cardSt + '>' + (em ? '<span class="cf-emo">' + em + '</span>' : '<span class="cf-ic"' + icSt + '>' + FOLD_IC + '</span>') + '<span class="cf-name">' + esc(label) + '</span><span class="cf-count"' + cntSt + '>' + (on ? nIn + (nIn === 1 ? " chat" : " chats") : "empty") + '</span></button>';
+      return '<button type="button" class="chat-fcard' + (on ? "" : " empty") + '" data-cfold="' + esc(key) + '"' + cardSt + '>' + (em ? '<span class="cf-emo">' + em + '</span>' : '<span class="cf-ic"' + icSt + '>' + FOLD_IC + '</span>') + '<span class="cf-name">' + esc(label) + '</span><span class="cf-count"' + cntSt + '>' + esc(countLabel) + '</span></button>';
     }
     function lastU(f) { var m = 0; chatsIn(f).forEach(function (c) { if ((c.u || 0) > m) m = c.u; }); return m; }
     var html = "";
@@ -8537,9 +8542,10 @@
         var d = lastU(b) - lastU(a); if (d) return d;
         return a.toLowerCase().localeCompare(b.toLowerCase());
       });
-      html += '<li class="chat-cat">' + esc(s.label) + '</li><li class="chat-grid">' + fs.map(function (f) { return fcard(f, f, chatsIn(f).length); }).join("") + '</li>';
+      html += '<li class="chat-cat">' + esc(s.label) + '</li><li class="chat-grid">' + fs.map(function (f) { return fcard(f, f, chatsIn(f).length, vaultInFold(f).length); }).join("") + '</li>';
     });
-    if (unsorted.length) html += '<li class="chat-cat">Not filed yet</li><li class="chat-grid">' + fcard("Unsorted", "@un", unsorted.length) + '</li>';
+    var unVault = vaultInFold("").length;
+    if (unsorted.length || unVault) html += '<li class="chat-cat">Not filed yet</li><li class="chat-grid">' + fcard("Unsorted", "@un", unsorted.length, unVault) + '</li>';
     host.innerHTML = html + (arr.length ? "" : '<li class="chat-empty">No discussions saved yet. Add a topic and paste the claude.ai chat link above \u2014 it lands in the folder you pick.</li>');
   }
   function wireChats() {

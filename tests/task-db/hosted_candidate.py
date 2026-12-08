@@ -969,7 +969,7 @@ def check_hosted_candidate(admin,connect,pwd):
             assert layout_before[:4]==(UUID(FIRST),"mixed-due",EPOCH,7)
             assert layout_before[4]["chat"]==["__c:old-chat",new_chat["id"]]
             assert layout_before[4]["vault"]==["__v:old-vault"]+["__v:"+v for v in vault_ids]
-            assert {"id":"private existing folder","name":"Private existing folder","custom":True,"hue":"45"} in layout_before[4]["folders"]
+            assert {"id":"private existing folder","name":"Private existing folder","custom":True,"hue":"45","active":0,"trash":0,"managed":True} in layout_before[4]["folders"]
             assert "Private existing folder" not in json.dumps(projection[4])
             assert layout("unsupported")[4]=={"chat":None,"vault":None,"folders":None}
             assert layout("legacy") is None
@@ -1007,7 +1007,7 @@ def check_hosted_candidate(admin,connect,pwd):
             assert db.execute("select * from public.weekly_focus_entries where board_id='mixed-due' and item_key<>'__board' order by item_key").fetchall()==before_layout_rows
             assert layout()[4]["chat"]==[new_chat["id"],"__c:old-chat"]
             assert layout()[4]["vault"]==[new_link["id"],"__v:old-vault"]+["__v:"+v for v in vault_ids[1:]]
-            assert {"id":"new custom folder","name":"New custom folder","custom":True,"hue":""} in layout()[4]["folders"]
+            assert {"id":"new custom folder","name":"New custom folder","custom":True,"hue":"","active":0,"trash":0,"managed":True} in layout()[4]["folders"]
             assert "New custom folder" not in json.dumps(ancillary("mixed-due")[4])
             # A trashed record stays at its existing stored position.
             middle="__v:"+vault_ids[1]
@@ -1373,6 +1373,98 @@ def check_hosted_candidate(admin,connect,pwd):
             assert address_saved("__board")== (prior_board_rev+7,expected_board)
             print("PASS A2C Tapal: exact source mapping, scoped refs, receipt replay, duplicate and Trash holds, non-destructive refresh")
 
+            # Exact atomic folder lifecycle across Chats, Vault and retained Trash.
+            # The existing board has reserved order positions and private extensions.
+            def due_saved():
+                return {k:(v,p) for k,v,p in db.execute("select item_key,revision,payload from public.weekly_focus_entries where board_id='mixed-due' order by item_key").fetchall()}
+            folder_base=ancillary("mixed-due")[3]
+            assert folder_base==15
+            affected=["__c:old-chat","__v:old-vault",middle]
+            for i,key in enumerate(affected):
+                edit=dict(kind="edit_record",id=key,field="folder",value="PRIVATE EXISTING FOLDER" if i==1 else "Private existing folder")
+                assert create(5200+i,folder_base+i,edit)==("applied",folder_base+i+1)
+            assert create(5203,18,dict(kind="trash_record",id=middle))==("applied",19)
+            old=due_saved()
+            meta_before=old["__board"][1]["meta"]
+            folders={x["id"]:x for x in layout()[4]["folders"]}
+            assert folders["private existing folder"]==dict(id="private existing folder",name="Private existing folder",
+                custom=True,hue="45",active=2,trash=1,managed=True)
+            assert folders["a"]["managed"] is False and folders["unsorted"]["managed"] is False
+            rename=dict(kind="rename_record_folder",id="private existing folder",name="Renamed shared folder",active=2,trash=1)
+            remove=dict(kind="remove_record_folder",id="renamed shared folder",active=2,trash=1)
+            for i,bad in enumerate((
+                {**rename,"name":"Unsorted"},{**rename,"name":"PRIVATE EXISTING FOLDER"},{**rename,"name":"@vault"},
+                {**rename,"name":"New:folder"},{**rename,"active":True},{**rename,"trash":-1},
+                {**rename,"active":500},{**rename,"id":"Private existing folder"},{**rename,"replace":{}},
+                {**remove,"name":"other"})):
+                assert create(5210+i,19,bad)==("refused",None),bad
+            for i,bad in enumerate((
+                {**rename,"name":"A"},{**rename,"name":"New custom folder"},{**rename,"name":"Reserved folder"},
+                {**rename,"active":1},{**rename,"id":"a","active":0,"trash":0},
+                {**rename,"id":"missing","active":0,"trash":0})):
+                assert create(5220+i,19,bad)==("blocked",19),bad
+            assert due_saved()==old
+            assert create(5230,18,rename)==("conflict",19)
+            assert create(5231,19,rename)==("applied",20)
+            assert create(5231,19,rename)==("replayed",20)
+            assert create(5231,19,{**rename,"name":"Other name"})==("id-reused",20)
+            renamed=due_saved()
+            def same_members(before,after,dest,keys):
+                assert set(before)==set(after)
+                for k,(revision,payload) in before.items():
+                    if k=="__board": continue
+                    if k not in keys:
+                        assert after[k]==(revision,payload),k
+                        continue
+                    new_revision,new_payload=after[k]
+                    expected=json.loads(json.dumps(payload))
+                    expected["r"]["fold"]=dest
+                    expected["u"]=new_payload["u"]
+                    assert new_revision==revision+1 and new_payload["u"]>payload["u"] and new_payload==expected,k
+            same_members(old,renamed,"Renamed shared folder",affected)
+            expected_meta=json.loads(json.dumps(meta_before))
+            expected_meta["cfolders"][0]="Renamed shared folder"
+            expected_meta["cfoldHue"]["renamed shared folder"]=expected_meta["cfoldHue"].pop("private existing folder")
+            assert renamed["__board"]==(old["__board"][0]+1,{**old["__board"][1],"meta":expected_meta})
+            assert layout()[4]["chat"]==[new_chat["id"],"__c:old-chat"]
+            assert middle not in layout()[4]["vault"]
+            assert "SYNTHETIC_RETAINED" not in json.dumps(layout()[4])
+            assert "Renamed shared folder" not in json.dumps(ancillary("mixed-due")[4])
+            assert create(5232,20,remove)==("applied",21)
+            assert create(5232,20,remove)==("replayed",21)
+            removed=due_saved()
+            same_members(renamed,removed,None,affected)
+            expected_meta["cfolders"].remove("Renamed shared folder")
+            expected_meta["cfoldHue"].pop("renamed shared folder")
+            assert removed["__board"]==(renamed["__board"][0]+1,{**renamed["__board"][1],"meta":expected_meta})
+            assert removed[middle][1]["del"]==old[middle][1]["del"]
+            assert create(5233,21,dict(kind="restore_record",id=middle))==("applied",22)
+            assert due_saved()[middle][1]["r"]["fold"] is None
+            # A record-only folder can become an explicit definition, and
+            # an empty custom folder can be removed. No project-group rename.
+            refs_folder=next(f for f in layout()[4]["folders"] if f["id"]=="references")
+            assert refs_folder["custom"] is False and refs_folder["active"]==2 and refs_folder["trash"]==0
+            derived=dict(kind="rename_record_folder",id="references",name="Derived renamed",active=2,trash=0)
+            assert create(5234,22,derived)==("applied",23)
+            assert next(f for f in layout()[4]["folders"] if f["id"]=="derived renamed")["custom"] is True
+            assert create(5235,23,dict(kind="remove_record_folder",id="derived renamed",active=2,trash=0))==("applied",24)
+            assert create(5236,24,dict(kind="remove_record_folder",id="new custom folder",active=0,trash=0))==("applied",25)
+            # Credentials and source-tagged records keep all private/legacy
+            # fields, without copying those fields into the new receipt.
+            ab=ancillary(address_scope)[3]
+            assert ab==30
+            for i,key in enumerate(("__v:jp","__v:credential")):
+                assert address_edit(5240+i,ab+i,key,"folder","Source records")==("applied",ab+i+1)
+            source_records={k:address_saved(k) for k in ("__v:jp","__v:credential")}
+            src_rename=dict(kind="rename_record_folder",id="source records",name="Source records renamed",active=2,trash=0)
+            assert tap(5242,ab+2,src_rename)==("applied",ab+3)
+            src_after={k:address_saved(k) for k in source_records}
+            same_members(source_records,src_after,"Source records renamed",list(source_records))
+            assert tap(5243,ab+3,dict(kind="remove_record_folder",id="source records renamed",active=2,trash=0))==("applied",ab+4)
+            same_members(src_after,{k:address_saved(k) for k in source_records},None,list(source_records))
+            print("PASS A2C shared folder lifecycle: atomic cross-record rename/remove, colour, source and Trash retention, exact receipts and no implicit merges")
+
+
 
 
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(BOARD,))
@@ -1398,6 +1490,7 @@ def check_hosted_candidate(admin,connect,pwd):
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
+            assert create(5249,25,dict(kind="remove_record_folder",id="new custom folder",active=0,trash=0))==("refused",None)
             assert not db.execute("select * from public.wf_rev_read_tapal_refs('mixed-address')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_editor('unsupported','__v:restore')").fetchall()
             assert not db.execute("select * from public.wf_rev_read_record_layout('mixed-due')").fetchall()
@@ -1444,7 +1537,14 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(108,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(122,)
+    folder_receipt=admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5231),)).fetchone()[0]
+    assert folder_receipt["cfolders"]==meta_before["cfolders"] and folder_receipt["cfoldHue"]==meta_before["cfoldHue"]
+    assert {x["id"] for x in folder_receipt["members"]}==set(affected)
+    assert all(set(x)=={"id","fold","u","revision"} for x in folder_receipt["members"])
+    assert "SYNTHETIC_RETAINED" not in json.dumps(folder_receipt)
+    private_folder_receipt=admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5242),)).fetchone()[0]
+    assert not any(secret in json.dumps(private_folder_receipt) for secret in ("SYNTHETIC_NEW_PASSWORD","SYNTHETIC_SOURCE_BASE","SYNTHETIC_ADDRESS_SECRET","SYNTHETIC_OLD_CUSTOM"))
     assert admin.execute("""select exists(select 1 from public.weekly_focus_history where user_id=%s and board_id='mixed-address'
         and item_key='__v:credential' and old_payload#>>'{r,f,x,1,v}'='SYNTHETIC_ADDED_VALUE'
         and old_payload#>'{r,f,x,1,s}'='1'::jsonb)""",(FIRST,)).fetchone()==(True,)

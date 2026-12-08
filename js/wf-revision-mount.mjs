@@ -451,7 +451,8 @@ export function validateTapalRefs(rows,scope,observed){
   }
   return p;
 }
-const recordLayoutKinds=["create_record_folder","set_record_folder_hue","swap_records"];
+const recordFolderLifecycleKinds=["rename_record_folder","remove_record_folder"];
+const recordLayoutKinds=["create_record_folder","set_record_folder_hue","swap_records",...recordFolderLifecycleKinds];
 const recordFolderNameOk=v=>recordValueOk("folder",v)&&v!==""&&!v.startsWith("@")&&
   !["__proto__","constructor","prototype","__definegetter__","__definesetter__","__lookupgetter__","__lookupsetter__"].includes(v.toLowerCase());
 const vaultRecordCategories=Object.freeze({link:"Links",implink:"Important links",vchat:"Chats in Vault",prompt:"Prompts",addr:"Addresses"});
@@ -504,6 +505,13 @@ export function validAncillaryChange(change){
     return keys==="id,kind,source"&&recordKey(change.id)&&change.id.startsWith("__v:")&&
       (change.kind==="refresh_tapal"||uuid(change.id.slice(4)))&&validTapalSource(change.source);
   if(newRecordKinds.includes(change.kind))return validNewRecord(change,keys);
+  if(recordFolderLifecycleKinds.includes(change.kind)){
+    if(!recordFolderNameOk(change.id)||change.id!==change.id.toLowerCase()||change.id==="unsorted"||
+       !version(change.active)||!version(change.trash)||change.active+change.trash>500)return false;
+    return change.kind==="remove_record_folder"?keys==="active,id,kind,trash":
+      keys==="active,id,kind,name,trash"&&recordFolderNameOk(change.name)&&!change.name.includes(":")&&
+      !["unsorted",change.id].includes(change.name.toLowerCase());
+  }
   if(change.kind==="create_record_folder")return keys==="id,kind"&&recordFolderNameOk(change.id)&&change.id.toLowerCase()!=="unsorted";
   if(change.kind==="set_record_folder_hue")return keys==="id,kind,value"&&recordFolderNameOk(change.id)&&
     change.id===change.id.toLowerCase()&&recordValueOk("hue",change.value);
@@ -607,10 +615,14 @@ export function validateRecordLayout(rows,{owner,board,epoch},ancillary){
       throw Error("Record layout could not be verified");
   }
   if(p.folders!==null&&(!ready.chat||!ready.vault||!Array.isArray(p.folders)||
-    p.folders.some(x=>!object(x)||Object.keys(x).sort().join(",")!=="custom,hue,id,name"||
+    p.folders.some(x=>!object(x)||Object.keys(x).sort().join(",")!=="active,custom,hue,id,managed,name,trash"||
       !recordFolderNameOk(x.id)||!recordFolderNameOk(x.name)||x.id!==x.name.toLowerCase()||
-      typeof x.custom!=="boolean"||!recordValueOk("hue",x.hue))||
-    new Set(p.folders.map(x=>x.id)).size!==p.folders.length||!p.folders.some(x=>x.id==="unsorted")))
+      typeof x.custom!=="boolean"||!recordValueOk("hue",x.hue)||typeof x.managed!=="boolean"||
+      !version(x.active)||!version(x.trash)||x.active>state.records.length||x.trash>state.records.length||
+      x.managed&&(x.id==="unsorted"||x.active+x.trash>500))||
+    new Set(p.folders.map(x=>x.id)).size!==p.folders.length||!p.folders.some(x=>x.id==="unsorted")||
+    p.folders.reduce((n,x)=>n+x.active,0)!==state.records.filter(x=>!x.trashed).length||
+    p.folders.reduce((n,x)=>n+x.trash,0)!==state.records.filter(x=>x.trashed).length))
     throw Error("Record layout could not be verified");
   return copy(p);
 }
@@ -691,6 +703,10 @@ export function eligibleAncillaryChange(row,change){
     return p?.recordCreate?.[change.id.startsWith("__c:")?"chat":"vault"]===true&&validRecordState(state)&&
       [change.id,change.peer].every(id=>state.records.some(r=>r.id===id&&!r.trashed));
   }
+  if(recordFolderLifecycleKinds.includes(change.kind))
+    return p?.recordCreate?.chat===true&&p.recordCreate.vault===true&&validRecordState(p.recordState)&&
+      change.active<=p.recordState.records.filter(r=>!r.trashed).length&&
+      change.trash<=p.recordState.records.filter(r=>r.trashed).length;
   if(["create_record_folder","set_record_folder_hue"].includes(change.kind))
     return p?.recordCreate?.chat===true&&p.recordCreate.vault===true;
   if(newRecordKinds.includes(change.kind)){
@@ -1316,6 +1332,28 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
               const change={kind:"set_record_folder_hue",id:folder.id,value:select.value};
               if(validAncillaryChange(change))retainNewRecord(observed,change,message);
             });
+            const counts=document.createElement("small");
+            counts.textContent=folder.active+" active · "+folder.trash+" in Trash";row.append(counts);
+            if(folder.managed){
+              const name=document.createElement("input");name.setAttribute("aria-label","Rename folder: "+folder.name);
+              name.setAttribute("autocomplete","off");name.value=folder.name;row.append(name);
+              const reviewed={id:folder.id,active:folder.active,trash:folder.trash};
+              taskControl(row,"Rename folder: "+folder.name,ready(),()=>{
+                const change={kind:"rename_record_folder",...reviewed,name:name.value.trim()};
+                if(!validAncillaryChange(change)||details.folders.some(x=>x.id===change.name.toLowerCase())){
+                  message.textContent="Choose a new, non-reserved folder name. Existing folders cannot be merged.";return;
+                }
+                if(confirm("Rename this folder and move its "+folder.active+" active and "+folder.trash+" Trash records? Records, order and Trash age are retained."))
+                  retainNewRecord(observed,change,message);
+              });
+              taskControl(row,"Remove folder: "+folder.name,ready(),()=>{
+                const change={kind:"remove_record_folder",...reviewed};
+                if(confirm("Remove this folder and move its "+folder.active+" active and "+folder.trash+" Trash records to Unsorted? No record will be deleted or restored."))
+                  retainNewRecord(observed,change,message);
+              });
+            }else if(folder.id!=="unsorted"){
+              const held=document.createElement("small");held.textContent="Rename/removal held: project-linked folder, unverified record or batch limit.";row.append(held);
+            }
             layoutPanel.append(row);
           }
         }

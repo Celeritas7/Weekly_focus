@@ -302,8 +302,17 @@ def check_mounted_revision(connect,browser):
                                              payload=json.loads(json.dumps(special_details)))],"error":None}
                     if name=="read_record_layout":
                         active={r["id"] for r in ancillary_records["recordState"]["records"] if not r["trashed"]}
-                        names=["Unsorted"]+custom_folders
-                        folders=[dict(id=n.lower(),name=n,custom=n in custom_folders,hue=folder_hues.get(n.lower(),"")) for n in names]
+                        names={n.lower():n for n in ["Unsorted"]+custom_folders}
+                        members=ancillary_records["recordState"]["records"]
+                        for member in members:
+                            name=record_editors[member["id"]].get("folder") or "Unsorted"
+                            names.setdefault(name.lower(),name)
+                        folders=[]
+                        for key,n in names.items():
+                            subset=[m for m in members if (record_editors[m["id"]].get("folder") or "Unsorted").lower()==key]
+                            folders.append(dict(id=key,name=n,custom=n in custom_folders,hue=folder_hues.get(key,""),
+                                active=sum(not m["trashed"] for m in subset),trash=sum(m["trashed"] for m in subset),
+                                managed=key!="unsorted"))
                         layout={k:[prefix+v for v in record_order[k] if prefix+v in active] for k,prefix in (("chat","__c:"),("vault","__v:"))}
                         layout["folders"]=folders
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=layout)],"error":None}
@@ -359,6 +368,24 @@ def check_mounted_revision(connect,browser):
                                 t["items"]=[dict(id=x["id"],done=x["done"]) for x in special_details["timeline"]]
                         state["revision"]+=1
                         state["items"]=[dict(id=x["id"],done=x["done"]) if k=="timeline" else dict(id=x["id"]) for x in details]
+                    elif c["kind"] in ("rename_record_folder","remove_record_folder"):
+                        renaming=c["kind"]=="rename_record_folder"
+                        assert set(c)==({"kind","id","name","active","trash"} if renaming else {"kind","id","active","trash"})
+                        dest=c.get("name","")
+                        members=[m for m in ancillary_records["recordState"]["records"]
+                            if record_editors[m["id"]].get("folder","").lower()==c["id"]]
+                        assert sum(not m["trashed"] for m in members)==c["active"]
+                        assert sum(m["trashed"] for m in members)==c["trash"]
+                        old=next((i for i,n in enumerate(custom_folders) if n.lower()==c["id"]),None)
+                        if old is not None:
+                            if renaming: custom_folders[old]=dest
+                            else: custom_folders.pop(old)
+                        elif renaming: custom_folders.append(dest)
+                        old_hue=folder_hues.pop(c["id"],None)
+                        if old_hue is not None and renaming: folder_hues[dest.lower()]=old_hue
+                        for member in members:
+                            record_editors[member["id"]]["folder"]=dest
+                            member["revision"]+=1
                     elif c["kind"] in ("create_record_folder","set_record_folder_hue","swap_records"):
                         if c["kind"]=="create_record_folder":
                             assert set(c)=={"kind","id"} and c["id"].lower() not in {n.lower() for n in custom_folders+["Unsorted"]}
@@ -1261,6 +1288,38 @@ def check_mounted_revision(connect,browser):
         assert record_order["vault"]==["credential","address",new_vault["id"][4:],"restore"]
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         assert "SYNTHETIC New folder" not in pc.evaluate("JSON.stringify(localStorage)")
+        # Explicit confirmation, durable original intent, lost acknowledgement
+        # replay and member-only reassignment on the same mixed board.
+        click(pc,"Load folders and ordering")
+        status(pc,"Mixed checklist ready · other records retained")
+        before_folder_order=json.loads(json.dumps(record_order))
+        before_chat=dict(record_editors["__c:star"])
+        pc.get_by_label("Rename folder: Updated folder",exact=True).fill("SYNTHETIC Renamed folder")
+        pc.once("dialog",lambda d:d.dismiss())
+        click(pc,"Rename folder: Updated folder")
+        assert record_editors["__c:star"]==before_chat
+        ancillary_drop_reply.add("rename_record_folder")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Rename folder: Updated folder")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending)==1 and pending[0]["intent"]["change"]==dict(kind="rename_record_folder",
+            id="updated folder",name="SYNTHETIC Renamed folder",active=1,trash=0)
+        original_folder=[c for c in calls if c[1]=="change_ancillary"][-1]
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_folder
+        assert record_editors["__c:star"]=={**before_chat,"folder":"SYNTHETIC Renamed folder"}
+        assert record_order==before_folder_order
+        click(pc,"Load folders and ordering")
+        status(pc,"Mixed checklist ready · other records retained")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Remove folder: SYNTHETIC Renamed folder")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert record_editors["__c:star"]=={**before_chat,"folder":""}
+        assert record_order==before_folder_order
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        assert "SYNTHETIC Renamed folder" not in pc.evaluate("JSON.stringify(localStorage)")
         click(pc,"Load folders and ordering")
         status(pc,"Mixed checklist ready · other records retained")
         desktop.set_offline(True)
