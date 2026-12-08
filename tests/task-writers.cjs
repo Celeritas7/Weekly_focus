@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the twenty-one namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the twenty-two namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,21);assert.equal(client.from,undefined);
+  assert.equal(calls.length,22);assert.equal(client.from,undefined);
 });
 
 
@@ -914,4 +914,32 @@ test("private creation and custom management use exact template values and value
   for(const custom of [{add:true,remove:[1],protect:[]},{add:true,remove:[0],protect:[1]},
     {add:true,remove:[0,0],protect:[]},{add:1,remove:[],protect:[]},{add:true,remove:[],protect:[],value:"secret"}])
     assert.throws(()=>validatePrivateFields([{...row,payload:{...row.payload,custom}}],scope,observed,id),/Private field references/);
+});
+
+test("Tapal imports and refreshes use a strict source grammar and never inject arbitrary Vault data",async()=>{
+  const {validAncillaryChange,eligibleAncillaryChange,validateTapalRefs}=await import("../js/wf-revision-mount.mjs");
+  const id="__v:00000000-0000-4000-8000-000000000405";
+  const source={kind:"tapal_address",id:"synthetic-source",at:100,base:{ctry:"JP",t:"Fixture",postal_code:"123-4567",street:"Example"}};
+  const change={kind:"import_tapal",id,source};
+  const observed={revision:5,payload:{recordCreate:{chat:true,vault:true},recordState:{records:[],held:0}}};
+  assert(validAncillaryChange(change));assert(eligibleAncillaryChange(observed,change));
+  for(const s of [{...source,kind:"other"},{...source,id:"tapal_address:source"},{...source,at:-1},
+    {...source,base:{...source.base,ctry:"IN"}},{...source,base:{...source.base,x:[]}},
+    {...source,base:{...source.base,pw:"private"}},{...source,base:{...source.base,postal_code:"１２３４５６７"}},
+    {...source,base:{...source.base,t:""}},{...source,base:{...source.base,ph:""}}])
+    assert(!validAncillaryChange({...change,source:s}));
+  assert(!validAncillaryChange({...change,id:"__c:"+id.slice(4)}));
+  assert(!validAncillaryChange({...change,fields:{}}));
+  const record={id,revision:2,trashed:false,starred:null};
+  const current={...observed,payload:{...observed.payload,recordState:{records:[record],held:0}}};
+  assert(!eligibleAncillaryChange(current,change));
+  assert(eligibleAncillaryChange(current,{...change,kind:"refresh_tapal"}));
+  assert(!eligibleAncillaryChange({...current,payload:{...current.payload,recordState:{records:[{...record,trashed:true}],held:0}}},{...change,kind:"refresh_tapal"}));
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH};
+  const ref={record:id,ref:{kind:source.kind,id:source.id},trashed:false,country:"JP",compatible:true};
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:5,payload:{ready:true,refs:[ref]}};
+  assert.deepEqual(validateTapalRefs([row],scope,current),row.payload);
+  assert.throws(()=>validateTapalRefs([{...row,owner_id:OTHER}],scope,current),/changed/);
+  assert.throws(()=>validateTapalRefs([{...row,revision:4}],scope,current),/changed/);
+  assert.throws(()=>validateTapalRefs([{...row,payload:{ready:true,refs:[ref,ref]}}],scope,current),/held/);
 });

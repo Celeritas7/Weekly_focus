@@ -6,6 +6,7 @@ import {openRevisionCompletion,eligible,eligibleEdit,validEdit,validAdvanced,adv
 import {openRevisionLifecycle,eligibleLifecycle,validLifecycleSnapshot} from "./wf-revision-lifecycle.mjs";
 import {openRevisionRoadmap,openRevisionCC} from "./wf-revision-integrations.mjs";
 import {openLegacyHandoff} from "./wf-revision-handoff.mjs";
+import {mappedKeys,readTapalRows,sameSource,sourceFromRow} from "./wf-tapal-address.mjs";
 
 const uuid=x=>typeof x==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x);
 const text=x=>typeof x==="string"&&!!x.trim();
@@ -22,10 +23,10 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
-  return Object.freeze({rpc(name,args){
+  return Object.freeze({readTapal(context){return readTapalRows(client,context);},rpc(name,args){
     if(!HOSTED_RPC.has(name))throw Error("Unsupported hosted revision endpoint");
     return client.rpc("wf_rev_"+name,args);
   }});
@@ -422,7 +423,34 @@ const recordValueOk=(field,v)=>{
     (field==="title"?n>0&&n<=400:n<=80)&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
   return (field==="note"?n<=16000:field==="body"&&n<=50000)&&!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(v);
 };
-const newRecordKinds=["create_chat","create_vault"];
+const newRecordKinds=["create_chat","create_vault","import_tapal"];
+const tapalId=id=>typeof id==="string"&&Array.from(id).length>0&&Array.from(id).length<=180&&id===id.trim()&&!/[:\u0000-\u001f\u007f-\u009f]/.test(id);
+const tapalKind=k=>["tapal_address","tapal_sender"].includes(k);
+export function validTapalSource(source){
+  if(!object(source)||Object.keys(source).sort().join(",")!=="at,base,id,kind"||!tapalId(source.id)||
+     !tapalKind(source.kind)||!version(source.at)||!object(source.base))return false;
+  const f=source.base;
+  if(!Object.hasOwn(mappedKeys,f.ctry)||!recordValueOk("title",f.t)||f.t!==f.t.normalize("NFKC"))return false;
+  return Object.keys(f).every(k=>k==="ctry"||k==="t"||mappedKeys[f.ctry].includes(k)&&f[k]!==""&&recordAddressValueOk("addr_"+k,f[k]));
+}
+export function validateTapalRefs(rows,scope,observed){
+  const row=rows[0],p=row?.payload;
+  if(rows.length!==1||row.owner_id!==scope.owner||row.board_id!==scope.board||row.epoch!==scope.epoch||
+     row.revision!==observed.revision||!object(p)||typeof p.ready!=="boolean"||!Array.isArray(p.refs))
+    throw Error("Tapal source references changed");
+  if(!p.ready)return {ready:false,refs:[]};
+  const ids=new Set();
+  for(const x of p.refs){
+    if(!object(x)||!recordKey(x.record)||!x.record.startsWith("__v:")||ids.has(x.record)||
+       !object(x.ref)||!tapalId(x.ref.id)||!(x.ref.kind===null||tapalKind(x.ref.kind))||
+       typeof x.trashed!=="boolean"||typeof x.compatible!=="boolean"||
+       !(x.country===null||typeof x.country==="string")||
+       !observed.payload.recordState.records.some(r=>r.id===x.record&&r.trashed===x.trashed))
+      throw Error("Tapal source reference held for review");
+    ids.add(x.record);
+  }
+  return p;
+}
 const recordLayoutKinds=["create_record_folder","set_record_folder_hue","swap_records"];
 const recordFolderNameOk=v=>recordValueOk("folder",v)&&v!==""&&!v.startsWith("@")&&
   !["__proto__","constructor","prototype","__definegetter__","__definesetter__","__lookupgetter__","__lookupsetter__"].includes(v.toLowerCase());
@@ -472,6 +500,9 @@ export function validAncillaryChange(change){
       case "move_inbox_to_timeline":return keys==="id,kind";
     }
   }
+  if(["import_tapal","refresh_tapal"].includes(change.kind))
+    return keys==="id,kind,source"&&recordKey(change.id)&&change.id.startsWith("__v:")&&
+      (change.kind==="refresh_tapal"||uuid(change.id.slice(4)))&&validTapalSource(change.source);
   if(newRecordKinds.includes(change.kind))return validNewRecord(change,keys);
   if(change.kind==="create_record_folder")return keys==="id,kind"&&recordFolderNameOk(change.id)&&change.id.toLowerCase()!=="unsorted";
   if(change.kind==="set_record_folder_hue")return keys==="id,kind,value"&&recordFolderNameOk(change.id)&&
@@ -666,6 +697,8 @@ export function eligibleAncillaryChange(row,change){
     return p?.recordCreate?.[change.kind==="create_chat"?"chat":"vault"]===true&&
       validRecordState(p.recordState)&&!p.recordState.records.some(r=>r.id===change.id);
   }
+  if(change.kind==="refresh_tapal")return p?.recordCreate?.vault===true&&validRecordState(p.recordState)&&
+    p.recordState.records.some(r=>r.id===change.id&&!r.trashed&&r.revision<Number.MAX_SAFE_INTEGER);
   if(["restore_record","trash_record","set_chat_star","edit_record"].includes(change.kind)){
     const record=p?.recordState?.records.find(x=>x.id===change.id);
     return !!record&&record.revision<Number.MAX_SAFE_INTEGER&&
@@ -1006,7 +1039,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // Keep the form attached until the write is confirmed so a storage
     // refusal cannot erase the user's input.
     status.textContent=newRecordKinds.includes(change.kind)?"Retaining new record draft…":
-      change.kind==="edit_record"?"Retaining record edit draft…":"Retaining record layout draft…";
+      ["edit_record","refresh_tapal"].includes(change.kind)?"Retaining record edit draft…":"Retaining record layout draft…";
     sync.disabled=true;
     const controls=Array.from(message.parentElement.querySelectorAll("input,select,textarea,button")).filter(el=>!el.disabled);
     for(const el of controls)el.disabled=true;
@@ -1023,6 +1056,51 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       return;
     }finally{busy=false;}
     if(inScope())run();
+  }
+  async function openTapalReview(parent,observed){
+    if(!ready()||typeof client.readTapal!=="function")return;
+    parent.replaceChildren();
+    const message=document.createElement("p");message.textContent="Reading verified Tapal addresses…";parent.append(message);
+    const stillCurrent=()=>ready()&&parent.isConnected&&message.parentElement===parent&&ancillary?.revision===observed.revision;
+    try{
+      await admitMixed();if(!stillCurrent())return;
+      const [items,refs]=await Promise.all([client.readTapal({...scope,current:()=>inScope()&&online()}),
+        scopedRead(scope,"read_tapal_refs",{p_board:board})]);
+      if(!stillCurrent())return;
+      const state=validateTapalRefs(refs,scope,observed);
+      if(!state.ready){message.textContent="Existing Vault order or source references need review. Nothing imported.";return;}
+      message.textContent="Review one address at a time. Existing local changes, custom fields and Trash are retained. Confirmed new address drafts may remain on this device until synchronization completes.";
+      if(!items.length)message.textContent="No active Tapal addresses.";
+      for(const item of items){
+        const section=document.createElement("section"),heading=document.createElement("strong"),details=document.createElement("p");
+        heading.textContent=item.row.label||item.row.name||"Tapal address";section.append(heading,details);parent.append(section);
+        const matches=state.refs.filter(x=>sameSource(x.ref,item.source));
+        const match=matches.length===1?matches[0]:null;
+        if(matches.length>1||match&&(match.trashed||!match.compatible||match.ref.kind===null)){
+          details.textContent="Existing copy is trashed or ambiguous; restore or review it first.";continue;
+        }
+        let source=item.source;
+        function show(){details.textContent=(match?"Review source changes only · ":"New address · ")+Object.entries(source.base).map(([k,v])=>k+": "+v).join(" · ");}
+        show();
+        if(!match){
+          const select=document.createElement("select");
+          select.setAttribute("aria-label","Address country");
+          for(const [value,label] of [["JP","Japan"],["IN","India"]]){const o=document.createElement("option");o.value=value;o.textContent=label;select.append(o);}
+          select.value=source.base.ctry;
+          select.onchange=()=>{source=sourceFromRow(item.row,select.value);show();};
+          section.append(select);
+        }
+        taskControl(section,match?"Apply safe source changes":"Import reviewed address",true,()=>{
+          if(!stillCurrent())return;
+          if(match&&match.country!==source.base.ctry){message.textContent="Existing country or format differs. No conversion is allowed.";return;}
+          const change={kind:match?"refresh_tapal":"import_tapal",id:match?match.record:"__v:"+crypto.randomUUID(),source};
+          if(!validAncillaryChange(change)||!eligibleAncillaryChange(observed,change)){
+            message.textContent="Source address fields need review; nothing imported.";return;
+          }
+          retainNewRecord(observed,change,message);
+        });
+      }
+    }catch{if(stillCurrent())message.textContent="Could not verify Tapal addresses or existing source references. Nothing imported.";}
   }
   function openPrivateCreation(parent,observed){
     if(!ready()||!observed.payload.recordCreate.vault)return;
@@ -1202,6 +1280,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       taskControl(creation,"New Chat",ready()&&ancillary.payload.recordCreate.chat,()=>openNewRecord(createForm,observed,"create_chat"));
       taskControl(creation,"New Vault record",ready()&&ancillary.payload.recordCreate.vault,()=>openNewRecord(createForm,observed,"create_vault"));
       taskControl(creation,"New private Vault record",ready()&&ancillary.payload.recordCreate.vault,()=>openPrivateCreation(createForm,observed));
+      taskControl(creation,"Import from Tapal",ready()&&ancillary.payload.recordCreate.vault&&typeof client.readTapal==="function",()=>openTapalReview(createForm,observed));
       if(!ancillary.payload.recordCreate.chat||!ancillary.payload.recordCreate.vault){
         const held=document.createElement("p");held.textContent="New "+[!ancillary.payload.recordCreate.chat?"Chats":"",!ancillary.payload.recordCreate.vault?"Vault records":""].filter(Boolean).join(" and ")+" held until the existing order and records are verified.";creation.append(held);
       }
@@ -1615,7 +1694,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     else if(!handoffState.clear)status.textContent="Review retained legacy evidence before editing.";
     else if(operations.length)status.textContent=isPrivateOp(op)?
       (op.status==="review"?"Private replacement not saved · acknowledge and re-enter if needed":"Private replacement receipt pending · sync to resolve"):
-      (op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record",...newRecordKinds,...recordLayoutKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
+      (op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record","refresh_tapal",...newRecordKinds,...recordLayoutKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
     else status.textContent="Mixed checklist ready · other records retained";
   }
   sync.onclick=()=>run();
