@@ -66,6 +66,9 @@ def check_mounted_revision(connect,browser):
     board_extras={"links":[{"id":"old-personal","t":"SYNTHETIC Personal link","url":"C:\\Synthetic\\Project"}],
         "routines":[{"id":"old-routine","name":"SYNTHETIC Routine","cat":"","mode":"personal","days":[1,3],"links":[{"label":"Original","url":"https://example.invalid/routine"}]}],
         "places":[{"id":"old-place","name":"SYNTHETIC Place","coords":[10,20],"ask":None,"items":[{"id":"old-item","t":"Original item"}]}]}
+    activity_day="2026-12-08"
+    activity_state={"old-routine":{"revision":1,"done":False,"streak":2,"recent":["2026-12-07"]},
+        "old-place":{"revision":1,"plan":None,"askedDate":None,"done":{"old-item":True,"retired-item":True}}}
     record_order={"chat":["star"],"vault":["credential","address","restore"]}
     address_shapes={"__v:address":"JP"}
     # Synthetic private fields attached to the existing Vault fixture;
@@ -226,7 +229,7 @@ def check_mounted_revision(connect,browser):
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
-                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_board_extras"):
+                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_board_extras","read_board_activity"):
                     assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
                     current=v+len(ancillary_receipts)+sum(1 for x in private_receipts.values() if x["applied"])
@@ -300,6 +303,23 @@ def check_mounted_revision(connect,browser):
                             private_drop_after.remove(args["p_slot"])
                             return {"data":None,"error":{"message":"Synthetic lost private acknowledgement"}}
                         return {"data":[dict(status="applied",version=current+1)],"error":None}
+                    if name=="read_board_activity":
+                        routines=[]
+                        places=[]
+                        for d in board_extras["routines"]:
+                            a=activity_state.get(d["id"],{"revision":0,"done":False,"streak":0,"recent":[]})
+                            routines.append(dict(id=d["id"],name=d["name"],revision=a["revision"],state=dict(
+                                done=a["done"],streak=a["streak"],recent=a["recent"],scheduled=True,
+                                canComplete=not a["done"],canReopen=a["done"])))
+                        for d in board_extras["places"]:
+                            a=activity_state.get(d["id"],{"revision":0,"plan":None,"askedDate":None,"done":{}})
+                            items=[dict(id=i["id"],text=i["t"],done=a["done"].get(i["id"],False)) for i in d["items"]]
+                            due=d.get("ask") is not None and a["askedDate"]!=activity_day and a["plan"]!=activity_day
+                            places.append(dict(id=d["id"],name=d["name"],revision=a["revision"],state=dict(
+                                plan=a["plan"],askedDate=a["askedDate"],items=items,canPlan=a["plan"] is None,
+                                canUnplan=a["plan"]==activity_day,canReset=any(i["done"] for i in items),canYes=due,canNo=due)))
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
+                            payload=dict(day=activity_day,routines=routines,places=places))],"error":None}
                     if name=="read_board_extras":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=json.loads(json.dumps(board_extras)))],"error":None}
                     if name=="read_special_details":
@@ -349,7 +369,37 @@ def check_mounted_revision(connect,browser):
                     c=args["p_change"]
                     category="goals" if c["kind"].endswith("_goal") else "groups"
                     records=ancillary_records[category]
-                    if c["kind"] in ("create_board_extra","edit_board_extra","remove_board_link","append_routine_link","edit_routine_link","remove_routine_link","append_place_item","edit_place_item"):
+                    if c["kind"] in ("set_routine_done","set_place_check","set_place_plan","reset_place_checks","answer_place_checkin"):
+                        kind=c["kind"]
+                        assert c["day"]==activity_day
+                        if kind=="set_routine_done":
+                            a=activity_state.setdefault(c["id"],{"revision":0,"done":False,"streak":0,"recent":[]})
+                            assert a["revision"]==c["base"] and a["done"]!=c["on"]
+                            if c["on"]:
+                                a["prev"]=a["streak"]
+                                a["streak"]+=1
+                                a["recent"].append(activity_day)
+                            else:
+                                a["streak"]=a.pop("prev")
+                                a["recent"].remove(activity_day)
+                            a["done"]=c["on"]
+                        else:
+                            d=next(x for x in board_extras["places"] if x["id"]==c["id"])
+                            a=activity_state.setdefault(c["id"],{"revision":0,"plan":None,"askedDate":None,"done":{}})
+                            assert a["revision"]==c["base"]
+                            if kind=="set_place_check":
+                                assert any(i["id"]==c["item"] for i in d["items"])
+                                if c["on"]: a["done"][c["item"]]=True
+                                else: a["done"].pop(c["item"])
+                            elif kind=="reset_place_checks":
+                                for i in d["items"]:
+                                    if a["done"].get(i["id"]): a["done"].pop(i["id"])
+                            elif kind=="set_place_plan": a["plan"]=activity_day if c["on"] else None
+                            else:
+                                a["askedDate"]=activity_day
+                                if c["on"]: a["plan"]=activity_day
+                        a["revision"]+=1
+                    elif c["kind"] in ("create_board_extra","edit_board_extra","remove_board_link","append_routine_link","edit_routine_link","remove_routine_link","append_place_item","edit_place_item"):
                         section=c["section"]
                         a=board_extras[section]
                         if c["kind"]=="create_board_extra":
@@ -1714,6 +1764,53 @@ def check_mounted_revision(connect,browser):
         status(pc,"Mixed checklist ready · other records retained")
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         assert "Revised existing item" not in pc.evaluate("JSON.stringify(localStorage)")
+        # State details are explicitly loaded; replay the original intent
+        # after a lost acknowledgement, and never duplicate today's mark.
+        assert not any(c[1]=="read_board_activity" for c in calls)
+        def load_activity():
+            click(pc,"Load routine and place activity")
+            status(pc,"Mixed checklist ready · other records retained")
+        load_activity()
+        assert "2026-12-07" not in json.dumps(json.loads(read_key(pc,mixed_key))["snapshots"][-1]["payload"].get("activity",{}))
+        ancillary_drop_reply.add("set_routine_done")
+        click(pc,"Complete routine: SYNTHETIC Routine")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        original_activity=[c for c in calls if c[1]=="change_ancillary"][-1]
+        pending=json.loads(read_key(pc,mixed_key))["operations"]
+        assert pending[0]["intent"]["change"]==dict(kind="set_routine_done",id="old-routine",base=1,day=activity_day,on=True)
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_activity
+        assert activity_state["old-routine"]["streak"]==3 and activity_state["old-routine"]["recent"].count(activity_day)==1
+        load_activity()
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Reopen routine: SYNTHETIC Routine")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert activity_state["old-routine"]["streak"]==2 and activity_state["old-routine"]["recent"]==["2026-12-07"]
+        load_activity()
+        click(pc,"Uncheck place item: SYNTHETIC Place · Revised existing item")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_activity()
+        click(pc,"Check place item: SYNTHETIC Place · Revised existing item")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_activity()
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Uncheck all current items: SYNTHETIC Place")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert activity_state["old-place"]["done"]=={"retired-item":True}
+        load_activity()
+        click(pc,"Plan today: SYNTHETIC Place")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_activity()
+        click(pc,"Cancel today's visit: SYNTHETIC Place")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert activity_state["old-place"]["plan"] is None
+        load_activity()
+        desktop.set_offline(True)
+        expect(pc.get_by_role("button",name="Complete routine: SYNTHETIC Routine",exact=True)).to_have_count(0)
+        desktop.set_offline(False)
+        status(pc,"Mixed checklist ready · other records retained")
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")

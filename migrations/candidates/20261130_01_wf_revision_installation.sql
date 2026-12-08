@@ -217,8 +217,8 @@ REVOKE ALL ON FUNCTION wf_revision_private.unsupported(uuid,text) FROM PUBLIC,an
 GRANT EXECUTE ON FUNCTION wf_revision_private.unsupported(uuid,text) TO wf_revision_writer;
 
 -- Recognize only existing, intact routine/place state linked to exactly
--- one definition on the same board. State contents remain opaque and the
--- row fence continues to prohibit these writes, inserts and removals.
+-- one definition on the same board. State contents remain opaque during
+-- scope admission; only the separate typed activity fence admits writes.
 CREATE FUNCTION wf_revision_private.retained_definition_state_ok(p_key text,p_state jsonb,p_removed boolean,p_board jsonb)
 RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE section text; def_id text; defs jsonb;
@@ -383,6 +383,15 @@ BEGIN
      ELSIF TG_OP='UPDATE' AND OLD.item_key=NEW.item_key AND OLD.item_key IN ('__timeline','__inbox') THEN
        IF OLD.removed OR NEW.removed OR NOT wf_revision_private.timeline_inbox_change_ok(OLD.item_key,OLD.payload,NEW.payload) THEN
          RAISE EXCEPTION 'Only exact Timeline/Inbox record edits are admitted' USING ERRCODE='42501';
+       END IF;
+     ELSIF NEW.item_key ~ '^(routine|place):.+$' THEN
+       SELECT b.payload INTO record_board FROM public.weekly_focus_entries b
+         WHERE b.user_id=NEW.user_id AND b.board_id=NEW.board_id AND b.item_key='__board' AND NOT b.removed;
+       IF NEW.removed OR (TG_OP='UPDATE' AND (OLD.removed OR OLD.item_key IS DISTINCT FROM NEW.item_key))
+          OR NOT wf_revision_private.activity_change_ok(NEW.item_key,wf_revision_private.activity_definition(record_board,NEW.item_key),
+            CASE WHEN TG_OP='INSERT' THEN '{}'::jsonb ELSE OLD.payload END,NEW.payload,
+            CASE WHEN TG_OP='INSERT' THEN 0 ELSE OLD.revision END,statement_timestamp() AT TIME ZONE 'Asia/Tokyo') THEN
+         RAISE EXCEPTION 'Only exact routine/place activity is admitted' USING ERRCODE='42501';
        END IF;
      ELSIF TG_OP='INSERT' AND NEW.item_key ~ '^(__v|__c):.+$' THEN
        SELECT b.payload INTO record_board FROM public.weekly_focus_entries b
@@ -3249,6 +3258,244 @@ REVOKE ALL ON FUNCTION public.wf_rev_read_board_extras(text) FROM PUBLIC,anon,au
 ALTER FUNCTION public.wf_rev_read_board_extras(text) OWNER TO wf_revision_writer;
 GRANT EXECUTE ON FUNCTION public.wf_rev_read_board_extras(text) TO authenticated;
 
+-- Routine and place state is separate from definitions. Require exact
+-- reviewed board AND row revisions and today's server-local date. The
+-- caller cannot replace whole state, alter streaks, or submit backdating.
+CREATE FUNCTION wf_revision_private.activity_intent_ok(c jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE k text:=c->>'kind';
+BEGIN
+ IF jsonb_typeof(c) IS DISTINCT FROM 'object' OR k IS NULL
+    OR k NOT IN ('set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin')
+    OR NOT wf_revision_private.extra_id_ok(c->'id')
+    OR jsonb_typeof(c->'day') IS DISTINCT FROM 'string' OR c->>'day'=''
+    OR NOT wf_revision_private.valid_inbox_day(c->>'day')
+    OR jsonb_typeof(c->'base') IS DISTINCT FROM 'number' OR c->>'base' !~ '^[0-9]{1,16}$' THEN RETURN false; END IF;
+ IF (c->>'base')::numeric NOT BETWEEN 0 AND 9007199254740990 THEN RETURN false; END IF;
+ IF k='reset_place_checks' THEN RETURN c-ARRAY['kind','id','day','base']='{}'::jsonb; END IF;
+ IF jsonb_typeof(c->'on') IS DISTINCT FROM 'boolean' THEN RETURN false; END IF;
+ IF k='set_place_check' THEN
+   RETURN c-ARRAY['kind','id','day','base','on','item']='{}'::jsonb AND wf_revision_private.extra_id_ok(c->'item');
+ END IF;
+ RETURN c-ARRAY['kind','id','day','base','on']='{}'::jsonb;
+END $$;
+CREATE FUNCTION wf_revision_private.activity_definition(p_board jsonb,p_key text)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE s text; defs jsonb; d jsonb;
+BEGIN
+ IF p_key IS NULL OR p_key !~ '^(routine|place):.+$' THEN RETURN NULL; END IF;
+ s:=CASE WHEN left(p_key,8)='routine:' THEN 'routines' ELSE 'places' END;
+ defs:=wf_revision_private.extra_rows(p_board,s);
+ IF defs IS NULL THEN RETURN NULL; END IF;
+ SELECT x INTO d FROM jsonb_array_elements(defs) x WHERE x->>'id'=substr(p_key,strpos(p_key,':')+1);
+ RETURN d;
+END $$;
+CREATE FUNCTION wf_revision_private.activity_date_ok(v jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT v IS NULL OR v='null'::jsonb OR coalesce(jsonb_typeof(v)='string' AND v#>>'{}'<>''
+   AND wf_revision_private.valid_inbox_day(v#>>'{}'),false)
+$$;
+CREATE FUNCTION wf_revision_private.activity_streak_ok(v jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT v IS NULL OR coalesce(jsonb_typeof(v)='number' AND v#>>'{}' ~ '^[0-9]{1,16}$'
+   AND v<='9007199254740990'::jsonb,false)
+$$;
+CREATE FUNCTION wf_revision_private.activity_state_ok(p_key text,p_old jsonb,p_day text)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE hist jsonb; prev jsonb; checks jsonb;
+BEGIN
+ IF jsonb_typeof(p_old) IS DISTINCT FROM 'object' OR NOT wf_revision_private.valid_inbox_day(p_day)
+   OR p_day='' OR p_key IS NULL THEN RETURN false; END IF;
+ IF left(p_key,8)='routine:' THEN
+   hist:=coalesce(p_old->'hist','[]'::jsonb);
+   prev:=p_old->'prev';
+   IF jsonb_typeof(hist) IS DISTINCT FROM 'array' OR NOT wf_revision_private.activity_streak_ok(p_old->'streak')
+      OR NOT wf_revision_private.activity_date_ok(p_old->'doneDate') OR coalesce(p_old->>'doneDate','')>p_day THEN RETURN false; END IF;
+   IF EXISTS(SELECT FROM jsonb_array_elements(hist) x WHERE jsonb_typeof(x) IS DISTINCT FROM 'string'
+      OR NOT wf_revision_private.activity_date_ok(x) OR x#>>'{}'>p_day)
+      OR (SELECT count(DISTINCT x) FROM jsonb_array_elements(hist) x)<>jsonb_array_length(hist) THEN RETURN false; END IF;
+   IF prev IS NOT NULL AND prev<>'null'::jsonb THEN
+     IF jsonb_typeof(prev) IS DISTINCT FROM 'object' OR prev-ARRAY['doneDate','streak']<>'{}'::jsonb
+       OR NOT (prev?'doneDate' AND prev?'streak')
+       OR NOT wf_revision_private.activity_date_ok(prev->'doneDate')
+       OR NOT wf_revision_private.activity_streak_ok(prev->'streak')
+       OR coalesce(prev->>'doneDate','')>=p_day THEN RETURN false; END IF;
+   END IF;
+   RETURN true;
+ ELSIF left(p_key,6)='place:' THEN
+   checks:=coalesce(p_old->'done','{}'::jsonb);
+   IF checks='null'::jsonb THEN checks:='{}'::jsonb; END IF;
+   IF jsonb_typeof(checks) IS DISTINCT FROM 'object' OR NOT wf_revision_private.activity_date_ok(p_old->'plan')
+      OR NOT wf_revision_private.activity_date_ok(p_old->'askedDate') THEN RETURN false; END IF;
+   RETURN NOT EXISTS(SELECT FROM jsonb_each(checks) x WHERE jsonb_typeof(x.value) IS DISTINCT FROM 'boolean');
+ END IF;
+ RETURN false;
+END $$;
+CREATE FUNCTION wf_revision_private.activity_previous_day(p_days jsonb,p_day date)
+RETURNS text LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT to_char(p_day-i,'YYYY-MM-DD') FROM generate_series(1,7) i
+ WHERE p_days @> jsonb_build_array(extract(dow FROM p_day-i)::int) ORDER BY i LIMIT 1
+$$;
+CREATE FUNCTION wf_revision_private.activity_apply(p_key text,p_def jsonb,p_old jsonb,c jsonb,p_now timestamp)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE day text:=to_char(p_now,'YYYY-MM-DD'); k text:=c->>'kind'; on_value boolean; hist jsonb; prev jsonb;
+ streak bigint; last_day text; checks jsonb; item_id text:=c->>'item'; after_checks jsonb;
+BEGIN
+ IF NOT coalesce(wf_revision_private.activity_intent_ok(c),false)
+    OR p_now IS NULL OR c->>'day' IS DISTINCT FROM day
+    OR p_def IS NULL OR p_def->'id' IS DISTINCT FROM c->'id'
+    OR p_key IS DISTINCT FROM ((CASE WHEN k='set_routine_done' THEN 'routine:' ELSE 'place:' END)||(c->>'id'))
+    OR NOT wf_revision_private.activity_state_ok(p_key,p_old,day) THEN RETURN NULL; END IF;
+ on_value:=(c->>'on')::boolean;
+ IF k='set_routine_done' THEN
+   IF NOT wf_revision_private.extra_days_ok(p_def->'days') THEN RETURN NULL; END IF;
+   hist:=coalesce(p_old->'hist','[]'::jsonb);
+   last_day:=p_old->>'doneDate';
+   streak:=coalesce((p_old->>'streak')::bigint,0);
+   IF on_value THEN
+     IF last_day=day OR hist ? day THEN RETURN NULL; END IF;
+     -- Existing history is append-only for completion. Do not repeat the
+     -- legacy 120-day truncation; preserve even older retained dates.
+     IF last_day=wf_revision_private.activity_previous_day(p_def->'days',p_now::date)
+       THEN streak:=streak+1; ELSE streak:=1; END IF;
+     IF streak>9007199254740990 THEN RETURN NULL; END IF;
+     RETURN p_old||jsonb_build_object('prev',jsonb_build_object('doneDate',p_old->'doneDate','streak',coalesce(p_old->'streak','0'::jsonb)),
+       'doneDate',day,'streak',streak,'hist',hist||jsonb_build_array(day));
+   ELSE
+     prev:=p_old->'prev';
+     IF last_day IS DISTINCT FROM day OR NOT (hist ? day) OR jsonb_typeof(prev) IS DISTINCT FROM 'object'
+        THEN RETURN NULL; END IF;
+     -- Only today's confirmed mark is removed; exact previous streak
+     -- and date are restored. Unknown previous-state shapes were held.
+     RETURN p_old||jsonb_build_object('prev',NULL,'doneDate',prev->'doneDate','streak',prev->'streak','hist',hist-day);
+   END IF;
+ END IF;
+ checks:=coalesce(p_old->'done','{}'::jsonb);
+ IF checks='null'::jsonb THEN checks:='{}'::jsonb; END IF;
+ IF k='set_place_check' THEN
+   IF NOT EXISTS(SELECT FROM jsonb_array_elements(coalesce(p_def->'items','[]'::jsonb)) x WHERE x->>'id'=item_id)
+     OR coalesce(checks->item_id,'false'::jsonb)=c->'on' THEN RETURN NULL; END IF;
+   RETURN jsonb_set(p_old,'{done}',CASE WHEN on_value THEN checks||jsonb_build_object(item_id,true) ELSE checks-item_id END,true);
+ ELSIF k='reset_place_checks' THEN
+   -- Clear only currently defined true marks. Stale/retired checklist
+   -- keys and false flags are retained, not silently erased.
+   SELECT coalesce(jsonb_object_agg(x.key,x.value),'{}'::jsonb) INTO after_checks
+   FROM jsonb_each(checks) x WHERE x.value<>'true'::jsonb OR NOT EXISTS(
+     SELECT FROM jsonb_array_elements(coalesce(p_def->'items','[]'::jsonb)) i WHERE i->>'id'=x.key);
+   IF after_checks=checks THEN RETURN NULL; END IF;
+   RETURN jsonb_set(p_old,'{done}',after_checks,true);
+ ELSIF k='set_place_plan' THEN
+   IF on_value THEN
+     IF coalesce(p_old->>'plan','')>=day THEN RETURN NULL; END IF;
+     RETURN p_old||jsonb_build_object('plan',day);
+   ELSE
+     IF p_old->>'plan' IS DISTINCT FROM day THEN RETURN NULL; END IF;
+     RETURN p_old||jsonb_build_object('plan',NULL);
+   END IF;
+ ELSIF k='answer_place_checkin' THEN
+   IF jsonb_typeof(p_def->'ask') IS DISTINCT FROM 'object'
+      OR (p_def#>>'{ask,d}')::int<>extract(dow FROM p_now)::int
+      OR to_char(p_now,'HH24:MI')<p_def#>>'{ask,t}'
+      OR coalesce(p_old->>'askedDate','')>=day OR coalesce(p_old->>'plan','')=day THEN RETURN NULL; END IF;
+   IF on_value AND coalesce(p_old->>'plan','')>day THEN RETURN NULL; END IF;
+   RETURN p_old||jsonb_build_object('askedDate',day)||CASE WHEN on_value THEN jsonb_build_object('plan',day) ELSE '{}'::jsonb END;
+ END IF;
+ RETURN NULL;
+END $$;
+-- Independent trigger fence reconstructs one permitted command using
+-- the same exact definition. No arbitrary state or clock values enter.
+CREATE FUNCTION wf_revision_private.activity_change_ok(p_key text,p_def jsonb,p_old jsonb,p_new jsonb,p_base bigint,p_now timestamp)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE c jsonb; k text; v boolean; x jsonb; result jsonb;
+BEGIN
+ IF p_def IS NULL OR p_old IS NOT DISTINCT FROM p_new THEN RETURN false; END IF;
+ c:=jsonb_build_object('id',p_def->'id','base',p_base,'day',to_char(p_now,'YYYY-MM-DD'));
+ IF left(p_key,8)='routine:' THEN
+   FOREACH v IN ARRAY ARRAY[true,false] LOOP
+     result:=wf_revision_private.activity_apply(p_key,p_def,p_old,c||jsonb_build_object('kind','set_routine_done','on',v),p_now);
+     IF result=p_new THEN RETURN true; END IF;
+   END LOOP;
+ ELSE
+   FOREACH k IN ARRAY ARRAY['set_place_plan','answer_place_checkin'] LOOP
+     FOREACH v IN ARRAY ARRAY[true,false] LOOP
+       result:=wf_revision_private.activity_apply(p_key,p_def,p_old,c||jsonb_build_object('kind',k,'on',v),p_now);
+       IF result=p_new THEN RETURN true; END IF;
+     END LOOP;
+   END LOOP;
+   IF wf_revision_private.activity_apply(p_key,p_def,p_old,c||jsonb_build_object('kind','reset_place_checks'),p_now)=p_new THEN RETURN true; END IF;
+   FOR x IN SELECT i FROM jsonb_array_elements(coalesce(p_def->'items','[]'::jsonb)) i LOOP
+     IF p_old#>ARRAY['done',x->>'id'] IS NOT DISTINCT FROM p_new#>ARRAY['done',x->>'id'] THEN CONTINUE; END IF;
+     result:=wf_revision_private.activity_apply(p_key,p_def,p_old,c||jsonb_build_object('kind','set_place_check',
+       'item',x->'id','on',coalesce(p_new#>ARRAY['done',x->>'id'],'false'::jsonb)),p_now);
+     IF result=p_new THEN RETURN true; END IF;
+   END LOOP;
+ END IF;
+ RETURN false;
+END $$;
+CREATE FUNCTION wf_revision_private.activity_detail(p_key text,p_def jsonb,p_old jsonb,p_base bigint,p_now timestamp)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE day text:=to_char(p_now,'YYYY-MM-DD'); c jsonb; result jsonb; items jsonb; hist jsonb; streak bigint:=0;
+BEGIN
+ IF p_base<0 OR p_base>=9007199254740991 OR NOT wf_revision_private.activity_state_ok(p_key,p_old,day) THEN RETURN NULL; END IF;
+ c:=jsonb_build_object('id',p_def->'id','base',p_base,'day',day);
+ IF left(p_key,8)='routine:' THEN
+   SELECT coalesce(jsonb_agg(x ORDER BY x#>>'{}'),'[]'::jsonb) INTO hist
+     FROM jsonb_array_elements(coalesce(p_old->'hist','[]'::jsonb)) x WHERE x#>>'{}'>=to_char(p_now::date-13,'YYYY-MM-DD');
+   IF p_old->>'doneDate'=day OR p_old->>'doneDate'=wf_revision_private.activity_previous_day(p_def->'days',p_now::date)
+      THEN streak:=coalesce((p_old->>'streak')::bigint,0); END IF;
+   RETURN jsonb_build_object('done',coalesce(p_old->>'doneDate'=day,false),'streak',streak,'recent',hist,
+      'scheduled',p_def->'days' @> jsonb_build_array(extract(dow FROM p_now)::int),
+      'canComplete',wf_revision_private.activity_apply(p_key,p_def,p_old,c||'{"kind":"set_routine_done","on":true}'::jsonb,p_now) IS NOT NULL,
+      'canReopen',wf_revision_private.activity_apply(p_key,p_def,p_old,c||'{"kind":"set_routine_done","on":false}'::jsonb,p_now) IS NOT NULL);
+ END IF;
+ SELECT coalesce(jsonb_agg(jsonb_build_object('id',x->'id','text',x->'t','done',coalesce(p_old#>ARRAY['done',x->>'id'],'false'::jsonb))
+   ORDER BY ord),'[]'::jsonb) INTO items FROM jsonb_array_elements(coalesce(p_def->'items','[]'::jsonb)) WITH ORDINALITY q(x,ord);
+ RETURN jsonb_build_object('plan',p_old->'plan','askedDate',p_old->'askedDate','items',items,
+   'canPlan',wf_revision_private.activity_apply(p_key,p_def,p_old,c||'{"kind":"set_place_plan","on":true}'::jsonb,p_now) IS NOT NULL,
+   'canUnplan',wf_revision_private.activity_apply(p_key,p_def,p_old,c||'{"kind":"set_place_plan","on":false}'::jsonb,p_now) IS NOT NULL,
+   'canReset',wf_revision_private.activity_apply(p_key,p_def,p_old,c||'{"kind":"reset_place_checks"}'::jsonb,p_now) IS NOT NULL,
+   'canYes',wf_revision_private.activity_apply(p_key,p_def,p_old,c||'{"kind":"answer_place_checkin","on":true}'::jsonb,p_now) IS NOT NULL,
+   'canNo',wf_revision_private.activity_apply(p_key,p_def,p_old,c||'{"kind":"answer_place_checkin","on":false}'::jsonb,p_now) IS NOT NULL);
+END $$;
+CREATE FUNCTION wf_revision_private.activity_projection(p_owner uuid,p_board text,p_meta jsonb,p_section text,p_now timestamp)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE defs jsonb:=wf_revision_private.extra_rows(p_meta,p_section); result jsonb;
+ prefix text:=CASE WHEN p_section='routines' THEN 'routine:' ELSE 'place:' END;
+BEGIN
+ IF defs IS NULL THEN RETURN NULL; END IF;
+ SELECT coalesce(jsonb_agg(jsonb_build_object('id',d->'id','name',d->'name','revision',coalesce(e.revision,0),
+   'state',CASE WHEN e.removed THEN NULL ELSE wf_revision_private.activity_detail(prefix||(d->>'id'),d,coalesce(e.payload,'{}'::jsonb),coalesce(e.revision,0),p_now) END)
+   ORDER BY ord),'[]'::jsonb) INTO result
+ FROM jsonb_array_elements(defs) WITH ORDINALITY q(d,ord)
+ LEFT JOIN public.weekly_focus_entries e ON e.user_id=p_owner AND e.board_id=p_board AND e.item_key=prefix||(d->>'id');
+ RETURN result;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.activity_intent_ok(jsonb),wf_revision_private.activity_definition(jsonb,text),
+ wf_revision_private.activity_date_ok(jsonb),wf_revision_private.activity_streak_ok(jsonb),wf_revision_private.activity_state_ok(text,jsonb,text),
+ wf_revision_private.activity_previous_day(jsonb,date),wf_revision_private.activity_apply(text,jsonb,jsonb,jsonb,timestamp),
+ wf_revision_private.activity_change_ok(text,jsonb,jsonb,jsonb,bigint,timestamp),wf_revision_private.activity_detail(text,jsonb,jsonb,bigint,timestamp),
+ wf_revision_private.activity_projection(uuid,text,jsonb,text,timestamp) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.activity_intent_ok(jsonb),wf_revision_private.activity_definition(jsonb,text),
+ wf_revision_private.activity_date_ok(jsonb),wf_revision_private.activity_streak_ok(jsonb),wf_revision_private.activity_state_ok(text,jsonb,text),
+ wf_revision_private.activity_previous_day(jsonb,date),wf_revision_private.activity_apply(text,jsonb,jsonb,jsonb,timestamp),
+ wf_revision_private.activity_change_ok(text,jsonb,jsonb,jsonb,bigint,timestamp),wf_revision_private.activity_detail(text,jsonb,jsonb,bigint,timestamp),
+ wf_revision_private.activity_projection(uuid,text,jsonb,text,timestamp) TO wf_revision_writer;
+CREATE FUNCTION public.wf_rev_read_board_activity(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,i.revision,jsonb_build_object(
+   'day',to_char(statement_timestamp() AT TIME ZONE 'Asia/Tokyo','YYYY-MM-DD'),
+   'routines',wf_revision_private.activity_projection(s.owner_id,s.board_id,b.payload,'routines',statement_timestamp() AT TIME ZONE 'Asia/Tokyo'),
+   'places',wf_revision_private.activity_projection(s.owner_id,s.board_id,b.payload,'places',statement_timestamp() AT TIME ZONE 'Asia/Tokyo'))
+ FROM wf_revision_private.read_scope(p_board) s
+ JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
+ LEFT JOIN public.weekly_focus_entries b ON b.user_id=s.owner_id AND b.board_id=s.board_id AND b.item_key='__board' AND NOT b.removed
+ WHERE s.mode='mixed'
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_board_activity(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_board_activity(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_board_activity(text) TO authenticated;
+
 CREATE FUNCTION wf_revision_private.read_ancillary(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
@@ -3304,13 +3551,15 @@ DECLARE actor uuid:=wf_revision_private.subject(); b wf_revision_private.invento
  record_list jsonb; new_record jsonb; order_field text; record_prefix text; record_clock bigint;
  folder_record public.weekly_focus_entries%ROWTYPE; folder_members jsonb:='[]'::jsonb;
  folder_destination jsonb; folder_plan jsonb; folder_next jsonb;
+ activity_key text; activity_def jsonb; activity_old jsonb; activity_base bigint; activity_now timestamp;
  intent jsonb:=jsonb_build_array('ancillary-v1',p_base,p_change);
 BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
+    OR (kind IN ('set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin') AND NOT coalesce(wf_revision_private.activity_intent_ok(p_change),false))
     OR (kind IN ('create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item') AND NOT coalesce(wf_revision_private.extra_intent_ok(p_change),false))
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
@@ -3478,6 +3727,32 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=special_key RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Timeline/Inbox record change not confirmed'; END IF;
+ ELSIF kind IN ('set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin') THEN
+   activity_key:=(CASE WHEN kind='set_routine_done' THEN 'routine:' ELSE 'place:' END)||target_id;
+   activity_now:=statement_timestamp() AT TIME ZONE 'Asia/Tokyo';
+   SELECT x.payload INTO board_payload FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
+   activity_def:=wf_revision_private.activity_definition(board_payload,activity_key);
+   IF activity_def IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=activity_key FOR UPDATE;
+   IF FOUND THEN
+     IF e.removed OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     activity_base:=e.revision;activity_old:=e.payload;
+   ELSE activity_base:=0;activity_old:='{}'::jsonb; END IF;
+   IF activity_base<>(p_change->>'base')::bigint THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   changed:=wf_revision_private.activity_apply(activity_key,activity_def,activity_old,p_change,activity_now);
+   IF changed IS NULL OR NOT wf_revision_private.activity_change_ok(activity_key,activity_def,activity_old,changed,activity_base,activity_now)
+      THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   retained:=jsonb_build_object('key',activity_key,'previous',CASE WHEN activity_base=0 THEN NULL ELSE activity_old END,
+     'previousPresent',activity_base<>0,'revision',activity_base);
+   IF activity_base=0 THEN
+     INSERT INTO public.weekly_focus_entries(user_id,board_id,item_key,payload,updated_at)
+        VALUES(actor,p_board,activity_key,changed,statement_timestamp()) RETURNING payload,revision INTO actual,next_version;
+   ELSE
+     UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+        WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=activity_key RETURNING x.payload,x.revision INTO actual,next_version;
+   END IF;
+   IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM activity_base+1 THEN RAISE EXCEPTION 'Routine/place activity not confirmed'; END IF;
  ELSIF kind IN ('create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key='__board' AND NOT x.removed FOR UPDATE;

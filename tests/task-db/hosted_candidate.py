@@ -4,6 +4,7 @@ The exact unapproved file must refuse. Only this disposable fixture substitutes
 its own catalog fingerprint; this is NOT a hosted install or JWT test.
 """
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 import json
 import re
@@ -136,8 +137,15 @@ def check_hosted_candidate(admin,connect,pwd):
         "ask":{"d":4,"t":"18:00","extension":"keep"},"items":[{"id":"pi-old","t":"Original checklist","extension":{"keep":True}}]}
     original_meta["meta"].update(links=[old_personal],routines=[old_routine],places=[old_place])
     admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported','__board',%s::jsonb)",(FIRST,json.dumps(original_meta)))
-    for key,payload in (("routine:routine-old",{"streak":4,"doneDate":"2026-12-07","hist":["2026-12-07"],"u":22,"extension":{"keep":True}}),
-                        ("place:place-old",{"plan":"2026-12-08","done":{"pi-old":True},"askedDate":"2026-12-07","u":23,"extension":{"keep":True}})):
+    activity_today=admin.execute("select (statement_timestamp() at time zone 'Asia/Tokyo')::date").fetchone()[0]
+    # Match the schedule after the existing routine-definition test edits it.
+    prior_day=next(activity_today-timedelta(days=i) for i in range(1,8)
+        if ((activity_today-timedelta(days=i)).weekday()+1)%7 in (1,2,6))
+    retained_hist=[(prior_day-timedelta(days=i)).isoformat() for i in range(120,-1,-1)]
+    old_routine_state={"streak":4,"doneDate":prior_day.isoformat(),"hist":retained_hist,"u":22,"extension":{"keep":True}}
+    old_place_state={"plan":(activity_today-timedelta(days=1)).isoformat(),"done":{"pi-old":True,"retired-item":True,"old-false":False},
+        "askedDate":(activity_today-timedelta(days=1)).isoformat(),"u":23,"extension":{"keep":True}}
+    for key,payload in (("routine:routine-old",old_routine_state),("place:place-old",old_place_state)):
         admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'unsupported',%s,%s::jsonb)",(FIRST,key,json.dumps(payload)))
     admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,note,hue,ord,focus) values(%s,'unsupported','g','Original group','Retain note',90,2,true),(%s,'unsupported','g2','Other group','Keep other',30,4,false)",(FIRST,FIRST))
     admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,ord,archived_at) values(%s,'unsupported','g3','Archived group',7,now())",(FIRST,))
@@ -307,7 +315,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==23
+    assert len(endpoints)==24
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -1633,6 +1641,92 @@ def check_hosted_candidate(admin,connect,pwd):
             assert "extension" not in json.dumps(extras()[4])
             print("PASS A2C personal links, routine and place definitions: exact typed transitions, original state/history references and scoped projection")
 
+            # Both board and original state revisions are required.
+            def activity(board="unsupported"):
+                return db.execute("select * from public.wf_rev_read_board_activity(%s)",(board,)).fetchone()
+            def act(n,board_base,kind,id,state_base,**kw):
+                return rename_meta(n,board_base,dict(kind=kind,id=id,base=state_base,day=day,**kw))
+            day=activity_today.isoformat()
+            activity_before=activity()
+            assert activity_before[:4]==(UUID(FIRST),"unsupported",EPOCH,88)
+            assert activity_before[4]["day"]==day
+            assert "extension" not in json.dumps(activity_before[4])
+            assert "retired-item" not in json.dumps(activity_before[4])
+            assert activity("legacy") is None
+            assert not db.execute("select * from public.wf_rev_read_board_activity('state-orphan')").fetchall()
+            denied(db,"select wf_revision_private.activity_state_ok('routine:r','{}','2026-12-08')")
+            def read_act(section,id):
+                return next(x for x in activity()[4][section] if x["id"]==id)
+            assert read_act("routines","routine-old")["state"]["streak"]==4
+            assert read_act("routines","routine-old")["state"]["canComplete"] is True
+            assert read_act("places","place-old")["state"]["items"][0]["done"] is True
+            assert read_act("routines",routine_new_id)["revision"]==0
+            assert read_act("places",place_new_id)["revision"]==0
+            routine_before=saved_record("routine:routine-old")
+            place_before=saved_record("place:place-old")
+            untouched_before=db.execute("""select * from public.weekly_focus_entries where board_id='unsupported'
+              and item_key !~ '^(routine|place):' and item_key<>'__board' order by item_key""").fetchall()
+            board_before=saved_record("__board")
+            base=88
+            bad={"kind":"set_routine_done","id":"routine-old","base":1,"day":day,"on":True}
+            for i,c in enumerate(({**bad,"streak":100},{**bad,"day":"2026-02-30"},{**bad,"on":"true"},
+                {**bad,"base":-1},{**bad,"base":1.5},{**bad,"kind":"set_place_check","item":123})):
+                assert rename_meta(5500+i,base,c)==("refused",None),c
+            assert rename_meta(5507,base-1,bad)==("conflict",base)
+            assert rename_meta(5508,base,{**bad,"base":0})==("blocked",base)
+            assert rename_meta(5509,base,{**bad,"day":(activity_today-timedelta(days=1)).isoformat()})==("blocked",base)
+            assert act(5510,base,"set_routine_done","missing",0,on=True)==("blocked",base)
+            assert act(5511,base,"set_place_check","place-old",1,item="missing-item",on=True)==("blocked",base)
+            assert act(5512,base,"set_routine_done","routine-old",1,on=True)==("applied",89)
+            assert act(5512,base,"set_routine_done","routine-old",1,on=True)==("replayed",89)
+            assert act(5512,base,"set_routine_done","routine-old",1,on=False)==("id-reused",89)
+            rev,marked=saved_record("routine:routine-old")
+            assert rev==2 and marked=={**old_routine_state,"doneDate":day,"streak":5,
+                "prev":{"doneDate":old_routine_state["doneDate"],"streak":4},"hist":retained_hist+[day]}
+            assert len(marked["hist"])==122
+            assert read_act("routines","routine-old")["state"]["canReopen"] is True
+            assert act(5513,89,"set_routine_done","routine-old",2,on=True)==("blocked",89)
+            assert act(5514,89,"set_routine_done","routine-old",2,on=False)==("applied",90)
+            assert saved_record("routine:routine-old")== (3,{**old_routine_state,"prev":None})
+            assert act(5515,90,"set_routine_done",routine_new_id,0,on=True)==("applied",91)
+            assert saved_record("routine:"+routine_new_id)==(1,{"doneDate":day,"streak":1,"hist":[day],"prev":{"doneDate":None,"streak":0}})
+            assert act(5516,91,"set_routine_done",routine_new_id,1,on=False)==("applied",92)
+            assert saved_record("routine:"+routine_new_id)==(2,{"doneDate":None,"streak":0,"hist":[],"prev":None})
+            assert act(5517,92,"set_place_check","place-old",1,item="pi-old",on=False)==("applied",93)
+            assert act(5518,93,"set_place_check","place-old",2,item=item_new_id,on=True)==("applied",94)
+            assert act(5519,94,"reset_place_checks","place-old",3)==("applied",95)
+            assert saved_record("place:place-old")== (4,{**old_place_state,"done":{"retired-item":True,"old-false":False}})
+            assert act(5520,95,"reset_place_checks","place-old",4)==("blocked",95)
+            assert act(5521,95,"set_place_plan","place-old",4,on=True)==("applied",96)
+            assert act(5522,96,"set_place_plan","place-old",5,on=False)==("applied",97)
+            assert act(5523,97,"set_place_plan",place_new_id,0,on=True)==("applied",98)
+            assert act(5524,98,"set_place_plan",place_new_id,1,on=False)==("applied",99)
+            assert saved_record("place:"+place_new_id)==(2,{"plan":None})
+            # Use the actual server day of week and an already due check-in.
+            dow=(activity_today.weekday()+1)%7
+            assert extra_change(5525,99,"edit_board_extra","places","place-old",field="ask",value={"d":dow,"t":"00:00"})==("applied",100)
+            assert extra_change(5526,100,"edit_board_extra","places",place_new_id,field="ask",value={"d":dow,"t":"00:00"})==("applied",101)
+            assert read_act("places","place-old")["state"]["canYes"] is True
+            assert act(5527,101,"answer_place_checkin","place-old",6,on=True)==("applied",102)
+            assert act(5528,102,"answer_place_checkin",place_new_id,2,on=False)==("applied",103)
+            assert act(5529,103,"answer_place_checkin",place_new_id,3,on=False)==("blocked",103)
+            assert saved_record("place:place-old")== (7,{**old_place_state,"plan":day,"askedDate":day,"done":{"retired-item":True,"old-false":False}})
+            assert saved_record("place:"+place_new_id)==(3,{"plan":None,"askedDate":day})
+            assert read_act("places","place-old")["state"]["canNo"] is False
+            assert "retired-item" not in json.dumps(activity()[4])
+            assert db.execute("""select * from public.weekly_focus_entries where board_id='unsupported'
+              and item_key !~ '^(routine|place):' and item_key<>'__board' order by item_key""").fetchall()==untouched_before
+            after_board=saved_record("__board")
+            expected_board=json.loads(json.dumps(board_before[1]))
+            expected_board["meta"]["places"][0]["ask"].update(d=dow,t="00:00")
+            expected_board["meta"]["places"][1]["ask"]={"d":dow,"t":"00:00"}
+            assert after_board==(board_before[0]+2,expected_board)
+            for key in ("routine:routine-old","place:place-old"):
+                denied(db,"update public.weekly_focus_entries set payload='{}' where board_id='unsupported' and item_key=%s",(key,))
+                denied(db,"delete from public.weekly_focus_entries where board_id='unsupported' and item_key=%s",(key,))
+            print("PASS A2C routine/place activity: exact JST date, state revisions, untrimmed history, reversible completion, stable checklist marks, check-ins and receipt replay")
+
+
 
 
 
@@ -1661,6 +1755,8 @@ def check_hosted_candidate(admin,connect,pwd):
             rev,payload=db.execute("select revision,payload from public.wf_rev_read_entry(%s,%s)",(BOARD,ITEM)).fetchone()
             assert rev==5 and payload["notes"]=="keep" and payload["extension"]==original["extension"] and payload["subtasks"][0]["done"] is True
         with auth_request(db,SECOND):
+            assert not db.execute("select * from public.wf_rev_read_board_activity('unsupported')").fetchall()
+            assert act(5599,103,"set_place_plan","place-old",7,on=False)==("refused",None)
             assert not db.execute("select * from public.wf_rev_read_board_extras('unsupported')").fetchall()
             assert extra_change(5499,88,"remove_board_link","links","personal-old")==("refused",None)
             assert create(5249,25,dict(kind="remove_record_folder",id="new custom folder",active=0,trash=0))==("refused",None)
@@ -1710,7 +1806,33 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(151,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(166,)
+    assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5512),)).fetchone()==(
+      {"key":"routine:routine-old","previous":old_routine_state,"previousPresent":True,"revision":1},)
+    assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5515),)).fetchone()==(
+      {"key":"routine:"+routine_new_id,"previous":None,"previousPresent":False,"revision":0},)
+    # Fixed-clock pure fence checks are independent of the runner's clock.
+    def apply_activity(key,definition,old,change,clock):
+        return admin.execute("select wf_revision_private.activity_apply(%s,%s::jsonb,%s::jsonb,%s::jsonb,%s::timestamp)",
+          (key,json.dumps(definition),json.dumps(old),json.dumps(change),clock)).fetchone()[0]
+    def fence_activity(key,definition,old,new,base,clock):
+        return admin.execute("select wf_revision_private.activity_change_ok(%s,%s::jsonb,%s::jsonb,%s::jsonb,%s,%s::timestamp)",
+          (key,json.dumps(definition),json.dumps(old),json.dumps(new),base,clock)).fetchone()[0]
+    fixed={"kind":"set_routine_done","id":"r","base":1,"day":"2026-12-08","on":True}
+    fixed_def={"id":"r","days":[1,2,6]}
+    fixed_state={"doneDate":"2026-12-07","hist":["2026-12-07"],"streak":2,"extension":"keep"}
+    fixed_new=apply_activity("routine:r",fixed_def,fixed_state,fixed,"2026-12-08 00:01")
+    assert fixed_new["streak"]==3 and fixed_new["hist"]==["2026-12-07","2026-12-08"]
+    assert apply_activity("routine:r",fixed_def,fixed_state,fixed,"2026-12-09 00:01") is None
+    assert fence_activity("routine:r",fixed_def,fixed_state,fixed_new,1,"2026-12-08 00:01")
+    assert not fence_activity("routine:r",fixed_def,fixed_state,{**fixed_new,"extension":"changed"},1,"2026-12-08 00:01")
+    assert apply_activity("routine:r",fixed_def,{**fixed_new,"prev":None},{**fixed,"on":False},"2026-12-08 12:00") is None
+    fixed_place={"id":"p","ask":{"d":2,"t":"18:00"},"items":[{"id":"i","t":"Item"}]}
+    answer={"kind":"answer_place_checkin","id":"p","base":0,"day":"2026-12-08","on":True}
+    assert apply_activity("place:p",fixed_place,{},answer,"2026-12-08 17:59") is None
+    assert apply_activity("place:p",fixed_place,{},answer,"2026-12-08 18:00")=={"plan":"2026-12-08","askedDate":"2026-12-08"}
+    assert apply_activity("place:p",fixed_place,{"plan":"2026-12-09"},answer,"2026-12-08 18:00") is None
+    assert not fence_activity("place:p",fixed_place,{},{"done":{"unknown":True}},0,"2026-12-08 18:00")
     assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5433),)).fetchone()==(
         {"section":"links","id":link_new_id,"previous":link_new,"previousPresent":True,"position":1,"sectionPresent":True},)
     assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5440),)).fetchone()[0]["previous"]["links"][0]==old_routine["links"][0]
