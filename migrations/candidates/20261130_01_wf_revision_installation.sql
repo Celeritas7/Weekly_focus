@@ -319,6 +319,9 @@ BEGIN
           OR wf_revision_private.record_folder_board_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
          -- Exact folder metadata edit, lifecycle transition or adjacent active-record swap.
          NULL;
+       ELSIF wf_revision_private.extra_change_ok(OLD.payload,NEW.payload) THEN
+         -- Exact board definition operation; no routine/place state mutation.
+         NULL;
        ELSIF wf_revision_private.goal_aux_change_ok(OLD.payload,NEW.payload) THEN
          -- Exact one-link or one-lead transition; no unrelated field change.
          NULL;
@@ -2877,6 +2880,344 @@ REVOKE ALL ON FUNCTION public.wf_rev_read_special_details(text) FROM PUBLIC,anon
 ALTER FUNCTION public.wf_rev_read_special_details(text) OWNER TO wf_revision_writer;
 GRANT EXECUTE ON FUNCTION public.wf_rev_read_special_details(text) TO authenticated;
 
+-- Board definition operations are distinct from routine/place state
+-- records. No name-based place retargeting or state deletion is admitted.
+CREATE FUNCTION wf_revision_private.extra_string_ok(v jsonb,n int,empty_ok boolean)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(jsonb_typeof(v)='string' AND length(v#>>'{}')<=n
+   AND (empty_ok OR length(v#>>'{}')>0) AND v#>>'{}' !~ '[[:cntrl:]]|^[[:space:]]|[[:space:]]$',false)
+$$;
+CREATE FUNCTION wf_revision_private.extra_id_ok(v jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT wf_revision_private.extra_string_ok(v,256,false)
+$$;
+CREATE FUNCTION wf_revision_private.extra_uuid(v jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(jsonb_typeof(v)='string' AND v#>>'{}' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',false)
+$$;
+CREATE FUNCTION wf_revision_private.extra_url_ok(v jsonb,local_ok boolean)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT wf_revision_private.extra_string_ok(v,2048,false) AND
+   (wf_revision_private.safe_goal_url(v#>>'{}') OR
+   (local_ok AND (v#>>'{}' ~ '^[A-Za-z]:' AND substr(v#>>'{}',3,1)=chr(92)
+     OR left(v#>>'{}',2)=chr(92)||chr(92) AND length(v#>>'{}')>2)))
+$$;
+CREATE FUNCTION wf_revision_private.extra_days_ok(v jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF jsonb_typeof(v) IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+ RETURN jsonb_array_length(v)<=7 AND
+   NOT EXISTS(SELECT FROM jsonb_array_elements(v) x WHERE jsonb_typeof(x) IS DISTINCT FROM 'number' OR x#>>'{}' !~ '^[0-6]$')
+   AND (SELECT count(DISTINCT x) FROM jsonb_array_elements(v) x)=jsonb_array_length(v);
+END $$;
+CREATE FUNCTION wf_revision_private.extra_coords_ok(v jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF v='null'::jsonb THEN RETURN true; END IF;
+ IF jsonb_typeof(v) IS DISTINCT FROM 'array' OR jsonb_array_length(v)<>2 THEN RETURN false; END IF;
+ IF jsonb_typeof(v->0) IS DISTINCT FROM 'number' OR jsonb_typeof(v->1) IS DISTINCT FROM 'number' THEN RETURN false; END IF;
+ RETURN (v->>0)::numeric BETWEEN -90 AND 90 AND (v->>1)::numeric BETWEEN -180 AND 180;
+END $$;
+CREATE FUNCTION wf_revision_private.extra_ask_ok(v jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(v='null'::jsonb OR (jsonb_typeof(v)='object'
+   AND jsonb_typeof(v->'d')='number' AND v->>'d' ~ '^[0-6]$'
+   AND jsonb_typeof(v->'t')='string' AND v->>'t' ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'),false)
+$$;
+-- Old URLs/paths remain text, including old non-HTTP values. Only new
+-- values must use the strict web/local-path grammar. Unknown extensions
+-- are retained in storage and never sent by this projection.
+CREATE FUNCTION wf_revision_private.extra_nested_ok(v jsonb,p_section text)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF jsonb_typeof(v) IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+ IF p_section='routines' THEN
+   RETURN NOT EXISTS(SELECT FROM jsonb_array_elements(v) x WHERE jsonb_typeof(x) IS DISTINCT FROM 'object'
+      OR NOT wf_revision_private.extra_string_ok(coalesce(x->'label','""'::jsonb),4096,true)
+      OR NOT wf_revision_private.extra_string_ok(x->'url',4096,false));
+ ELSIF p_section='places' THEN
+   RETURN NOT EXISTS(SELECT FROM jsonb_array_elements(v) x WHERE jsonb_typeof(x) IS DISTINCT FROM 'object'
+      OR NOT wf_revision_private.extra_id_ok(x->'id') OR NOT wf_revision_private.extra_string_ok(x->'t',4096,false))
+      AND (SELECT count(DISTINCT x->>'id') FROM jsonb_array_elements(v) x)=jsonb_array_length(v);
+ END IF;
+ RETURN false;
+END $$;
+CREATE FUNCTION wf_revision_private.extra_rows(p_board jsonb,p_section text)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE result jsonb; x jsonb; coords jsonb;
+BEGIN
+ IF p_section NOT IN ('links','routines','places') OR jsonb_typeof(p_board->'meta') IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ result:=coalesce(p_board#>ARRAY['meta',p_section],'[]'::jsonb);
+ IF jsonb_typeof(result) IS DISTINCT FROM 'array' THEN RETURN NULL; END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(result) a WHERE jsonb_typeof(a) IS DISTINCT FROM 'object'
+     OR NOT wf_revision_private.extra_id_ok(a->'id'))
+     OR (SELECT count(DISTINCT a->>'id') FROM jsonb_array_elements(result) a)<>jsonb_array_length(result) THEN RETURN NULL; END IF;
+ FOR x IN SELECT a FROM jsonb_array_elements(result) a LOOP
+   IF p_section='links' THEN
+     IF NOT wf_revision_private.extra_string_ok(coalesce(x->'t','""'::jsonb),4096,true)
+       OR NOT wf_revision_private.extra_string_ok(x->'url',4096,false) THEN RETURN NULL; END IF;
+   ELSE
+     IF NOT wf_revision_private.extra_string_ok(x->'name',4096,false) THEN RETURN NULL; END IF;
+     IF p_section='routines' THEN
+       IF NOT wf_revision_private.extra_days_ok(x->'days') OR coalesce(x->>'mode','personal') NOT IN ('personal','office')
+          OR (x?'mode' AND jsonb_typeof(x->'mode') IS DISTINCT FROM 'string')
+          OR NOT wf_revision_private.extra_string_ok(coalesce(x->'cat','""'::jsonb),4096,true)
+          OR NOT wf_revision_private.extra_nested_ok(coalesce(x->'links','[]'::jsonb),'routines') THEN RETURN NULL; END IF;
+     ELSE
+       coords:=CASE WHEN coalesce(x->'lat','null'::jsonb)='null'::jsonb AND coalesce(x->'lng','null'::jsonb)='null'::jsonb
+         THEN 'null'::jsonb ELSE jsonb_build_array(x->'lat',x->'lng') END;
+       IF NOT wf_revision_private.extra_coords_ok(coords) OR NOT wf_revision_private.extra_ask_ok(coalesce(x->'ask','null'::jsonb))
+          OR NOT wf_revision_private.extra_nested_ok(coalesce(x->'items','[]'::jsonb),'places') THEN RETURN NULL; END IF;
+     END IF;
+   END IF;
+ END LOOP;
+ RETURN result;
+END $$;
+CREATE FUNCTION wf_revision_private.extra_value_ok(p_section text,p_field text,v jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF p_section='links' THEN
+   RETURN CASE p_field WHEN 't' THEN wf_revision_private.extra_string_ok(v,120,false)
+      WHEN 'url' THEN wf_revision_private.extra_url_ok(v,true) ELSE false END;
+ ELSIF p_section='routines' THEN
+   RETURN CASE p_field WHEN 'name' THEN wf_revision_private.extra_string_ok(v,80,false)
+      WHEN 'cat' THEN wf_revision_private.extra_string_ok(v,80,true)
+      WHEN 'days' THEN wf_revision_private.extra_days_ok(v)
+      WHEN 'mode' THEN coalesce(v IN ('"personal"'::jsonb,'"office"'::jsonb),false) ELSE false END;
+ ELSIF p_section='places' THEN
+   RETURN CASE p_field WHEN 'coords' THEN wf_revision_private.extra_coords_ok(v)
+      WHEN 'ask' THEN wf_revision_private.extra_ask_ok(v) AND (v='null'::jsonb OR v-ARRAY['d','t']='{}'::jsonb)
+      ELSE false END;
+ END IF;
+ RETURN false;
+END $$;
+CREATE FUNCTION wf_revision_private.extra_new_ok(p_section text,v jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF jsonb_typeof(v) IS DISTINCT FROM 'object' OR NOT wf_revision_private.extra_uuid(v->'id') THEN RETURN false; END IF;
+ IF p_section='links' THEN
+   RETURN v-ARRAY['id','t','url']='{}'::jsonb AND wf_revision_private.extra_value_ok(p_section,'t',v->'t')
+     AND wf_revision_private.extra_value_ok(p_section,'url',v->'url');
+ ELSIF p_section='routines' THEN
+   RETURN v-ARRAY['id','name','cat','days','mode','links']='{}'::jsonb AND v->'links'='[]'::jsonb
+     AND wf_revision_private.extra_value_ok(p_section,'name',v->'name') AND wf_revision_private.extra_value_ok(p_section,'cat',v->'cat')
+     AND wf_revision_private.extra_value_ok(p_section,'days',v->'days') AND wf_revision_private.extra_value_ok(p_section,'mode',v->'mode');
+ ELSIF p_section='places' THEN
+   RETURN v-ARRAY['id','name','items']='{}'::jsonb AND v->'items'='[]'::jsonb
+     AND wf_revision_private.extra_string_ok(v->'name',80,false);
+ END IF;
+ RETURN false;
+END $$;
+CREATE FUNCTION wf_revision_private.extra_intent_ok(c jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE k text:=c->>'kind'; s text:=c->>'section'; f text:=c->>'field'; v jsonb:=c->'value';
+BEGIN
+ IF jsonb_typeof(c) IS DISTINCT FROM 'object' OR s IS NULL OR s NOT IN ('links','routines','places')
+     OR NOT wf_revision_private.extra_id_ok(c->'id') OR k IS NULL THEN RETURN false; END IF;
+ IF k='create_board_extra' THEN
+   RETURN c-ARRAY['kind','section','id','value']='{}'::jsonb AND v->'id'=c->'id' AND wf_revision_private.extra_new_ok(s,v);
+ ELSIF k='edit_board_extra' THEN
+   RETURN c-ARRAY['kind','section','id','field','value']='{}'::jsonb AND jsonb_typeof(c->'field')='string'
+      AND wf_revision_private.extra_value_ok(s,f,v);
+ ELSIF k='remove_board_link' THEN
+   RETURN s='links' AND c-ARRAY['kind','section','id']='{}'::jsonb;
+ ELSIF k IN ('append_routine_link','edit_routine_link','remove_routine_link') THEN
+   IF s<>'routines' THEN RETURN false; END IF;
+   IF k='append_routine_link' THEN
+     IF c-ARRAY['kind','section','id','value']<>'{}'::jsonb THEN RETURN false; END IF;
+   ELSE
+     IF jsonb_typeof(c->'position') IS DISTINCT FROM 'number' OR c->>'position' !~ '^[0-9]{1,5}$' THEN RETURN false; END IF;
+     IF k='remove_routine_link' THEN RETURN c-ARRAY['kind','section','id','position']='{}'::jsonb; END IF;
+     IF c-ARRAY['kind','section','id','position','value']<>'{}'::jsonb THEN RETURN false; END IF;
+   END IF;
+   RETURN jsonb_typeof(v)='object' AND v-ARRAY['label','url']='{}'::jsonb
+      AND wf_revision_private.extra_string_ok(v->'label',120,false) AND wf_revision_private.extra_url_ok(v->'url',false);
+ ELSIF k IN ('append_place_item','edit_place_item') THEN
+   RETURN s='places' AND c-ARRAY['kind','section','id','value']='{}'::jsonb
+      AND jsonb_typeof(v)='object' AND v-ARRAY['id','t']='{}'::jsonb
+      AND wf_revision_private.extra_id_ok(v->'id') AND (k='edit_place_item' OR wf_revision_private.extra_uuid(v->'id'))
+      AND wf_revision_private.extra_string_ok(v->'t',4000,false);
+ END IF;
+ RETURN false;
+END $$;
+CREATE FUNCTION wf_revision_private.extra_apply(p_board jsonb,c jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE s text:=c->>'section'; k text:=c->>'kind'; id text:=c->>'id'; f text:=c->>'field'; v jsonb:=c->'value';
+ a jsonb; pos int; x jsonb; next_row jsonb; nested jsonb; nested_pos int; nested_old jsonb;
+BEGIN
+ IF NOT coalesce(wf_revision_private.extra_intent_ok(c),false) THEN RETURN NULL; END IF;
+ a:=wf_revision_private.extra_rows(p_board,s);
+ IF a IS NULL THEN RETURN NULL; END IF;
+ SELECT (ord-1)::int,q INTO pos,x FROM jsonb_array_elements(a) WITH ORDINALITY z(q,ord) WHERE q->>'id'=id;
+ IF k='create_board_extra' THEN
+   IF FOUND OR (s='places' AND EXISTS(SELECT FROM jsonb_array_elements(a) q WHERE lower(q->>'name')=lower(v->>'name')))
+     THEN RETURN NULL; END IF;
+   a:=a||jsonb_build_array(v);
+ ELSE
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   IF k='remove_board_link' THEN a:=a-pos;
+   ELSE
+     next_row:=x;
+     IF k='edit_board_extra' THEN
+       IF f='coords' THEN
+         next_row:=CASE WHEN v='null'::jsonb THEN x-ARRAY['lat','lng']
+          ELSE x||jsonb_build_object('lat',v->0,'lng',v->1) END;
+       ELSIF f='ask' THEN
+         IF v='null'::jsonb THEN
+           IF jsonb_typeof(x->'ask')='object' AND (x->'ask')-ARRAY['d','t']<>'{}'::jsonb THEN RETURN NULL; END IF;
+           next_row:=x-'ask';
+         ELSE
+           next_row:=jsonb_set(x,'{ask}',(CASE WHEN jsonb_typeof(x->'ask')='object' THEN x->'ask' ELSE '{}'::jsonb END)||v,true);
+         END IF;
+       ELSE next_row:=jsonb_set(x,ARRAY[f],v,true); END IF;
+     ELSIF k IN ('append_routine_link','edit_routine_link','remove_routine_link') THEN
+       nested:=coalesce(x->'links','[]'::jsonb);
+       IF k='append_routine_link' THEN nested:=nested||jsonb_build_array(v);
+       ELSE
+         nested_pos:=(c->>'position')::int;
+         IF nested_pos>=jsonb_array_length(nested) THEN RETURN NULL; END IF;
+         IF k='remove_routine_link' THEN nested:=nested-nested_pos;
+         ELSE nested:=jsonb_set(nested,ARRAY[nested_pos::text],(nested->nested_pos)||v,false); END IF;
+       END IF;
+       next_row:=jsonb_set(x,'{links}',nested,true);
+     ELSE
+       nested:=coalesce(x->'items','[]'::jsonb);
+       SELECT (ord-1)::int,q INTO nested_pos,nested_old FROM jsonb_array_elements(nested) WITH ORDINALITY z(q,ord) WHERE q->>'id'=v->>'id';
+       IF k='append_place_item' THEN
+         IF FOUND THEN RETURN NULL; END IF;
+         nested:=nested||jsonb_build_array(v);
+       ELSE
+         IF NOT FOUND THEN RETURN NULL; END IF;
+         nested:=jsonb_set(nested,ARRAY[nested_pos::text,'t'],v->'t',false);
+       END IF;
+       next_row:=jsonb_set(x,'{items}',nested,true);
+     END IF;
+     IF next_row=x THEN RETURN NULL; END IF;
+     a:=jsonb_set(a,ARRAY[pos::text],next_row,false);
+   END IF;
+ END IF;
+ RETURN jsonb_set(p_board,ARRAY['meta',s],a,true);
+END $$;
+-- Reconstruct one exact typed transition from the row diff. The trigger
+-- does not accept wholesale replacements, sibling edits or state changes.
+CREATE FUNCTION wf_revision_private.extra_change_ok(p_old jsonb,p_new jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE s text; a jsonb; z jsonb; n int; m int; pos int; cnt int; x jsonb; y jsonb; c jsonb; f text; v jsonb;
+ old_nested jsonb; new_nested jsonb; j int; old_n int; new_n int; candidate jsonb;
+BEGIN
+ FOREACH s IN ARRAY ARRAY['links','routines','places'] LOOP
+   IF p_old#-ARRAY['meta',s] IS DISTINCT FROM p_new#-ARRAY['meta',s] THEN CONTINUE; END IF;
+   a:=wf_revision_private.extra_rows(p_old,s);z:=wf_revision_private.extra_rows(p_new,s);
+   IF a IS NULL OR z IS NULL OR a=z THEN CONTINUE; END IF;
+   n:=jsonb_array_length(a);m:=jsonb_array_length(z);
+   IF m=n+1 THEN
+     y:=z->n;c:=jsonb_build_object('kind','create_board_extra','section',s,'id',y->'id','value',y);
+     IF wf_revision_private.extra_apply(p_old,c)=p_new THEN RETURN true; END IF;
+   ELSIF m=n-1 AND s='links' THEN
+     FOR pos IN 0..n-1 LOOP
+       c:=jsonb_build_object('kind','remove_board_link','section',s,'id',(a->pos)->'id');
+       IF wf_revision_private.extra_apply(p_old,c)=p_new THEN RETURN true; END IF;
+     END LOOP;
+   ELSIF m=n THEN
+     SELECT count(*),min((l.ord-1)::int) INTO cnt,pos
+      FROM jsonb_array_elements(a) WITH ORDINALITY l(q,ord) JOIN jsonb_array_elements(z) WITH ORDINALITY r(q,ord) USING(ord)
+      WHERE l.q IS DISTINCT FROM r.q;
+     IF cnt<>1 THEN CONTINUE; END IF;
+     x:=a->pos;y:=z->pos;
+     IF x->'id' IS DISTINCT FROM y->'id' THEN CONTINUE; END IF;
+     c:=jsonb_build_object('section',s,'id',x->'id');
+     FOREACH f IN ARRAY CASE s WHEN 'links' THEN ARRAY['t','url'] WHEN 'routines' THEN ARRAY['name','cat','days','mode'] ELSE ARRAY['coords','ask'] END LOOP
+       v:=CASE WHEN f='coords' THEN CASE WHEN NOT(y?'lat' OR y?'lng') THEN 'null'::jsonb ELSE jsonb_build_array(y->'lat',y->'lng') END
+          WHEN f='ask' THEN CASE WHEN NOT(y?'ask') THEN 'null'::jsonb ELSE jsonb_build_object('d',y#>'{ask,d}','t',y#>'{ask,t}') END ELSE y->f END;
+       candidate:=wf_revision_private.extra_apply(p_old,c||jsonb_build_object('kind','edit_board_extra','field',f,'value',v));
+       IF candidate=p_new THEN RETURN true; END IF;
+     END LOOP;
+     IF s='links' THEN CONTINUE; END IF;
+     f:=CASE s WHEN 'routines' THEN 'links' ELSE 'items' END;
+     old_nested:=coalesce(x->f,'[]'::jsonb);new_nested:=coalesce(y->f,'[]'::jsonb);
+     old_n:=jsonb_array_length(old_nested);new_n:=jsonb_array_length(new_nested);
+     IF s='routines' THEN
+       IF new_n=old_n+1 THEN
+         v:=new_nested->old_n;
+         candidate:=wf_revision_private.extra_apply(p_old,c||jsonb_build_object('kind','append_routine_link','value',v));
+         IF candidate=p_new THEN RETURN true; END IF;
+       ELSIF new_n=old_n-1 THEN
+         FOR j IN 0..old_n-1 LOOP
+           candidate:=wf_revision_private.extra_apply(p_old,c||jsonb_build_object('kind','remove_routine_link','position',j));
+           IF candidate=p_new THEN RETURN true; END IF;
+         END LOOP;
+       ELSIF new_n=old_n THEN
+         FOR j IN 0..old_n-1 LOOP
+           IF old_nested->j IS NOT DISTINCT FROM new_nested->j THEN CONTINUE; END IF;
+           v:=jsonb_build_object('label',new_nested->j->'label','url',new_nested->j->'url');
+           candidate:=wf_revision_private.extra_apply(p_old,c||jsonb_build_object('kind','edit_routine_link','position',j,'value',v));
+           IF candidate=p_new THEN RETURN true; END IF;
+         END LOOP;
+       END IF;
+     ELSE
+       IF new_n=old_n+1 THEN
+         candidate:=wf_revision_private.extra_apply(p_old,c||jsonb_build_object('kind','append_place_item','value',new_nested->old_n));
+         IF candidate=p_new THEN RETURN true; END IF;
+       ELSIF new_n=old_n THEN
+         FOR j IN 0..old_n-1 LOOP
+           IF old_nested->j IS NOT DISTINCT FROM new_nested->j THEN CONTINUE; END IF;
+           v:=jsonb_build_object('id',new_nested->j->'id','t',new_nested->j->'t');
+           candidate:=wf_revision_private.extra_apply(p_old,c||jsonb_build_object('kind','edit_place_item','value',v));
+           IF candidate=p_new THEN RETURN true; END IF;
+         END LOOP;
+       END IF;
+     END IF;
+   END IF;
+ END LOOP;
+ RETURN false;
+END $$;
+CREATE FUNCTION wf_revision_private.extra_projection(p_board jsonb,s text)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE a jsonb:=wf_revision_private.extra_rows(p_board,s); result jsonb;
+BEGIN
+ IF a IS NULL THEN RETURN NULL; END IF;
+ SELECT coalesce(jsonb_agg(CASE s
+   WHEN 'links' THEN jsonb_build_object('id',x->'id','t',coalesce(x->'t','""'::jsonb),'url',x->'url')
+   WHEN 'routines' THEN jsonb_build_object('id',x->'id','name',x->'name','days',x->'days',
+     'cat',coalesce(x->'cat','""'::jsonb),'mode',coalesce(x->'mode','"personal"'::jsonb),
+     'links',(SELECT coalesce(jsonb_agg(jsonb_build_object('label',coalesce(l->'label','""'::jsonb),'url',l->'url') ORDER BY p),'[]'::jsonb)
+       FROM jsonb_array_elements(coalesce(x->'links','[]'::jsonb)) WITH ORDINALITY q(l,p)))
+   ELSE jsonb_build_object('id',x->'id','name',x->'name',
+     'coords',CASE WHEN coalesce(x->'lat','null'::jsonb)='null'::jsonb THEN 'null'::jsonb ELSE jsonb_build_array(x->'lat',x->'lng') END,
+     'ask',CASE WHEN jsonb_typeof(x->'ask')='object' THEN jsonb_build_object('d',x#>'{ask,d}','t',x#>'{ask,t}') ELSE 'null'::jsonb END,
+     'items',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',l->'id','t',l->'t') ORDER BY p),'[]'::jsonb)
+       FROM jsonb_array_elements(coalesce(x->'items','[]'::jsonb)) WITH ORDINALITY q(l,p)))
+   END ORDER BY ord),'[]'::jsonb) INTO result FROM jsonb_array_elements(a) WITH ORDINALITY q(x,ord);
+ RETURN result;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.extra_string_ok(jsonb,int,boolean),wf_revision_private.extra_id_ok(jsonb),
+ wf_revision_private.extra_uuid(jsonb),wf_revision_private.extra_url_ok(jsonb,boolean),wf_revision_private.extra_days_ok(jsonb),
+ wf_revision_private.extra_coords_ok(jsonb),wf_revision_private.extra_ask_ok(jsonb),wf_revision_private.extra_nested_ok(jsonb,text),
+ wf_revision_private.extra_rows(jsonb,text),wf_revision_private.extra_value_ok(text,text,jsonb),wf_revision_private.extra_new_ok(text,jsonb),
+ wf_revision_private.extra_intent_ok(jsonb),wf_revision_private.extra_apply(jsonb,jsonb),wf_revision_private.extra_change_ok(jsonb,jsonb),
+ wf_revision_private.extra_projection(jsonb,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.extra_string_ok(jsonb,int,boolean),wf_revision_private.extra_id_ok(jsonb),
+ wf_revision_private.extra_uuid(jsonb),wf_revision_private.extra_url_ok(jsonb,boolean),wf_revision_private.extra_days_ok(jsonb),
+ wf_revision_private.extra_coords_ok(jsonb),wf_revision_private.extra_ask_ok(jsonb),wf_revision_private.extra_nested_ok(jsonb,text),
+ wf_revision_private.extra_rows(jsonb,text),wf_revision_private.extra_value_ok(text,text,jsonb),wf_revision_private.extra_new_ok(text,jsonb),
+ wf_revision_private.extra_intent_ok(jsonb),wf_revision_private.extra_apply(jsonb,jsonb),wf_revision_private.extra_change_ok(jsonb,jsonb),
+ wf_revision_private.extra_projection(jsonb,text) TO wf_revision_writer;
+CREATE FUNCTION public.wf_rev_read_board_extras(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,i.revision,jsonb_build_object(
+   'links',wf_revision_private.extra_projection(b.payload,'links'),
+   'routines',wf_revision_private.extra_projection(b.payload,'routines'),
+   'places',wf_revision_private.extra_projection(b.payload,'places'))
+ FROM wf_revision_private.read_scope(p_board) s
+ JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
+ LEFT JOIN public.weekly_focus_entries b ON b.user_id=s.owner_id AND b.board_id=s.board_id AND b.item_key='__board' AND NOT b.removed
+ WHERE s.mode='mixed'
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_board_extras(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_board_extras(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_board_extras(text) TO authenticated;
+
 CREATE FUNCTION wf_revision_private.read_ancillary(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
@@ -2937,8 +3278,9 @@ BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','edit_goal_link','remove_goal_link','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
+    OR (kind IN ('create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item') AND NOT coalesce(wf_revision_private.extra_intent_ok(p_change),false))
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
        OR jsonb_typeof(p_change->'name') IS DISTINCT FROM 'string' OR new_name<>btrim(new_name)
@@ -3105,6 +3447,25 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=special_key RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Timeline/Inbox record change not confirmed'; END IF;
+ ELSIF kind IN ('create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item') THEN
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
+   IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   IF kind='create_board_extra' AND p_change->>'section' IN ('routines','places') AND EXISTS(
+      SELECT FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+      AND x.item_key=(CASE p_change->>'section' WHEN 'routines' THEN 'routine:' ELSE 'place:' END)||target_id)
+     THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   changed:=wf_revision_private.extra_apply(e.payload,p_change);
+   IF changed IS NULL OR NOT wf_revision_private.extra_change_ok(e.payload,changed)
+      THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   SELECT x INTO retained FROM jsonb_array_elements(wf_revision_private.extra_rows(e.payload,p_change->>'section')) x WHERE x->>'id'=target_id;
+   -- Preserve exact prior selected definition (including extensions), but
+   -- do not copy any other section or routine/place state into the receipt.
+   retained:=jsonb_build_object('section',p_change->>'section','id',target_id,'previous',retained,
+      'previousPresent',(retained IS NOT NULL),'sectionPresent',(e.payload#>ARRAY['meta',p_change->>'section'] IS NOT NULL));
+   UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
+   IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Board definition change not confirmed'; END IF;
  ELSIF kind IN ('rename_record_folder','remove_record_folder') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
