@@ -7,6 +7,7 @@ import {openRevisionLifecycle,eligibleLifecycle,validLifecycleSnapshot} from "./
 import {openRevisionRoadmap,openRevisionCC} from "./wf-revision-integrations.mjs";
 import {openLegacyHandoff} from "./wf-revision-handoff.mjs";
 import {mappedKeys,readTapalRows,sameSource,sourceFromRow} from "./wf-tapal-address.mjs";
+import {SPHERE_KINDS,validSphereChange,validateSphere,makeSphereChange,eligibleSphereChange} from "./wf-revision-sphere.mjs";
 
 const uuid=x=>typeof x==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x);
 const text=x=>typeof x==="string"&&!!x.trim();
@@ -23,7 +24,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity","read_schedule"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity","read_schedule","read_sphere"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({readTapal(context){return readTapalRows(client,context);},rpc(name,args){
@@ -630,6 +631,7 @@ export function eligibleScheduleChange(details,change){
 export function validAncillaryChange(change){
   if(!object(change)||!text(change.id))return false;
   const keys=Object.keys(change).sort().join(",");
+  if(SPHERE_KINDS.includes(change.kind))return validSphereChange(change);
   if(scheduleKinds.includes(change.kind))return validScheduleChange(change);
   if(activityKinds.includes(change.kind))return validBoardActivityChange(change);
   if(extraKinds.includes(change.kind))return validBoardExtraChange(change);
@@ -866,7 +868,7 @@ export function eligibleAncillaryChange(row,change){
   const p=row.payload;
   // Definition details are deliberately not durable. The typed writer
   // rechecks exact section/identity/field under the original revision.
-  if(activityKinds.includes(change.kind)||extraKinds.includes(change.kind)||scheduleKinds.includes(change.kind))return object(p);
+  if(activityKinds.includes(change.kind)||extraKinds.includes(change.kind)||scheduleKinds.includes(change.kind)||SPHERE_KINDS.includes(change.kind))return object(p);
   if(specialKinds.includes(change.kind)){
     const list=p?.specialState?.[timelineKind(change.kind)?"timeline":"inbox"];
     if(!list||list.revision>=Number.MAX_SAFE_INTEGER)return false;
@@ -949,7 +951,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     throw Error("Verified mixed-board scope required");
   const openedAt=new Date();
   let calendarDay=[String(openedAt.getFullYear()).padStart(4,"0"),String(openedAt.getMonth()+1).padStart(2,"0"),String(openedAt.getDate()).padStart(2,"0")].join("-");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,boardActivity=null,calendarSchedule=null,goalChatPicker=null,operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,boardActivity=null,calendarSchedule=null,sphereDetails=null,goalChatPicker=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -983,6 +985,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(boardExtras&&boardExtras.revision!==observed.revision)boardExtras=null;
     if(boardActivity&&boardActivity.revision!==observed.revision)boardActivity=null;
     if(calendarSchedule&&calendarSchedule.revision!==observed.revision)calendarSchedule=null;
+    if(sphereDetails&&sphereDetails.revision!==observed.revision)sphereDetails=null;
     if(goalChatPicker&&goalChatPicker.revision!==observed.revision)goalChatPicker=null;
     ancillary=observed;return observed;
   }
@@ -1073,7 +1076,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;goalChatPicker=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;goalChatPicker=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
@@ -1114,6 +1117,64 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   const extraPanel=add("div","","mixed-board-extras");
   const activityPanel=add("div","","mixed-board-activity");
   const calendarPanel=add("div","","mixed-calendar");
+  const spherePanel=add("div","","mixed-sphere");
+  function revealSphere(){
+    if(!ready())return;
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary)throw Error("Sphere controls held");
+      await admitMixed();
+      const result=await scopedRead(scope,"read_sphere",{p_board:board});guard();
+      sphereDetails={revision:ancillary.revision,details:validateSphere(result,scope,ancillary)};
+    });
+  }
+  function paintSphere(){
+    spherePanel.replaceChildren();
+    const heading=document.createElement("strong");heading.textContent="Sphere and the Five";spherePanel.append(heading);
+    taskControl(spherePanel,"Load Sphere controls",ready(),revealSphere);
+    if(!sphereDetails||sphereDetails.revision!==ancillary.revision)return;
+    const loaded=sphereDetails,observed=ancillary,details=loaded.details;
+    if(!details.ready){
+      const held=document.createElement("p");held.textContent="Sphere order needs review. Existing targets and project records are retained.";spherePanel.append(held);return;
+    }
+    const summary=document.createElement("p");summary.textContent=details.targetOrder.length+" of 5 target slots filled";spherePanel.append(summary);
+    for(const project of details.projects){
+      const section=document.createElement("section"),label=document.createElement("p"),message=document.createElement("p");
+      const at=details.targetOrder.indexOf(project.id),state=project.state,inside=at>=0||state?.sph;
+      label.textContent=project.name+" · "+(project.core?"Core":!project.available?"Unavailable":at>=0?"Target "+(at+1)+(state.targetDone?" · completed":""):inside?"In orbit":"On the table");
+      section.append(label);message.setAttribute("role","status");section.append(message);spherePanel.append(section);
+      if(!project.available||!state||project.core)continue;
+      const command=(kind,fields={})=>makeSphereChange(details,kind,project.id,fields);
+      function retain(change,confirmation){
+        if(!ready()||sphereDetails!==loaded||ancillary.revision!==observed.revision||!change||!eligibleSphereChange(details,change))return;
+        if(confirmation&&!confirm(confirmation))return;
+        if(!ready()||sphereDetails!==loaded||ancillary.revision!==observed.revision)return;
+        retainNewRecord(observed,change,message);
+      }
+      function action(name,kind,fields={},confirmation){
+        const change=command(kind,fields);taskControl(section,name,ready()&&!!change,()=>retain(change,confirmation));
+      }
+      if(!inside)action("Add to Sphere: "+project.name,"sphere_add");
+      if(!inside||at>=0)action("Move to orbit: "+project.name,"sphere_orbit");
+      if(inside)action("Return to table: "+project.name,"sphere_remove",{},"Return this project to the table? Its checklist, notes and saved details will be preserved.");
+      action((state.nom?"Remove nomination: ":"Nominate for the Five: ")+project.name,"set_sphere_nomination",{on:!state.nom});
+      if(at>=0)action((state.targetDone?"Reopen target: ":"Complete target: ")+project.name,"set_target_done",{on:!state.targetDone});
+      const slotLabel=document.createElement("label"),slot=document.createElement("select");
+      slotLabel.textContent="Target slot ";slot.setAttribute("aria-label","Target slot: "+project.name);slot.disabled=!ready();
+      for(let i=0;i<5;i++){const option=document.createElement("option");option.value=String(i);option.textContent=String(i+1);slot.append(option);}
+      slot.value=String(at>=0?at:Math.min(details.targetOrder.length,4));slotLabel.append(slot);section.append(slotLabel);
+      const placeChange=()=>command("sphere_place",{at:Number(slot.value)});
+      const place=taskControl(section,"Place in the Five: "+project.name,ready()&&!!placeChange(),()=>retain(placeChange()));
+      slot.onchange=()=>{place.disabled=!ready()||!placeChange();};
+      if(project.id.startsWith("app:")){
+        const rankLabel=document.createElement("label"),rank=document.createElement("input");rank.type="number";rank.min="1";rank.max="1000000";rank.step="1";
+        rankLabel.textContent="App rank ";rank.setAttribute("aria-label","App rank: "+project.name);rank.disabled=!ready();
+        rank.value=String(state.rank!==null&&Number.isInteger(state.rank)&&state.rank>0?state.rank:6);rankLabel.append(rank);section.append(rankLabel);
+        const rankChange=()=>command("set_app_rank",{rank:Number(rank.value)});
+        const save=taskControl(section,"Set app rank: "+project.name,ready()&&!!rankChange(),()=>retain(rankChange()));
+        rank.oninput=()=>{save.disabled=!ready()||!rankChange();};
+      }
+    }
+  }
   function revealSchedule(){
     if(!ready()||!calendarDay||!validDay(calendarDay))return;
     const requestedDay=calendarDay;
@@ -1407,7 +1468,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(privateCreateSlots.includes(slot)&&(!observed.payload.recordCreate.vault||
       observed.payload.recordState.records.some(r=>r.id===id)))return;
     const operation=crypto.randomUUID();
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;goalChatPicker=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;goalChatPicker=null;paint();
     status.textContent="Submitting private replacement online…";
     let failed=false;
     try{
@@ -1481,7 +1542,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // outbox lock). Never advertise a ready board while that is pending.
     // Keep the form attached until the write is confirmed so a storage
     // refusal cannot erase the user's input.
-    status.textContent=scheduleKinds.includes(change.kind)?"Retaining calendar change…":newRecordKinds.includes(change.kind)?"Retaining new record draft…":
+    status.textContent=SPHERE_KINDS.includes(change.kind)?"Retaining Sphere change…":scheduleKinds.includes(change.kind)?"Retaining calendar change…":newRecordKinds.includes(change.kind)?"Retaining new record draft…":
       ["edit_record","refresh_tapal"].includes(change.kind)?"Retaining record edit draft…":specialKinds.includes(change.kind)?"Retaining Timeline/Inbox draft…":extraKinds.includes(change.kind)?"Retaining board definition draft…":"Retaining record layout draft…";
     sync.disabled=true;
     const controls=Array.from(message.parentElement.querySelectorAll("input,select,textarea,button")).filter(el=>!el.disabled);
@@ -1671,8 +1732,8 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
     list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();extraPanel.replaceChildren();activityPanel.replaceChildren();
-    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;goalChatPicker=null;}
-    if(ancillary){paintBoardExtras();paintBoardActivity();paintCalendar();}
+    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;goalChatPicker=null;}
+    if(ancillary){paintBoardExtras();paintBoardActivity();paintCalendar();paintSphere();}
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Timeline and Inbox";specialPanel.append(heading);
       const state=ancillary.payload.specialState;
@@ -2259,11 +2320,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;goalChatPicker=null;if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;goalChatPicker=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;goalChatPicker=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;goalChatPicker=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,
