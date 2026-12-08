@@ -2684,7 +2684,9 @@ def check_mounted_revision(connect,browser):
                 status(sphere_page,"Mixed checklist ready · other records retained")
             def sphere_place(name,at):
                 load_sphere();slot=panel.get_by_label("Target slot: "+name,exact=True)
-                slot.select_option(value=str(at))
+                # Python's value keyword also matches option labels. Slots
+                # have values 0..4 but labels 1..5, so select by strict index.
+                slot.select_option(index=at)
                 expect(slot).to_have_value(str(at))
                 click(sphere_page,"Place in the Five: "+name)
                 status(sphere_page,"Mixed checklist ready · other records retained")
@@ -2755,7 +2757,7 @@ def check_mounted_revision(connect,browser):
             assert five()==[SPHERE_GAMMA,SPHERE_BETA,SPHERE_ALPHA,SPHERE_STUDY,SPHERE_OFFICE]
             assert payload(SPHERE_ALPHA)["nom"] is True
             load_sphere()
-            panel.get_by_label("Target slot: Sphere alpha",exact=True).select_option(value="2")
+            panel.get_by_label("Target slot: Sphere alpha",exact=True).select_option(index=2)
             expect(panel.get_by_label("Target slot: Sphere alpha",exact=True)).to_have_value("2")
             expect(panel.get_by_role("button",name="Place in the Five: Sphere alpha",exact=True)).to_be_disabled()
             no_op_count=len(sphere_calls(SPHERE))
