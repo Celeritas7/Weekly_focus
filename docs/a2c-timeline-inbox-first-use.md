@@ -4,6 +4,9 @@ Base: merged PR #148, `a2f906cb637b8da715695934217bc8f285c55687`.
 Saved Chat references on goals are merged. This checkpoint continues
 [the previous phase and pending list](a2c-goal-chat-attachments.md).
 
+Merged as PR #149 at `dcd9f02d9bcffa3600bc7abaf6662ce58c7f7d44`.
+Continue with [Calendar scheduling and the updated pending phases](a2c-calendar-scheduling.md).
+
 ## Application behavior
 
 The original application creates its Timeline or Inbox document when
@@ -109,8 +112,9 @@ changes, enrollment, activation and automatic merge are outside it.
 | Personal links and routine/place definitions #146 | Merged |
 | Routine completion and place activity #147 | Merged |
 | Saved Chat references on goals #148 | Merged |
-| First-use Timeline/Inbox and transfer into an absent Timeline | This candidate; review and required checks |
-| Other ancillary operations | Pending: schedule/target/flow, Wishlist/Cost ownership, other reserved rows, held rename/delete and historical compatibility |
+| First-use Timeline/Inbox and transfer into an absent Timeline #149 | Merged |
+| Calendar scheduling lifecycle | Next candidate; see linked checkpoint |
+| Other ancillary operations | Pending: target/Sphere ordering, Special Flow, Wishlist/Cost ownership, other reserved rows, held rename/delete and historical compatibility |
 | Mixed-board offline editing and complete original-interface integration | Pending |
 | Code sharing and Command Centre qualification | Pending |
 | Recovery and enrollment retirement | Pending |

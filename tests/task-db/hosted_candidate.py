@@ -315,7 +315,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==24
+    assert len(endpoints)==25
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -1884,6 +1884,7 @@ def check_hosted_candidate(admin,connect,pwd):
     check_ordinary_lifecycle(admin,connect)
     check_goal_chat_attachments(admin,connect)
     check_special_first_use(admin,connect)
+    check_calendar_schedule(admin,connect)
     try:
         with admin.transaction():
             admin.execute("delete from auth.users where id=%s",(FIRST,))
@@ -1892,6 +1893,310 @@ def check_hosted_candidate(admin,connect,pwd):
     else:
         raise AssertionError("enrolled owner deletion bypassed retention fence")
     print("PASS hosted-shaped install: unqualified/drift refusal, unchanged legacy rows/history, scoped RPC grants, original-table writes, inventory mirror, mixed completion boundary, lifecycle hold, owner/service/truncate fences")
+
+
+def check_calendar_schedule(admin,connect):
+    """Original civil-day occurrences, with retained removal and explicit re-add."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    prefix="mixed-calendar-"
+    day="2028-02-29"
+    other_day="2028-03-01"
+    inactive="app:inactive:detail"
+    no_entry="study:no-entry"
+    office="office:meeting"
+    special="app:special"
+    special_unicode="app:special-unicode"
+    archived="study:archived"
+    multi="app:multi"
+    removed_source="app:removed-source"
+    malformed="app:malformed-state"
+    tombstone="app:removed-schedule"
+    exhausted="app:exhausted"
+    cards=[{"id":key,"name":"  Inactive : exact name  " if key==inactive else key,
+        "group":" SpEcIaL \t" if key==special else "\u00a0 SpEcIaL \ufeff" if key==special_unicode else "Ordinary","extension":{"keep":True}}
+        for key in (ITEM,inactive,no_entry,office,special,special_unicode,archived,multi,removed_source,malformed,tombstone,exhausted,"app:cost-requests")]
+    project={"subtasks":[{"id":"leaf","t":"Keep checklist","done":False,"extension":{"keep":True}}],
+        "active":False,"targetDone":True,"notes":"Keep project notes","extension":{"keep":True}}
+    legacy={"extension":{"private":"SYNTHETIC_CALENDAR_EXTENSION"},"u":"keep historical field"}
+    removed_payload={"done":True,"extension":{"keep":"removed occurrence"}}
+    def key(item=ITEM,date=day): return "sched:"+date+":"+item
+    def seed(name,owner=FIRST,variant=None):
+        board=prefix+name
+        app=[x for x in cards if x["id"].startswith("app:")]
+        study=[x for x in cards if x["id"].startswith("study:")]
+        office_cards=[x for x in cards if x["id"].startswith("office:")]
+        if variant=="ambiguous": app=app+[app[0]]
+        if variant=="mismatch": study=study+[app.pop(1)]
+        admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps,study,office) values(%s,%s,%s::jsonb,%s::jsonb,%s::jsonb)",
+            (owner,board,json.dumps(app),json.dumps(study),json.dumps(office_cards)))
+        records=[(x["id"],project) for x in cards if x["id"]!=no_entry]
+        records.append(("__board",{"meta":{"keep":True},"targetOrder":[ITEM],"u":7}))
+        if variant=="legacy":
+            records.extend([(key(),legacy),(key(office,other_day),{"done":True,"otherDay":"keep"}),
+                (key(special),{"done":False,"special":"keep"}),(key(special_unicode),{"done":False,"special":"unicode keep"}),
+                (key(archived),{"done":True,"archive":"keep"}),
+                (key(malformed),{"done":"true","extension":"hold"}),(key(tombstone),removed_payload),
+                (key(exhausted),{"done":False})])
+        if variant in ("fence","rollback-update"): records.append((key(),legacy))
+        bad={"orphan":key("app:orphan"),"ambiguous":key(),"mismatch":key(inactive),
+            "invalid-date":key(date="2026-02-30"),"invalid-key":"sched:2026-2-03:"+ITEM,
+            "cost":key("app:cost-requests")}
+        if variant in bad: records.append((bad[variant],{"done":False,"keep":"held identity"}))
+        for item,payload in records:
+            admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,%s,%s::jsonb)",
+                (owner,board,item,json.dumps(payload)))
+        admin.execute("insert into public.weekly_focus_groups(user_id,board_id,id,name,archived_at) values(%s,%s,'archived','Archived',now()),(%s,%s,'live','Live',null)",
+            (owner,board,owner,board))
+        for item,group in ((archived,"archived"),(multi,"archived"),(multi,"live")):
+            admin.execute("insert into public.weekly_focus_group_apps(user_id,board_id,item_key,group_id) values(%s,%s,%s,%s)",(owner,board,item,group))
+        # Only disposable pre-enrollment fixtures alter protected flags.
+        assert not admin.execute("select 1 from wf_revision_private.enrollment where user_id=%s and board_id=%s",(owner,board)).fetchall()
+        admin.execute("alter table public.weekly_focus_entries disable trigger zz_wf_revision_fence")
+        admin.execute("update public.weekly_focus_entries set removed=true where user_id=%s and board_id=%s and item_key=%s",(owner,board,removed_source))
+        if variant=="legacy":
+            admin.execute("update public.weekly_focus_entries set removed=true where user_id=%s and board_id=%s and item_key=%s",(owner,board,key(tombstone)))
+            admin.execute("update public.weekly_focus_entries set revision=9007199254740991 where user_id=%s and board_id=%s and item_key=%s",(owner,board,key(exhausted)))
+        admin.execute("alter table public.weekly_focus_entries enable trigger zz_wf_revision_fence")
+        admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(owner,board,EPOCH))
+        admin.execute("insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects) values(%s,%s,1,true,%s::jsonb)",
+            (owner,board,json.dumps({x["id"]:x for x in cards})))
+    with admin.transaction():
+        for name in ("first","concurrent","rollback-insert"): seed(name)
+        for variant in ("legacy","fence","rollback-update","orphan","ambiguous","mismatch","invalid-date","invalid-key","cost"):
+            seed(variant,variant=variant)
+        seed("separate-owner",owner=SECOND)
+    for codepoint in (9,10,11,12,13,32,160,5760,*range(8192,8203),8232,8233,8239,8287,12288,65279):
+        assert admin.execute("select wf_revision_private.schedule_trim(%s)",(chr(codepoint)+"Special"+chr(codepoint),)).fetchone()==("Special",)
+    assert admin.execute("select wf_revision_private.schedule_trim(%s)",("\u0085Special\u0085",)).fetchone()==("\u0085Special\u0085",)
+    def request(db,name,n,base,change,epoch=EPOCH):
+        return db.execute("select * from public.wf_rev_change_ancillary(%s,%s,%s,%s,%s::jsonb)",
+            (prefix+name,epoch,UUID(int=n),base,json.dumps(change))).fetchone()
+    def command(kind="create_schedule",item=ITEM,date=day,row_base=0,**extra):
+        return dict(kind=kind,id=item,day=date,base=row_base,**extra)
+    def read(db,name,date=day):
+        return db.execute("select * from public.wf_rev_read_schedule(%s,%s)",(prefix+name,date)).fetchone()
+    def row(db,name,item=ITEM,date=day):
+        return db.execute("select to_jsonb(e) from public.weekly_focus_entries e where user_id=%s and board_id=%s and item_key=%s",
+            (FIRST,prefix+name,key(item,date))).fetchone()
+    def snapshot(name):
+        board=prefix+name
+        return (admin.execute("select to_jsonb(e) from public.weekly_focus_entries e where user_id=%s and board_id=%s order by item_key",(FIRST,board)).fetchall(),
+            admin.execute("select to_jsonb(i) from wf_revision_private.inventory i where user_id=%s and board_id=%s",(FIRST,board)).fetchall(),
+            admin.execute("select to_jsonb(r) from wf_revision_private.receipts r where user_id=%s and board_id=%s order by operation",(FIRST,board)).fetchall(),
+            admin.execute("select to_jsonb(h) from public.weekly_focus_history h where user_id=%s and board_id=%s order by id",(FIRST,board)).fetchall())
+    with connect("authenticator") as db:
+        initial=snapshot("first")
+        with auth_request(db):
+            observed=read(db,"first")
+            assert observed[:4]==(UUID(FIRST),prefix+"first",EPOCH,1)
+            assert set(observed[4])=={"day","projects"} and observed[4]["day"]==day
+            projects={x["id"]:x for x in observed[4]["projects"]}
+            assert set(projects)=={x["id"] for x in cards if x["id"]!="app:cost-requests"}
+            assert all(set(x)=={"id","name","available","state"} and x["state"]=={"revision":0,"removed":False,"done":False} for x in projects.values())
+            assert projects[inactive]["available"] and projects[inactive]["name"]=="  Inactive : exact name  "
+            assert projects[no_entry]["available"] and projects[office]["available"] and projects[multi]["available"]
+            assert not projects[special]["available"] and not projects[special_unicode]["available"]
+            assert not projects[archived]["available"] and not projects[removed_source]["available"]
+            assert "Keep project notes" not in json.dumps(observed[4]) and "extension" not in json.dumps(observed[4])
+            denied(db,"select wf_revision_private.schedule_project(%s,%s,%s)",(FIRST,prefix+"first",ITEM))
+            for date in ("","0000-01-01","2026-02-29","2028-02-30","2028-2-29","2028-02-29T10:00","2028-12-32"):
+                assert read(db,"first",date) is None
+                assert request(db,"first",8000,1,command(date=date))==("refused",None)
+            for bad in (command(item="app:cost-requests"),command(item="app:orphan "),command(item="app:x\n"),
+                command(item="app:orphan\u00a0"),command(item="\ufeffapp:orphan"),command(item="app:x\u0085"),
+                command(item="app:"+"x"*253),command(row_base=-1),command(row_base=9007199254740991),
+                {**command(),"payload":{"done":False}},command("set_schedule_done",on=True),command("remove_schedule")):
+                assert request(db,"first",8000,1,bad)==("refused",None)
+            assert request(db,"first",8000,1,command(),epoch=UUID(int=1))==("refused",None)
+        assert snapshot("first")==initial
+        with auth_request(db):
+            original=db.execute("select to_jsonb(e) from public.weekly_focus_entries e where board_id=%s order by item_key",(prefix+"first",)).fetchall()
+            original_inventory=db.execute("select to_jsonb(i) from public.weekly_focus_inventory i where board_id=%s",(prefix+"first",)).fetchone()
+            add=command(item=inactive)
+            assert request(db,"first",8001,1,add)==("applied",2)
+            assert row(db,"first",inactive)[0]["payload"]=={"done":False}
+            assert row(db,"first",inactive)[0]["revision"]==1 and not row(db,"first",inactive)[0]["removed"]
+            assert request(db,"first",8001,1,add)==("replayed",2)
+            assert request(db,"first",8001,1,{**add,"day":other_day})==("id-reused",2)
+            assert request(db,"first",8002,2,add)==("blocked",2)
+            assert request(db,"first",8002,2,{**add,"base":1})==("blocked",2)
+            complete=command("set_schedule_done",inactive,row_base=1,on=True)
+            assert request(db,"first",8002,2,{**complete,"base":2})==("blocked",2)
+            assert request(db,"first",8002,2,complete)==("applied",3)
+            assert row(db,"first",inactive)[0]["payload"]=={"done":True}
+            assert request(db,"first",8001,1,add)==("replayed",2)
+            remove=command("remove_schedule",inactive,row_base=2)
+            before_remove=row(db,"first",inactive)[0]
+            assert request(db,"first",8003,3,remove)==("applied",4)
+            removed=row(db,"first",inactive)[0]
+            assert removed["revision"]==3 and removed["removed"] and removed["payload"]==before_remove["payload"]
+            assert db.execute("select mode from public.wf_rev_read_scope(%s)",(prefix+"first",)).fetchone()==("mixed",)
+            assert request(db,"first",8004,4,command("set_schedule_done",inactive,row_base=3,on=False))==("blocked",4)
+            assert request(db,"first",8004,4,add)==("blocked",4)
+            again={**add,"base":3}
+            assert request(db,"first",8004,4,again)==("applied",5)
+            restored=row(db,"first",inactive)[0]
+            assert restored["revision"]==4 and not restored["removed"] and restored["payload"]=={"done":False}
+            assert request(db,"first",8003,3,remove)==("replayed",4)
+            assert row(db,"first",inactive)[0]==restored
+            assert request(db,"first",8005,5,command("set_schedule_done",inactive,row_base=4,on=False))==("blocked",5)
+            assert request(db,"first",8005,5,command("set_schedule_done",inactive,row_base=4,on=True))==("applied",6)
+            assert request(db,"first",8006,6,command("set_schedule_done",inactive,row_base=5,on=False))==("applied",7)
+            assert request(db,"first",8007,1,command(item=office))==("conflict",7)
+            assert row(db,"first",office) is None
+            assert request(db,"first",8007,7,command(item=office,date=other_day))==("applied",8)
+            assert request(db,"first",8008,8,command(item=no_entry))==("applied",9)
+            assert row(db,"first",office) is None and row(db,"first",office,other_day)[0]["payload"]=={"done":False}
+            assert db.execute("select to_jsonb(e) from public.weekly_focus_entries e where board_id=%s and left(item_key,6)<>'sched:' order by item_key",(prefix+"first",)).fetchall()==original
+            assert db.execute("select to_jsonb(i) from public.weekly_focus_inventory i where board_id=%s",(prefix+"first",)).fetchone()==original_inventory
+            denied(db,"delete from public.weekly_focus_entries where board_id=%s and item_key=%s",(prefix+"first",key(inactive)))
+        assert admin.execute("select retained from wf_revision_private.receipts where user_id=%s and board_id=%s and operation=%s",(FIRST,prefix+"first",UUID(int=8003))).fetchone()==({"key":key(inactive),"previousPresent":True,"record":before_remove},)
+        with auth_request(db):
+            observed=read(db,"legacy")
+            projects={x["id"]:x for x in observed[4]["projects"]}
+            assert projects[ITEM]["state"]=={"revision":1,"removed":False,"done":False}
+            assert projects[malformed]["state"] is None
+            assert projects[tombstone]["state"]=={"revision":1,"removed":True,"done":True}
+            assert db.execute("select mode from public.wf_rev_read_scope(%s)",(prefix+"legacy",)).fetchone()==("mixed",)
+            assert db.execute("select 1 from public.wf_rev_read_mixed(%s) where item_key=%s",(prefix+"legacy",ITEM)).fetchone()==(1,)
+            other_before=row(db,"legacy",office,other_day)
+            assert request(db,"legacy",8101,1,command("set_schedule_done",row_base=1,on=True))==("applied",2)
+            assert row(db,"legacy")[0]["payload"]=={**legacy,"done":True}
+            original_row=row(db,"legacy")[0]
+            assert request(db,"legacy",8102,2,command("remove_schedule",row_base=2))==("applied",3)
+            assert row(db,"legacy")[0]["payload"]==original_row["payload"]
+            assert request(db,"legacy",8103,3,command(row_base=3))==("applied",4)
+            assert row(db,"legacy")[0]["payload"]=={**legacy,"done":False}
+            assert request(db,"legacy",8104,4,command(item=tombstone,row_base=1))==("applied",5)
+            assert row(db,"legacy",tombstone)[0]["payload"]=={**removed_payload,"done":False}
+            assert row(db,"legacy",office,other_day)==other_before
+        before=snapshot("legacy")
+        with auth_request(db):
+            for target in (special,special_unicode,archived,removed_source,malformed,exhausted):
+                assert request(db,"legacy",8110,5,command("set_schedule_done",target,row_base=1,on=True))==("blocked",5)
+                assert request(db,"legacy",8111,5,command(item=target))==("blocked",5)
+            assert "SYNTHETIC_CALENDAR_EXTENSION" not in json.dumps(read(db,"legacy")[4])
+        assert snapshot("legacy")==before
+        for name in ("orphan","ambiguous","mismatch","invalid-date","invalid-key","cost"):
+            before=snapshot(name)
+            with auth_request(db):
+                assert db.execute("select mode from public.wf_rev_read_scope(%s)",(prefix+name,)).fetchone()==("held",),name
+                assert read(db,name) is None
+                assert request(db,name,8200,1,command())==("blocked",1)
+            assert snapshot(name)==before
+        with auth_request(db,SECOND):
+            assert read(db,"first") is None
+            assert request(db,"first",8201,9,command())==("refused",None)
+        with auth_request(db):
+            assert read(db,"separate-owner") is None
+            assert request(db,"separate-owner",8202,1,command())==("refused",None)
+        for role in ("anon","service_role"):
+            with auth_request(db,role=role):
+                denied(db,"select * from public.wf_rev_read_schedule(%s,%s)",(prefix+"first",day))
+                denied(db,"select * from public.wf_rev_change_ancillary(%s,%s,%s,1,%s::jsonb)",(prefix+"first",EPOCH,UUID(int=8203),json.dumps(command())))
+        # Invoke the real row fence with writer authority AND a verified
+        # subject. Invalid INSERT and UPDATE shapes must not pass as RLS no-ops.
+        admin.execute("""
+          CREATE FUNCTION public.fixture_schedule_write(p_board text,p_key text,p_payload jsonb,p_removed boolean,p_insert boolean)
+          RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+          DECLARE actor uuid:=wf_revision_private.subject(); n integer;
+          BEGIN
+            IF actor IS NULL OR NOT EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=actor AND e.board_id=p_board AND e.item_key='__board') THEN
+              RAISE EXCEPTION 'Fixture subject unavailable';
+            END IF;
+            IF p_insert THEN
+              INSERT INTO public.weekly_focus_entries(user_id,board_id,item_key,payload) VALUES(actor,p_board,p_key,p_payload);
+            ELSE
+              IF NOT EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=actor AND e.board_id=p_board AND e.item_key=p_key) THEN
+                RAISE EXCEPTION 'Fixture target unavailable';
+              END IF;
+              UPDATE public.weekly_focus_entries SET payload=p_payload,removed=p_removed WHERE user_id=actor AND board_id=p_board AND item_key=p_key;
+            END IF;
+            GET DIAGNOSTICS n=ROW_COUNT; RETURN n;
+          END $$;
+          REVOKE ALL ON FUNCTION public.fixture_schedule_write(text,text,jsonb,boolean,boolean) FROM PUBLIC,anon,authenticated,service_role;
+          ALTER FUNCTION public.fixture_schedule_write(text,text,jsonb,boolean,boolean) OWNER TO wf_revision_writer;
+          GRANT EXECUTE ON FUNCTION public.fixture_schedule_write(text,text,jsonb,boolean,boolean) TO authenticated;
+        """)
+        before=snapshot("fence")
+        try:
+            with auth_request(db):
+                invalid=[(key(office),{},False,True),(key(office),{"done":True},False,True),
+                    (key(office),{"done":False,"u":1},False,True),(key(special),{"done":False},False,True),
+                    (key(special_unicode),{"done":False},False,True),
+                    (key(archived),{"done":False},False,True),(key(date="2026-02-30"),{"done":False},False,True),
+                    (key("app:orphan"),{"done":False},False,True),(key(),{**legacy,"done":True,"extra":"forged"},False,False),
+                    (key(),{"done":False},True,False),(key(),legacy,False,False),(key(),{**legacy,"done":"yes"},False,False)]
+                for item,payload,removed,insert in invalid:
+                    try:
+                        with db.transaction(): db.execute("select public.fixture_schedule_write(%s,%s,%s::jsonb,%s,%s)",
+                            (prefix+"fence",item,json.dumps(payload),removed,insert))
+                    except InsufficientPrivilege as exc:
+                        assert "Only exact Calendar occurrence changes are admitted" in str(exc),str(exc)
+                    else: raise AssertionError("Invalid Calendar write passed the row fence")
+        finally:
+            admin.execute("drop function public.fixture_schedule_write(text,text,jsonb,boolean,boolean)")
+        assert snapshot("fence")==before
+        # Fail the board revision AFTER confirming the occurrence write is
+        # visible. Rows, history and receipts must all roll back together.
+        admin.execute("""
+          CREATE FUNCTION public.fixture_skip_calendar_revision() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+          DECLARE value jsonb;
+          BEGIN
+            IF NEW.board_id IN ('mixed-calendar-rollback-insert','mixed-calendar-rollback-update') THEN
+              SELECT e.payload INTO value FROM public.weekly_focus_entries e WHERE e.user_id=NEW.user_id AND e.board_id=NEW.board_id AND e.item_key='sched:2028-02-29:app:one';
+              IF value IS NULL OR value->'done' IS DISTINCT FROM to_jsonb(NEW.board_id='mixed-calendar-rollback-update') THEN
+                RAISE EXCEPTION 'Fixture board revision preceded occurrence write';
+              END IF;
+              RETURN NULL;
+            END IF; RETURN NEW;
+          END $$;
+          CREATE TRIGGER fixture_skip_calendar_revision BEFORE UPDATE ON wf_revision_private.inventory
+            FOR EACH ROW EXECUTE FUNCTION public.fixture_skip_calendar_revision();
+        """)
+        try:
+            for n,name in enumerate(("rollback-insert","rollback-update"),8300):
+                before=snapshot(name)
+                intent=command() if name.endswith("insert") else command("set_schedule_done",row_base=1,on=True)
+                with auth_request(db):
+                    try:
+                        with db.transaction(): request(db,name,n,1,intent)
+                    except RaiseException as exc:
+                        assert "Ancillary revision not confirmed" in str(exc),str(exc)
+                    else: raise AssertionError("Failed Calendar revision did not roll back")
+                assert snapshot(name)==before
+        finally:
+            admin.execute("drop trigger fixture_skip_calendar_revision on wf_revision_private.inventory")
+            admin.execute("drop function public.fixture_skip_calendar_revision()")
+        with auth_request(db):
+            assert request(db,"rollback-insert",8300,1,command())==("applied",2)
+            assert request(db,"rollback-insert",8300,1,command())==("replayed",2)
+        with connect("authenticator") as competitor, ThreadPoolExecutor(max_workers=1) as pool:
+            def compete(n,base,intent):
+                with auth_request(competitor): return request(competitor,"concurrent",n,base,intent)
+            def wait_blocked(pending):
+                limit=time.monotonic()+4
+                while db.info.backend_pid not in admin.execute("select pg_blocking_pids(%s)",(competitor.info.backend_pid,)).fetchone()[0]:
+                    if pending.done() or time.monotonic()>limit: raise AssertionError("Concurrent Calendar operation did not wait on the board lock")
+                    time.sleep(0.02)
+            with auth_request(db):
+                assert request(db,"concurrent",8400,1,command())==("applied",2)
+                pending=pool.submit(compete,8401,1,command())
+                wait_blocked(pending)
+            assert pending.result(timeout=5)==("conflict",2)
+            with auth_request(db):
+                assert row(db,"concurrent")[0]["revision"]==1 and row(db,"concurrent")[0]["payload"]=={"done":False}
+                assert request(db,"concurrent",8402,2,command("set_schedule_done",row_base=1,on=True))==("applied",3)
+                pending=pool.submit(compete,8403,2,command("remove_schedule",row_base=1))
+                wait_blocked(pending)
+            assert pending.result(timeout=5)==("conflict",3)
+            with auth_request(db):
+                current=row(db,"concurrent")[0]
+                assert current["revision"]==2 and not current["removed"] and current["payload"]=={"done":True}
+                assert request(db,"concurrent",8400,1,command())==("replayed",2)
+                assert row(db,"concurrent")[0]==current
+    print("PASS A2C Calendar scheduling: exact civil-day creation, complete/reopen, retained removal/re-add, original extensions and project data, scoped projection, invalid identity holds, real row fences, replay, concurrent conflicts and full rollback")
 
 
 def check_special_first_use(admin,connect):

@@ -21,6 +21,15 @@ FIRST_BATCH="mount-first-batch"
 FIRST_TRANSFER="mount-first-transfer"
 FIRST_HELD="mount-first-held"
 FIRST_BOARDS=(FIRST_EMPTY,FIRST_PASTE,FIRST_BATCH,FIRST_TRANSFER,FIRST_HELD)
+CALENDAR="mount-calendar"
+CALENDAR_ROW="mount-calendar-row-conflict"
+CALENDAR_BOARD="mount-calendar-board-conflict"
+CALENDAR_BOARDS=(CALENDAR,CALENDAR_ROW,CALENDAR_BOARD)
+CALENDAR_DAY="2028-02-29"
+CALENDAR_APP="app:inactive:with:colon"
+CALENDAR_STUDY="study:Japanese/Practice"
+CALENDAR_OFFICE="office:Supplier:review"
+CALENDAR_RETAINED="app:calendar-retained"
 ITEM="app:mount"
 PREVIOUS="11111111-aaaa-4111-8111-111111111111"
 
@@ -45,6 +54,8 @@ def check_mounted_revision(connect,browser):
         insert(admin,FIRST,MIXED,EPOCH,"Mixed project")
         for board in FIRST_BOARDS:
             insert(admin,FIRST,board,EPOCH,"First-use project")
+        for board in CALENDAR_BOARDS:
+            insert(admin,FIRST,board,EPOCH,"Calendar project")
         insert(admin,SECOND,BOARD,OTHER,"Owner B private project")
     calls=[]; pending=[]; acks=[]; defers=[]; held_scopes=set()
     ordinary_created=set(); ordinary_retired=set()
@@ -120,6 +131,37 @@ def check_mounted_revision(connect,browser):
     def first_projection(board):
         return dict(goals=[],groups=[],liveGroups=[],archiveReady=[],restoreReady=[],leads={},goalDetails=[],assignments=[],
             recordState={"held":0,"records":[]},recordCreate={"chat":True,"vault":True},specialState=first_special(board))
+    # Schedule reads/writes are synthetic here; the hosted fixture exercises
+    # their exact SQL, mapped inventory checks and independent row fence.
+    calendar_projects=[dict(id=CALENDAR_APP,name="Calendar inactive app",available=True),
+        dict(id=CALENDAR_STUDY,name="Calendar study",available=True),
+        dict(id=CALENDAR_OFFICE,name="Calendar office",available=True),
+        dict(id=CALENDAR_RETAINED,name="Calendar retained project",available=True),
+        dict(id="app:calendar-special",name="Calendar special project",available=False),
+        dict(id="app:calendar-archived",name="Calendar archived project",available=False),
+        dict(id="app:calendar-malformed",name="Calendar malformed project",available=True)]
+    calendar_rows={board:{
+        "sched:"+CALENDAR_DAY+":"+CALENDAR_RETAINED:{"revision":3,"removed":False,
+            "payload":{"custom":{"keep":[1,"two"]},"u":19}},
+        "sched:"+CALENDAR_DAY+":app:calendar-special":{"revision":2,"removed":False,"payload":{"done":False,"keep":"special"}},
+        "sched:"+CALENDAR_DAY+":app:calendar-archived":{"revision":4,"removed":False,"payload":{"done":True,"keep":"archived"}},
+        "sched:"+CALENDAR_DAY+":app:calendar-malformed":{"revision":2,"removed":False,"payload":{"done":"ambiguous","keep":"malformed"}}
+    } for board in CALENDAR_BOARDS}
+    calendar_receipts={board:{} for board in CALENDAR_BOARDS}
+    calendar_external={board:0 for board in CALENDAR_BOARDS}
+    calendar_drop_before=set();calendar_drop_after=set();calendar_races=set()
+    def calendar_state(board,day,item):
+        row=calendar_rows[board].get("sched:"+day+":"+item)
+        if row is None:return dict(revision=0,removed=False,done=False)
+        payload=row["payload"]
+        if not isinstance(payload,dict) or "done" in payload and not isinstance(payload["done"],bool):return None
+        return dict(revision=row["revision"],removed=row["removed"],done=payload.get("done",False))
+    def calendar_projection(board,day):
+        return dict(day=day,projects=[dict(project,state=calendar_state(board,day,project["id"])) for project in calendar_projects])
+    def calendar_ancillary():
+        return dict(goals=[],groups=[],liveGroups=[],archiveReady=[],restoreReady=[],leads={},goalDetails=[],assignments=[],
+            recordState={"held":0,"records":[]},recordCreate={"chat":True,"vault":True},
+            specialState={"timeline":{"revision":0,"items":[]},"inbox":{"revision":0,"items":[]}})
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
         "row":{"board_id":BOARD,"item_key":ITEM,"payload":{"notes":"Original offline draft"}}}})
     prior=json.dumps({"snapshots":[],"operations":[{"id":"older","item":ITEM,"status":"pending","intent":{"field":"done","value":True}}]})
@@ -256,16 +298,70 @@ def check_mounted_revision(connect,browser):
                                              mode="held" if (owner,board) in held_scopes or (owner,board) in ordinary_retired else "legacy")],"error":None}
                     rows=db.execute("select * from wf_activation.read_mount(%s)",(board,)).fetchall()
                     return {"data":[dict(owner_id=str(o),board_id=b,epoch=str(e),protocol=p,
-                                         mode="held" if (str(o),b) in held_scopes else "mixed" if b==MIXED or b in FIRST_BOARDS else "revision") for o,b,e,p in rows],"error":None}
+                                         mode="held" if (str(o),b) in held_scopes else "mixed" if b==MIXED or b in FIRST_BOARDS or b in CALENDAR_BOARDS else "revision") for o,b,e,p in rows],"error":None}
                 if name=="read_mount":
                     raise AssertionError("Mount must use explicit scope disposition")
                 if name=="read_mixed":
                     # This browser fixture uses the isolated activation writer;
                     # hosted_candidate.py exercises the actual mixed SQL projection.
-                    assert owner==FIRST and (board==MIXED or board in FIRST_BOARDS) and (owner,board) not in held_scopes
+                    assert owner==FIRST and (board==MIXED or board in FIRST_BOARDS or board in CALENDAR_BOARDS) and (owner,board) not in held_scopes
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
+                if board in CALENDAR_BOARDS and name in ("read_ancillary","read_schedule","change_ancillary"):
+                    assert owner==FIRST and (owner,board) not in held_scopes
+                    e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
+                    receipts=calendar_receipts[board]
+                    current=v+len(receipts)+calendar_external[board]
+                    if name in ("read_ancillary","read_schedule"):
+                        if name=="read_schedule":
+                            from datetime import date
+                            assert set(args)=={"p_board","p_day"} and date.fromisoformat(args["p_day"]).isoformat()==args["p_day"]
+                        payload=calendar_ancillary() if name=="read_ancillary" else calendar_projection(board,args["p_day"])
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=payload)],"error":None}
+                    assert args["p_epoch"]==str(e)
+                    op=args["p_operation"];c=args["p_change"]
+                    if op in receipts:
+                        retained=receipts[op]
+                        assert retained["request"]==args
+                        return {"data":[dict(status="replayed",version=retained["version"])],"error":None}
+                    assert c["kind"] in ("create_schedule","set_schedule_done","remove_schedule")
+                    assert set(c)==({"kind","id","day","base","on"} if c["kind"]=="set_schedule_done" else {"kind","id","day","base"})
+                    key="sched:"+c["day"]+":"+c["id"]
+                    if board in calendar_races:
+                        calendar_races.remove(board)
+                        if board==CALENDAR_BOARD:calendar_external[board]+=1;current+=1
+                        else:
+                            calendar_rows[board][key]["revision"]+=1
+                            calendar_rows[board][key]["payload"]["concurrent"]="retain concurrent value"
+                    if args["p_base"]!=current:return {"data":[dict(status="conflict",version=current)],"error":None}
+                    dropped=(board,c["kind"])
+                    if dropped in calendar_drop_before:
+                        calendar_drop_before.remove(dropped)
+                        return {"data":None,"error":{"message":"Synthetic schedule request not committed"}}
+                    project=next((p for p in calendar_projects if p["id"]==c["id"]),None)
+                    state=calendar_state(board,c["day"],c["id"])
+                    if not project or not project["available"] or state is None or state["revision"]!=c["base"]:
+                        return {"data":[dict(status="blocked",version=current)],"error":None}
+                    old=calendar_rows[board].get(key)
+                    if c["kind"]=="create_schedule":
+                        if old is not None and not old["removed"]:return {"data":[dict(status="blocked",version=current)],"error":None}
+                        changed=json.loads(json.dumps(old)) if old is not None else dict(revision=0,removed=False,payload={})
+                        changed["removed"]=False;changed["payload"]["done"]=False
+                    else:
+                        if old is None or old["removed"] or c["kind"]=="set_schedule_done" and state["done"]==c["on"]:
+                            return {"data":[dict(status="blocked",version=current)],"error":None}
+                        changed=json.loads(json.dumps(old))
+                        if c["kind"]=="remove_schedule":changed["removed"]=True
+                        else:changed["payload"]["done"]=c["on"]
+                    changed["revision"]+=1
+                    calendar_rows[board][key]=changed
+                    receipts[op]={"request":json.loads(json.dumps(args)),"version":current+1,
+                        "retained":json.loads(json.dumps(old)) if old is not None else None}
+                    if dropped in calendar_drop_after:
+                        calendar_drop_after.remove(dropped)
+                        return {"data":None,"error":{"message":"Synthetic schedule acknowledgment lost"}}
+                    return {"data":[dict(status="applied",version=current+1)],"error":None}
                 if board in FIRST_BOARDS and name in ("read_ancillary","read_special_details","change_ancillary"):
                     assert owner==FIRST and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
@@ -2177,6 +2273,217 @@ def check_mounted_revision(connect,browser):
             print("PASS first-use mounted Timeline/Inbox: no unsolicited rows, cancelled creation/transfer, exact populated shapes, atomic transfer, old-null projection refinement, unchanged pending draft, offline/reload receipt recovery, removed/malformed rows held")
         finally:
             first_device.close()
+        calendar_device,calendar_page=device()
+        try:
+            status(calendar_page,"Synced · board revision 10")
+            originals={board:saved(board=board) for board in CALENDAR_BOARDS}
+            def calendar_key(board):
+                return "wf_revision_outbox_v2:"+json.dumps([FIRST,board,str(EPOCH)],separators=(",",":"))
+            def schedule_calls(board):
+                return [c for c in calls if c[1]=="change_ancillary" and c[2]["p_board"]==board]
+            def schedule_queue(board):
+                return json.loads(read_key(calendar_page,calendar_key(board)))["operations"]
+            panel=calendar_page.locator("#mixed-calendar")
+            def load_calendar(day=CALENDAR_DAY):
+                panel.get_by_label("Calendar date",exact=True).fill(day)
+                click(calendar_page,"Load calendar schedule")
+                status(calendar_page,"Mixed checklist ready · other records retained")
+                expect(panel.get_by_label("Calendar date",exact=True)).to_have_value(day)
+            def schedule_project(item):
+                panel.get_by_label("Project to schedule",exact=True).select_option(item)
+                click(calendar_page,"Schedule project")
+            select_board(calendar_page,CALENDAR)
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            initial=json.loads(json.dumps(calendar_rows[CALENDAR]))
+            assert not any(c[1]=="read_schedule" for c in calls)
+            assert schedule_calls(CALENDAR)==[]
+            load_calendar()
+            assert calendar_rows[CALENDAR]==initial and schedule_calls(CALENDAR)==[]
+            options=panel.get_by_label("Project to schedule",exact=True).locator("option").evaluate_all("xs=>xs.map(x=>x.value)")
+            assert all(x in options for x in (CALENDAR_APP,CALENDAR_STUDY,CALENDAR_OFFICE))
+            assert all(x not in options for x in (CALENDAR_RETAINED,"app:calendar-special","app:calendar-archived","app:calendar-malformed","app:cost-requests"))
+            for name in ("Calendar special project","Calendar archived project","Calendar malformed project"):
+                for action in ("Complete scheduled project: ","Reopen scheduled project: ","Remove scheduled project: ","Schedule again: "):
+                    controls=panel.get_by_role("button",name=action+name,exact=True)
+                    for i in range(controls.count()):expect(controls.nth(i)).to_be_disabled()
+            assert "Calendar retained project" not in calendar_page.evaluate("JSON.stringify(localStorage)")
+
+            # A calendar read is bound to the exact day selected when it
+            # started. Changing the local view must discard its late reply.
+            calendar_page.evaluate("""() => {
+              window.fixtureCalendarOriginal=window.fixtureMountRpc;
+              window.fixtureCalendarHeld=null;
+              document.documentElement.removeAttribute('data-fixture-calendar-held');
+              window.fixtureMountRpc=(name,args,auth)=>{
+                const reply=window.fixtureCalendarOriginal(name,args,auth);
+                if(name==='wf_rev_read_schedule'&&args.p_board==='mount-calendar'&&args.p_day==='2029-01-01')
+                  return Promise.resolve(reply).then(value=>new Promise(resolve=>{
+                    window.fixtureCalendarHeld=()=>resolve(value);
+                    document.documentElement.setAttribute('data-fixture-calendar-held','ready');
+                  }));
+                return reply;
+              };
+            }""")
+            panel.get_by_label("Calendar date",exact=True).fill("2029-01-01")
+            click(calendar_page,"Load calendar schedule")
+            # Locator polling observes fixture readiness without compiling
+            # a function in the page, preserving the production CSP.
+            expect(calendar_page.locator("html")).to_have_attribute("data-fixture-calendar-held","ready",timeout=5000)
+            expect(panel.get_by_label("Calendar date",exact=True)).to_be_enabled()
+            panel.get_by_label("Calendar date",exact=True).fill("2029-01-02")
+            calendar_page.evaluate("fixtureCalendarHeld()")
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            expect(panel.get_by_label("Calendar date",exact=True)).to_have_value("2029-01-02")
+            expect(panel.get_by_label("Project to schedule",exact=True)).to_have_count(0)
+            assert schedule_calls(CALENDAR)==[] and calendar_rows[CALENDAR]==initial
+            calendar_page.evaluate("window.fixtureMountRpc=window.fixtureCalendarOriginal; document.documentElement.removeAttribute('data-fixture-calendar-held')")
+
+            # Exact civil day and full colon-containing identity survive a
+            # committed reply loss and a fresh mount, without a second row.
+            load_calendar()
+            calendar_drop_after.add((CALENDAR,"create_schedule"))
+            schedule_project(CALENDAR_APP)
+            expect(calendar_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            first_request=schedule_calls(CALENDAR)[-1]
+            assert first_request[2]["p_change"]==dict(kind="create_schedule",id=CALENDAR_APP,day=CALENDAR_DAY,base=0)
+            original_operation=schedule_queue(CALENDAR)[0]
+            assert original_operation["id"]==first_request[2]["p_operation"] and original_operation["base"]==1
+            assert original_operation["intent"]==dict(field="ancillary",change=first_request[2]["p_change"])
+            app_key="sched:"+CALENDAR_DAY+":"+CALENDAR_APP
+            assert calendar_rows[CALENDAR][app_key]==dict(revision=1,removed=False,payload={"done":False})
+            calendar_page.reload()
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            assert schedule_calls(CALENDAR)[-1]==first_request and len(calendar_receipts[CALENDAR])==1
+            assert calendar_rows[CALENDAR][app_key]==dict(revision=1,removed=False,payload={"done":False})
+            assert schedule_queue(CALENDAR)==[]
+            load_calendar()
+            assert CALENDAR_APP not in panel.get_by_label("Project to schedule",exact=True).locator("option").evaluate_all("xs=>xs.map(x=>x.value)")
+            click(calendar_page,"Complete scheduled project: Calendar inactive app")
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            assert calendar_rows[CALENDAR][app_key]==dict(revision=2,removed=False,payload={"done":True})
+            load_calendar()
+            click(calendar_page,"Reopen scheduled project: Calendar inactive app")
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            assert calendar_rows[CALENDAR][app_key]==dict(revision=3,removed=False,payload={"done":False})
+            for item in (CALENDAR_STUDY,CALENDAR_OFFICE):
+                load_calendar()
+                schedule_project(item)
+                status(calendar_page,"Mixed checklist ready · other records retained")
+                assert schedule_calls(CALENDAR)[-1][2]["p_change"]==dict(kind="create_schedule",id=item,day=CALENDAR_DAY,base=0)
+                assert calendar_rows[CALENDAR]["sched:"+CALENDAR_DAY+":"+item]==dict(revision=1,removed=False,payload={"done":False})
+
+            # Legacy missing done means false. Complete/remove/re-add change
+            # only owned state, retaining every custom value and old clock.
+            retained_key="sched:"+CALENDAR_DAY+":"+CALENDAR_RETAINED
+            retained_original=json.loads(json.dumps(calendar_rows[CALENDAR][retained_key]))
+            load_calendar()
+            click(calendar_page,"Complete scheduled project: Calendar retained project")
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            completed=json.loads(json.dumps(calendar_rows[CALENDAR][retained_key]))
+            assert completed==dict(revision=4,removed=False,payload={**retained_original["payload"],"done":True})
+            load_calendar()
+            before=len(schedule_calls(CALENDAR))
+            calendar_page.once("dialog",lambda d:d.dismiss())
+            click(calendar_page,"Remove scheduled project: Calendar retained project")
+            assert len(schedule_calls(CALENDAR))==before and calendar_rows[CALENDAR][retained_key]==completed
+            calendar_drop_after.add((CALENDAR,"remove_schedule"))
+            calendar_page.once("dialog",lambda d:d.accept())
+            click(calendar_page,"Remove scheduled project: Calendar retained project")
+            expect(calendar_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            remove_request=schedule_calls(CALENDAR)[-1]
+            assert remove_request[2]["p_change"]==dict(kind="remove_schedule",id=CALENDAR_RETAINED,day=CALENDAR_DAY,base=4)
+            removed=json.loads(json.dumps(calendar_rows[CALENDAR][retained_key]))
+            assert removed==dict(revision=5,removed=True,payload=completed["payload"])
+            assert calendar_receipts[CALENDAR][remove_request[2]["p_operation"]]["retained"]==completed
+            raw_pending=read_key(calendar_page,calendar_key(CALENDAR))
+            calendar_device.set_offline(True)
+            expect(calendar_page.locator("#revision-mount-status")).to_contain_text("Offline")
+            expect(panel.get_by_label("Calendar date",exact=True)).to_be_disabled()
+            expect(panel.get_by_label("Project to schedule",exact=True)).to_have_count(0)
+            expect(panel.get_by_role("button",name="Schedule again: Calendar retained project",exact=True)).to_have_count(0)
+            assert read_key(calendar_page,calendar_key(CALENDAR))==raw_pending
+            calendar_device.set_offline(False)
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            assert schedule_calls(CALENDAR)[-1]==remove_request and calendar_rows[CALENDAR][retained_key]==removed
+            assert schedule_queue(CALENDAR)==[]
+            load_calendar()
+            before=len(schedule_calls(CALENDAR))
+            calendar_page.once("dialog",lambda d:d.dismiss())
+            click(calendar_page,"Schedule again: Calendar retained project")
+            assert len(schedule_calls(CALENDAR))==before and calendar_rows[CALENDAR][retained_key]==removed
+            calendar_drop_after.add((CALENDAR,"create_schedule"))
+            calendar_page.once("dialog",lambda d:d.accept())
+            click(calendar_page,"Schedule again: Calendar retained project")
+            expect(calendar_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            restore_request=schedule_calls(CALENDAR)[-1]
+            assert restore_request[2]["p_change"]==dict(kind="create_schedule",id=CALENDAR_RETAINED,day=CALENDAR_DAY,base=5)
+            restored=dict(revision=6,removed=False,payload={**retained_original["payload"],"done":False})
+            assert calendar_rows[CALENDAR][retained_key]==restored
+            click(calendar_page,"Sync checklists")
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            assert schedule_calls(CALENDAR)[-1]==restore_request and calendar_rows[CALENDAR][retained_key]==restored
+            assert calendar_receipts[CALENDAR][restore_request[2]["p_operation"]]["retained"]==removed
+            assert schedule_queue(CALENDAR)==[]
+            before_other_day=json.loads(json.dumps(calendar_rows[CALENDAR]))
+            load_calendar("2028-03-01")
+            schedule_project(CALENDAR_APP)
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            assert schedule_calls(CALENDAR)[-1][2]["p_change"]["day"]=="2028-03-01"
+            assert calendar_rows[CALENDAR]["sched:2028-03-01:"+CALENDAR_APP]==dict(revision=1,removed=False,payload={"done":False})
+            assert all(calendar_rows[CALENDAR][key]==row for key,row in before_other_day.items())
+            assert "Calendar retained project" not in calendar_page.evaluate("JSON.stringify(localStorage)")
+            assert CALENDAR_DAY not in calendar_page.evaluate("JSON.stringify(localStorage)")
+
+            # A race after the displayed observation cannot silently rebind
+            # either the row base or the shared board base of a typed intent.
+            for board,reason in ((CALENDAR_ROW,"blocked"),(CALENDAR_BOARD,"conflict")):
+                select_board(calendar_page,board)
+                status(calendar_page,"Mixed checklist ready · other records retained")
+                load_calendar()
+                calendar_races.add(board)
+                if board==CALENDAR_ROW:
+                    click(calendar_page,"Complete scheduled project: Calendar retained project")
+                    expected=dict(kind="set_schedule_done",id=CALENDAR_RETAINED,day=CALENDAR_DAY,base=3,on=True)
+                else:
+                    schedule_project(CALENDAR_APP)
+                    expected=dict(kind="create_schedule",id=CALENDAR_APP,day=CALENDAR_DAY,base=0)
+                expect(calendar_page.locator("#revision-mount-status")).to_contain_text("Review needed")
+                rejected=schedule_calls(board)[-1]
+                queued=schedule_queue(board)[0]
+                assert rejected[2]["p_change"]==expected and rejected[2]["p_base"]==1
+                assert queued["id"]==rejected[2]["p_operation"] and queued["base"]==1
+                assert queued["status"]=="review" and queued["reason"]==reason
+                assert queued["intent"]==dict(field="ancillary",change=expected)
+                assert calendar_receipts[board]=={}
+                if board==CALENDAR_ROW:
+                    assert calendar_rows[board][retained_key]["revision"]==4
+                    assert calendar_rows[board][retained_key]["payload"]=={**retained_original["payload"],"concurrent":"retain concurrent value"}
+                else:assert app_key not in calendar_rows[board]
+                calendar_page.reload()
+                expect(calendar_page.locator("#revision-mount-status")).to_contain_text("Review needed")
+                assert schedule_queue(board)[0]==queued and len(schedule_calls(board))==1
+                calendar_page.once("dialog",lambda d:d.accept())
+                click(calendar_page,"Keep saved task")
+                status(calendar_page,"Mixed checklist ready · other records retained")
+                assert schedule_queue(board)==[] and calendar_receipts[board]=={}
+
+            select_board(calendar_page,CALENDAR)
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            load_calendar()
+            expect(panel.get_by_role("button",name="Complete scheduled project: Calendar retained project",exact=True)).to_be_enabled()
+            before_scope=len(schedule_calls(CALENDAR))
+            select_board(calendar_page,FIRST_EMPTY)
+            status(calendar_page,"Mixed checklist ready · other records retained")
+            expect(panel.get_by_role("button",name="Complete scheduled project: Calendar retained project",exact=True)).to_have_count(0)
+            calendar_page.evaluate("fixtureAuth(null,'SIGNED_OUT')")
+            expect(calendar_page.locator("#revisionMountHost")).to_have_count(0)
+            assert len(schedule_calls(CALENDAR))==before_scope
+            for board in CALENDAR_BOARDS:
+                assert saved(board=board)==originals[board]
+                assert not [c for c in writes() if c[2].get("p_board")==board]
+            print("PASS mounted calendar scheduling: original day/project keys, inactive/app/study/office creation, complete/reopen, retained remove/re-add, held targets, cancelled actions, stale row/board review, late day reply discard, offline/reload receipt recovery and scope cleanup")
+        finally:
+            calendar_device.close()
         print("PASS actual mounted Auth: protected/ordinary scope routing, ordinary cold offline reload/expired-session draft retention, flat/nested/lifecycle/run and hub dispatch, offline conflict/reload, board switch, token/account retirement, held reconnect, disabled browser CC")
     finally:
         desktop.close();mobile.close()
