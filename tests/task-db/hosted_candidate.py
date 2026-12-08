@@ -1464,6 +1464,72 @@ def check_hosted_candidate(admin,connect,pwd):
             same_members(src_after,{k:address_saved(k) for k in source_records},None,list(source_records))
             print("PASS A2C shared folder lifecycle: atomic cross-record rename/remove, colour, source and Trash retention, exact receipts and no implicit merges")
 
+            # Finish the existing ancillary fixture without changing its
+            # earlier revision/receipt checkpoints.
+            base=ancillary()[3]
+            assert base==59
+            before_tl=saved_record("__timeline")
+            before_ib=saved_record("__inbox")
+            before_board=saved_record("__board")
+            other_rows=db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key not in ('__timeline','__inbox','__board') order by item_key").fetchall()
+            paste_ids=[str(UUID(int=5300)),str(UUID(int=5301))]
+            batch={"kind":"append_inbox_batch","id":paste_ids[0],"items":[
+                {"id":paste_ids[0],"text":"SYNTHETIC pasted first"},{"id":paste_ids[1],"text":"SYNTHETIC pasted second"}]}
+            invalid=[{**batch,"id":paste_ids[1]},{**batch,"items":[batch["items"][0]]},
+                {**batch,"items":[batch["items"][0],batch["items"][0]]},
+                {**batch,"items":[batch["items"][0],{"id":paste_ids[1],"text":""}]},
+                {**batch,"items":[batch["items"][0],{"id":paste_ids[1],"text":"Second","day":"2026-12-08"}]},
+                {"kind":"edit_timeline_text","id":"note-old","text":""},
+                {"kind":"delete_timeline","id":"note-old","force":True},
+                {"kind":"set_timeline_loc","id":"note-old","loc":"x"*121}]
+            for i,bad in enumerate(invalid):
+                assert rename_meta(5310+i,base,bad)==("refused",None),bad
+            assert rename_meta(5318,base-1,batch)==("conflict",base)
+            assert rename_meta(5319,base,batch,board="mixed-due")==("conflict",25)
+            assert rename_meta(5320,base,batch)==("applied",base+1)
+            assert rename_meta(5320,base,batch)==("replayed",base+1)
+            assert rename_meta(5321,base+1,batch)==("blocked",base+1)
+            rev,ib=saved_record("__inbox")
+            assert rev==before_ib[0]+1 and ib["items"]==before_ib[1]["items"]+[{"id":x["id"],"t":x["text"]} for x in batch["items"]]
+            assert ib["extension"]==before_ib[1]["extension"]
+            assert rename_meta(5322,base+1,{"kind":"edit_timeline_text","id":"note-old","text":"Revised note"})==("applied",base+2)
+            assert rename_meta(5323,base+2,{"kind":"set_timeline_loc","id":"note-old","loc":"Library"})==("applied",base+3)
+            rev,tl=saved_record("__timeline")
+            assert rev==before_tl[0]+2
+            assert tl["notes"][0]=={**before_tl[1]["notes"][0],"t":"Revised note","loc":"Library"}
+            assert tl["notes"][1:]==before_tl[1]["notes"][1:] and tl["extension"]==before_tl[1]["extension"]
+            assert rename_meta(5324,base+3,{"kind":"edit_inbox_text","id":paste_ids[0],"text":"Edited pasted item"})==("applied",base+4)
+            delete_note={"kind":"delete_timeline","id":"note-old"}
+            assert rename_meta(5325,base+4,delete_note)==("applied",base+5)
+            assert rename_meta(5325,base+4,delete_note)==("replayed",base+5)
+            assert saved_record("__timeline")[1]["notes"]==before_tl[1]["notes"][1:]
+            delete_item={"kind":"delete_inbox","id":paste_ids[0]}
+            assert rename_meta(5326,base+5,delete_item)==("applied",base+6)
+            assert rename_meta(5327,base+6,delete_item)==("blocked",base+6)
+            assert saved_record("__inbox")[1]["items"]==before_ib[1]["items"]+[{"id":paste_ids[1],"t":"SYNTHETIC pasted second"}]
+            assert "SYNTHETIC pasted second" not in json.dumps(ancillary()[4])
+            assert saved_record("__board")==before_board
+            old_links=before_board[1]["meta"]["goals"][0]["links"]
+            edit_link={"kind":"edit_goal_link","id":"go_first","link":link_id,"name":"Revised reference","url":"https://example.invalid/revised"}
+            assert rename_meta(5330,base+6,{**edit_link,"url":"javascript:alert(1)"})==("refused",None)
+            assert rename_meta(5331,base+6,{**edit_link,"url":old_links[0]["url"]})==("blocked",base+6)
+            if old_links[0].get("kind","web")!="web" or "cid" in old_links[0]:
+                assert rename_meta(5332,base+6,{**edit_link,"link":old_links[0]["id"]})==("blocked",base+6)
+            assert rename_meta(5333,base+6,edit_link)==("applied",base+7)
+            assert rename_meta(5333,base+6,edit_link)==("replayed",base+7)
+            changed_board=saved_record("__board")
+            new_links=changed_board[1]["meta"]["goals"][0]["links"]
+            assert new_links==[old_links[0],{**old_links[1],"t":"Revised reference","url":"https://example.invalid/revised"}]
+            detach={"kind":"remove_goal_link","id":"go_first","link":old_links[0]["id"]}
+            assert rename_meta(5334,base+7,detach)==("applied",base+8)
+            assert rename_meta(5334,base+7,detach)==("replayed",base+8)
+            expected=json.loads(json.dumps(before_board[1]))
+            expected["meta"]["goals"][0]["links"]=[new_links[1]]
+            assert saved_record("__board")==(before_board[0]+2,expected)
+            assert db.execute("select * from public.weekly_focus_entries where board_id='unsupported' and item_key not in ('__timeline','__inbox','__board') order by item_key").fetchall()==other_rows
+            print("PASS A2C ancillary: atomic Inbox paste, exact note edit/place/removal, goal edit and detach, replay and source preservation")
+
+
 
 
 
@@ -1537,7 +1603,13 @@ def check_hosted_candidate(admin,connect,pwd):
             denied(db,"delete from public.weekly_focus_inventory where user_id=%s and board_id=%s",(FIRST,BOARD))
     assert admin.execute("select count(*) from public.weekly_focus_history where user_id=%s and board_id=%s and item_key=%s",(FIRST,BOARD,ITEM)).fetchone()[0]>=1
     assert admin.execute("select pg_get_functiondef('public.wf_keep_history()'::regprocedure)").fetchone()==before[3]
-    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(122,)
+    assert admin.execute("select count(*) from wf_revision_private.receipts").fetchone()==(130,)
+    assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5325),)).fetchone()==(
+        {"key":"__timeline","record":{**before_tl[1]["notes"][0],"t":"Revised note","loc":"Library"},"position":0},)
+    assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5326),)).fetchone()==(
+        {"key":"__inbox","record":{"id":paste_ids[0],"t":"Edited pasted item"},"position":len(before_ib[1]["items"])},)
+    assert admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5334),)).fetchone()==(
+        {"goal":"go_first","position":0,"link":old_links[0]},)
     folder_receipt=admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=5231),)).fetchone()[0]
     assert folder_receipt["cfolders"]==meta_before["cfolders"] and folder_receipt["cfoldHue"]==meta_before["cfoldHue"]
     assert {x["id"] for x in folder_receipt["members"]}==set(affected)
