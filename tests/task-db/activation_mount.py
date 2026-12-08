@@ -2313,18 +2313,22 @@ def check_mounted_revision(connect,browser):
             calendar_page.evaluate("""() => {
               window.fixtureCalendarOriginal=window.fixtureMountRpc;
               window.fixtureCalendarHeld=null;
+              document.documentElement.removeAttribute('data-fixture-calendar-held');
               window.fixtureMountRpc=(name,args,auth)=>{
                 const reply=window.fixtureCalendarOriginal(name,args,auth);
                 if(name==='wf_rev_read_schedule'&&args.p_board==='mount-calendar'&&args.p_day==='2029-01-01')
                   return Promise.resolve(reply).then(value=>new Promise(resolve=>{
                     window.fixtureCalendarHeld=()=>resolve(value);
+                    document.documentElement.setAttribute('data-fixture-calendar-held','ready');
                   }));
                 return reply;
               };
             }""")
             panel.get_by_label("Calendar date",exact=True).fill("2029-01-01")
             click(calendar_page,"Load calendar schedule")
-            calendar_page.wait_for_function("typeof fixtureCalendarHeld==='function'")
+            # Locator polling observes fixture readiness without compiling
+            # a function in the page, preserving the production CSP.
+            expect(calendar_page.locator("html")).to_have_attribute("data-fixture-calendar-held","ready",timeout=5000)
             expect(panel.get_by_label("Calendar date",exact=True)).to_be_enabled()
             panel.get_by_label("Calendar date",exact=True).fill("2029-01-02")
             calendar_page.evaluate("fixtureCalendarHeld()")
@@ -2332,7 +2336,7 @@ def check_mounted_revision(connect,browser):
             expect(panel.get_by_label("Calendar date",exact=True)).to_have_value("2029-01-02")
             expect(panel.get_by_label("Project to schedule",exact=True)).to_have_count(0)
             assert schedule_calls(CALENDAR)==[] and calendar_rows[CALENDAR]==initial
-            calendar_page.evaluate("window.fixtureMountRpc=window.fixtureCalendarOriginal")
+            calendar_page.evaluate("window.fixtureMountRpc=window.fixtureCalendarOriginal; document.documentElement.removeAttribute('data-fixture-calendar-held')")
 
             # Exact civil day and full colon-containing identity survive a
             # committed reply loss and a fresh mount, without a second row.
