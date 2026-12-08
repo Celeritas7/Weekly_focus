@@ -11,11 +11,12 @@ Base: merged PR #146, 152ef5e45800aff498c290a8c987cb71a928047a (all mandatory ch
 
 ## Pending phases
 1. Tapal #143, shared folder #144, Timeline/Inbox/goal links #145 and board definitions #146 — merged.
-2. Routine/place state — current candidate, CI and review pending.
-3. Remaining ancillary ordering and integrations: schedule/target/flow, Wishlist/Cost ownership, source-chat attachments, missing reserved rows, held deletion/rename and historical compatibility.
-4. Offline mixed-board editing.
-5. Code sharing and Command Centre.
-6. Recovery and enrollment retirement.
-7. Final consolidated hosted qualification and owner-approved A2D physical-device acceptance.
+2. Routine/place state — merged #147 at `07f7bf5afb2b7fd835459d0793181f5c7b08ef19`.
+3. Saved Chat references on goals — next candidate; see [scope and updated pending phases](a2c-goal-chat-attachments.md).
+4. Remaining ancillary ordering and integrations: schedule/target/flow, Wishlist/Cost ownership, missing reserved rows, held deletion/rename and historical compatibility.
+5. Offline mixed-board editing.
+6. Code sharing and Command Centre.
+7. Recovery and enrollment retirement.
+8. Final consolidated hosted qualification and owner-approved A2D physical-device acceptance.
 
 A1 Roadmap synchronization remains independent. The final controlled installation/activation and privacy/recovery qualification gates remain separate. No PC task.

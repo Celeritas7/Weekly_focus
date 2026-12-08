@@ -326,8 +326,8 @@ export function mixedDispatchEligible(row,base,intent,engine){
 // Narrow name-only metadata commands use the same single-operation queue,
 // but the shared board revision rather than any individual checklist base.
 const ANCILLARY="__ancillary";
-// Only plain HTTP(S) links are created here. Attached chat/Code records
-// and the original link's other fields are never rewritten.
+// Plain HTTP(S) links and references to existing saved Chats. Source Chat
+// fields are derived by the server; the source record is never rewritten.
 const safeGoalUrl=url=>typeof url==="string"&&url.length<=2048&&
   /^https?:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?(?:[/?#][^\s\u0000-\u001f\u007f-\u009f]*)?$/.test(url)&&!url.includes("\\");
 const recordKey=id=>typeof id==="string"&&Array.from(id).length<=256&&/^(__v|__c):[^\u0000-\u001f\u007f-\u009f]+$/.test(id);
@@ -489,7 +489,7 @@ const specialTextOk=v=>typeof v==="string"&&v===v.trim()&&Array.from(v).length>0
   !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(v);
 const specialLocOk=v=>typeof v==="string"&&v===v.trim()&&Array.from(v).length<=120&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
 const linkTitleOk=v=>typeof v==="string"&&v===v.trim()&&Array.from(v).length>0&&Array.from(v).length<=120&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
-const goalLinkKinds=["add_goal_link","set_link_off","edit_goal_link","remove_goal_link"];
+const goalLinkKinds=["add_goal_link","attach_goal_chat","set_link_off","edit_goal_link","remove_goal_link"];
 const extraKinds=["create_board_extra","edit_board_extra","remove_board_link","append_routine_link","edit_routine_link","remove_routine_link","append_place_item","edit_place_item"];
 const extraSections=["links","routines","places"];
 const extraString=(v,n,empty=false)=>typeof v==="string"&&v===v.trim()&&(empty||v.length>0)&&Array.from(v).length<=n&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
@@ -642,6 +642,9 @@ export function validAncillaryChange(change){
     typeof change.link==="string"&&change.link.startsWith("gl_")&&uuid(change.link.slice(3))&&safeGoalUrl(change.url)&&
     typeof change.name==="string"&&change.name===change.name.trim()&&change.name.length>0&&
     Array.from(change.name).length<=120&&!/[\u0000-\u001f\u007f-\u009f]/.test(change.name);
+  if(change.kind==="attach_goal_chat")return keys==="id,kind,link,source,sourceRevision"&&
+    typeof change.link==="string"&&change.link.startsWith("gl_")&&uuid(change.link.slice(3))&&
+    recordKey(change.source)&&change.source.startsWith("__c:")&&version(change.sourceRevision)&&change.sourceRevision>0;
   if(change.kind==="edit_goal_link")return keys==="id,kind,link,name,url"&&specialId(change.link)&&linkTitleOk(change.name)&&safeGoalUrl(change.url);
   if(change.kind==="remove_goal_link")return keys==="id,kind,link"&&specialId(change.link);
   if(change.kind==="set_link_off")return keys==="id,kind,link,off"&&text(change.link)&&typeof change.off==="boolean";
@@ -853,6 +856,12 @@ export function eligibleAncillaryChange(row,change){
     const list=p?.goalDetails?.find(g=>g.id===change.id)?.links;
     if(!Array.isArray(list))return false;
     if(change.kind==="add_goal_link")return !list.some(l=>l.id===change.link||l.url===change.url);
+    if(change.kind==="attach_goal_chat"){
+      // Source contents and duplicate source/URL checks remain server-side.
+      // Durable intent contains only the selected identity and its revision.
+      return p?.recordCreate?.chat===true&&validRecordState(p.recordState)&&!list.some(l=>l.id===change.link)&&
+        p.recordState.records.some(r=>r.id===change.source&&!r.trashed&&r.revision===change.sourceRevision);
+    }
     const link=list.find(l=>l.id===change.link);
     if(!link)return false;
     if(change.kind==="remove_goal_link")return true;
@@ -880,7 +889,7 @@ export function eligibleAncillaryChange(row,change){
 export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
     throw Error("Verified mixed-board scope required");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,boardActivity=null,operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,boardActivity=null,goalChatPicker=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -919,6 +928,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(specialDetails&&specialDetails.revision!==observed.revision)specialDetails=null;
     if(boardExtras&&boardExtras.revision!==observed.revision)boardExtras=null;
     if(boardActivity&&boardActivity.revision!==observed.revision)boardActivity=null;
+    if(goalChatPicker&&goalChatPicker.revision!==observed.revision)goalChatPicker=null;
     ancillary=observed;return observed;
   }
   const isAncillaryOp=o=>object(o)&&!o.batch&&o.item===ANCILLARY&&uuid(o.id)&&
@@ -1008,7 +1018,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;goalChatPicker=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
@@ -1208,6 +1218,22 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       guard();recordLabels={revision:ancillary.revision,labels};
     });
   }
+  function revealGoalChats(goal){
+    if(!ready()||!ancillary)return;
+    const base=ancillary.revision;
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary||ancillary.revision!==base||
+         !ancillary.payload.recordCreate.chat||!Array.isArray(ancillary.payload.goalDetails.find(g=>g.id===goal)?.links))
+        throw Error("Saved Chats changed; refresh before attaching");
+      await admitMixed();
+      const labels=validateRecordLabels(await scopedRead(scope,"read_record_labels",{p_board:board}),scope,ancillary);
+      guard();
+      // Retain only display labels of active Chats, in memory. Neither the
+      // picker nor the submitted intent copies source notes or private fields.
+      goalChatPicker={goal,revision:ancillary.revision,labels:new Map(ancillary.payload.recordState.records
+        .filter(r=>r.id.startsWith("__c:")&&!r.trashed).map(r=>[r.id,labels.get(r.id)]))};
+    });
+  }
   function revealRecordLayout(){
     if(!ready())return;
     run(async()=>{
@@ -1251,7 +1277,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(privateCreateSlots.includes(slot)&&(!observed.payload.recordCreate.vault||
       observed.payload.recordState.records.some(r=>r.id===id)))return;
     const operation=crypto.randomUUID();
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;goalChatPicker=null;paint();
     status.textContent="Submitting private replacement online…";
     let failed=false;
     try{
@@ -1515,7 +1541,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
     list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();extraPanel.replaceChildren();activityPanel.replaceChildren();
-    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;}
+    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;goalChatPicker=null;}
     if(ancillary){paintBoardExtras();paintBoardActivity();}
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Timeline and Inbox";specialPanel.append(heading);
@@ -1864,6 +1890,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
           }else{
             const details=document.createElement("details"),summary=document.createElement("summary");
             summary.textContent="Links and lead for "+record.name;details.append(summary);
+            if(goalChatPicker?.goal===record.id&&goalChatPicker.revision===row.revision)details.open=true;
             const lead=row.payload.leads&&Object.hasOwn(row.payload.leads,record.id)?row.payload.leads[record.id]:null;
             const leadLabel=document.createElement("p");
             leadLabel.textContent=row.payload.leads===null?"Lead metadata needs review":
@@ -1894,6 +1921,35 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
                 if(!eligibleAncillaryChange(row,change)){alert("Enter a unique HTTP(S) URL and a title of at most 120 characters.");return;}
                 submitAncillary(row,change);
               });
+              const chats=row.payload.recordState.records.filter(r=>r.id.startsWith("__c:")&&!r.trashed);
+              taskControl(details,"Attach saved Chat: "+record.name,
+                ready()&&row.payload.recordCreate.chat&&chats.length>0,()=>revealGoalChats(record.id));
+              if(goalChatPicker?.goal===record.id&&goalChatPicker.revision===row.revision){
+                const picker=goalChatPicker,panel=document.createElement("section"),label=document.createElement("label"),select=document.createElement("select");
+                label.textContent="Saved Chat ";select.setAttribute("aria-label","Saved Chat for "+record.name);
+                const empty=document.createElement("option");empty.value="";empty.textContent="Choose a saved Chat";select.append(empty);
+                for(const source of chats){
+                  if(!picker.labels.has(source.id))continue;
+                  const option=document.createElement("option");option.value=source.id;option.textContent=picker.labels.get(source.id);select.append(option);
+                }
+                label.append(select);panel.append(label);
+                const command=()=>{
+                  const source=chats.find(r=>r.id===select.value);
+                  return source?{kind:"attach_goal_chat",id:record.id,link:"gl_"+crypto.randomUUID(),source:source.id,sourceRevision:source.revision}:null;
+                };
+                const attach=taskControl(panel,"Attach selected Chat: "+record.name,false,()=>{
+                  if(!ready()||goalChatPicker!==picker||ancillary.revision!==row.revision)return;
+                  const change=command();
+                  if(!change||!eligibleAncillaryChange(row,change))return;
+                  if(confirm("Attach saved Chat “"+picker.labels.get(change.source)+"” to “"+record.name+"”? Its saved content stays unchanged."))
+                    submitAncillary(row,change);
+                });
+                select.addEventListener("change",()=>{
+                  const change=command();attach.disabled=!ready()||!change||!eligibleAncillaryChange(row,change);
+                });
+                taskControl(panel,"Cancel Chat attachment: "+record.name,ready(),()=>{goalChatPicker=null;paint();});
+                details.append(panel);
+              }
               for(const link of links){
                 const line=document.createElement("div"),caption=document.createElement("span");
                 caption.textContent=link.title+" · "+link.kind+(link.off?" · inactive":"");line.append(caption);
@@ -2072,11 +2128,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;goalChatPicker=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;goalChatPicker=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,

@@ -83,6 +83,10 @@ def check_mounted_revision(connect,browser):
     folder_hues={"synthetic existing folder":"45"}
     ancillary_receipts={}
     ancillary_drop_reply=set()
+    # The real source payload and cid stay server-side. The ancillary
+    # projection exposes only the existing linked flag and safe link fields.
+    goal_chat_sources={}
+    chat_source_private={"__c:star":{"note":"SYNTHETIC_CHAT_ATTACHMENT_NOTE","custom":{"preserve":True}}}
     original=json.dumps({"entry:"+ITEM:{"table":"weekly_focus_entries",
         "row":{"board_id":BOARD,"item_key":ITEM,"payload":{"notes":"Original offline draft"}}}})
     prior=json.dumps({"snapshots":[],"operations":[{"id":"older","item":ITEM,"status":"pending","intent":{"field":"done","value":True}}]})
@@ -534,11 +538,27 @@ def check_mounted_revision(connect,browser):
                             assert c["id"] in ancillary_records["assignments"][0]["goals"]
                             leads[c["id"]]=ITEM
                         ancillary_records["assignments"][0]["leadGoals"]=sorted(k for k,v in leads.items() if v==ITEM)
-                    elif c["kind"] in ("add_goal_link","set_link_off","edit_goal_link","remove_goal_link"):
+                    elif c["kind"] in ("add_goal_link","attach_goal_chat","set_link_off","edit_goal_link","remove_goal_link"):
                         links=next(g["links"] for g in ancillary_records["goalDetails"] if g["id"]==c["id"])
                         if c["kind"]=="add_goal_link":
                             assert set(c)=={"id","kind","link","name","url"}
                             links.append(dict(id=c["link"],title=c["name"],url=c["url"],kind="web",off=False,linked=False))
+                        elif c["kind"]=="attach_goal_chat":
+                            assert set(c)=={"id","kind","link","source","sourceRevision"}
+                            UUID(c["link"].removeprefix("gl_"))
+                            source=next((x for x in ancillary_records["recordState"]["records"] if x["id"]==c["source"]),None)
+                            if not source or not c["source"].startswith("__c:") or source["trashed"] or source["revision"]!=c["sourceRevision"]:
+                                return {"data":[dict(status="blocked",version=current)],"error":None}
+                            fields=record_editors[c["source"]]
+                            url=fields["url"]
+                            parsed=urlsplit(url)
+                            if parsed.scheme not in ("http","https") or not parsed.hostname or any(
+                                l["id"]==c["link"] or l["url"]==url or goal_chat_sources.get((c["id"],l["id"]))==c["source"] for l in links):
+                                return {"data":[dict(status="blocked",version=current)],"error":None}
+                            host=parsed.hostname.lower()
+                            kind="code" if host=="code.claude.com" or host=="claude.ai" and (parsed.path=="/code" or parsed.path.startswith("/code/")) else "chat" if host=="claude.ai" else "web"
+                            links.append(dict(id=c["link"],title=fields["title"],url=url,kind=kind,off=False,linked=True))
+                            goal_chat_sources[(c["id"],c["link"])]=c["source"]
                         elif c["kind"]=="edit_goal_link":
                             assert set(c)=={"id","kind","link","name","url"}
                             item=next(l for l in links if l["id"]==c["link"])
@@ -547,6 +567,7 @@ def check_mounted_revision(connect,browser):
                         elif c["kind"]=="remove_goal_link":
                             assert set(c)=={"id","kind","link"}
                             links.remove(next(l for l in links if l["id"]==c["link"]))
+                            goal_chat_sources.pop((c["id"],c["link"]),None)
                         else:
                             assert set(c)=={"id","kind","link","off"}
                             next(l for l in links if l["id"]==c["link"])["off"]=c["off"]
@@ -1700,6 +1721,72 @@ def check_mounted_revision(connect,browser):
         status(pc,"Mixed checklist ready · other records retained")
         assert browser_links==[]
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        # Saved Chat selection is loaded on demand. The queued command
+        # contains only stable identities and the exact observed source
+        # revision; title/URL/private source fields are never copied into it.
+        source_key="__c:star"
+        source_row=next(r for r in ancillary_records["recordState"]["records"] if r["id"]==source_key)
+        source_before=json.loads(json.dumps({"state":source_row,"fields":record_editors[source_key],"private":chat_source_private[source_key]}))
+        order_before=json.loads(json.dumps(record_order))
+        def open_chat_attachment():
+            goal_detail()
+            click(pc,"Attach saved Chat: Browser goal")
+            status(pc,"Mixed checklist ready · other records retained")
+            select=metadata.get_by_label("Saved Chat for Browser goal",exact=True)
+            expect(select).to_be_visible()
+            select.select_option(source_key)
+            return select
+        labels_before=len([c for c in calls if c[1]=="read_record_labels"])
+        editor_reads_before=len([c for c in calls if c[1]=="read_record_editor"])
+        selected=open_chat_attachment()
+        assert len([c for c in calls if c[1]=="read_record_labels"])==labels_before+1
+        option_keys=selected.locator("option").evaluate_all("nodes=>nodes.map(n=>n.value).filter(Boolean)")
+        assert set(option_keys)=={r["id"] for r in ancillary_records["recordState"]["records"] if r["id"].startswith("__c:") and not r["trashed"]}
+        assert "SYNTHETIC_CHAT_ATTACHMENT_NOTE" not in pc.evaluate("JSON.stringify(localStorage)")
+        assert "SYNTHETIC Chat label" not in pc.evaluate("JSON.stringify(localStorage)")
+        writes_before=len([c for c in calls if c[1]=="change_ancillary"])
+        pc.once("dialog",lambda d:d.dismiss())
+        click(pc,"Attach selected Chat: Browser goal")
+        assert len([c for c in calls if c[1]=="change_ancillary"])==writes_before
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[] and browser_links==[]
+        ancillary_drop_reply.add("attach_goal_chat")
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Attach selected Chat: Browser goal")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        pending=json.loads(read_key(pc,mixed_key))["operations"]
+        assert len(pending)==1
+        attachment=[c for c in calls if c[1]=="change_ancillary"][-1]
+        change=attachment[2]["p_change"]
+        assert change==dict(kind="attach_goal_chat",id=browser_goal["id"],link=change["link"],source=source_key,sourceRevision=source_before["state"]["revision"])
+        assert pending[0]["intent"]==dict(field="ancillary",change=change)
+        assert not any(text in json.dumps(pending) for text in ("SYNTHETIC Chat label","private-original","SYNTHETIC_CHAT_ATTACHMENT_NOTE"))
+        expect(metadata.get_by_label("Saved Chat for Browser goal",exact=True)).to_have_count(0)
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==attachment
+        assert len(browser_links)==1 and browser_links[0]["linked"] is True
+        assert browser_links[0]["title"]==source_before["fields"]["title"] and browser_links[0]["url"]==source_before["fields"]["url"]
+        assert goal_chat_sources[(browser_goal["id"],change["link"])]==source_key
+        assert {"state":source_row,"fields":record_editors[source_key],"private":chat_source_private[source_key]}==source_before
+        assert record_order==order_before and saved(board=MIXED)==final
+        assert len([c for c in calls if c[1]=="read_record_editor"])==editor_reads_before
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        goal_detail()
+        expect(metadata.get_by_role("button",name="Edit link: SYNTHETIC Chat label",exact=True)).to_have_count(0)
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Remove link: SYNTHETIC Chat label")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert browser_links==[] and not goal_chat_sources
+        assert {"state":source_row,"fields":record_editors[source_key],"private":chat_source_private[source_key]}==source_before
+        open_chat_attachment()
+        desktop.set_offline(True)
+        expect(metadata.get_by_label("Saved Chat for Browser goal",exact=True)).to_have_count(0)
+        expect(metadata.get_by_role("button",name="Attach saved Chat: Browser goal",exact=True)).to_be_disabled()
+        assert "SYNTHETIC Chat label" not in pc.evaluate("JSON.stringify(localStorage)")
+        desktop.set_offline(False)
+        status(pc,"Mixed checklist ready · other records retained")
+        expect(metadata.get_by_label("Saved Chat for Browser goal",exact=True)).to_have_count(0)
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         # Board definitions are on-demand only and retained by the same
         # exact original-operation recovery path.
         assert not any(c[1]=="read_board_extras" for c in calls)
@@ -1811,13 +1898,19 @@ def check_mounted_revision(connect,browser):
         desktop.set_offline(False)
         status(pc,"Mixed checklist ready · other records retained")
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        open_chat_attachment()
         held_scopes.add((FIRST,MIXED))
         click(pc,"Sync checklists")
         expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        expect(metadata.get_by_label("Saved Chat for Browser goal",exact=True)).to_have_count(0)
         expect(pc.locator("#mixed-completion-projects").get_by_role("button",name="Complete: Root task")).to_be_disabled()
         assert len(writes())==before_advanced+13
         held_scopes.discard((FIRST,MIXED))
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        open_chat_attachment()
         select_board(pc,BOARD);status(pc,"Synced · board revision 10")
+        expect(pc.get_by_label("Saved Chat for Browser goal",exact=True)).to_have_count(0)
         assert saved()==old_revision
         pc.evaluate("fixtureAuth(null,'SIGNED_OUT')")
         expect(pc.locator("#revisionMountHost")).to_have_count(0)
