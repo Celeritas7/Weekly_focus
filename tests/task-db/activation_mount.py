@@ -2829,11 +2829,11 @@ def check_mounted_revision(connect,browser):
                 load_sphere();sphere_races.add(board)
                 click(sphere_page,"Nominate for the Five: Sphere gamma")
                 expect(sphere_page.locator("#revision-mount-status")).to_contain_text("Review needed")
-                request=sphere_calls(board)[-1];operation=sphere_queue(board)[0]
+                rejected_request=sphere_calls(board)[-1];operation=sphere_queue(board)[0]
                 assert operation["status"]=="review" and operation["reason"]==reason
-                assert operation["base"]==1 and operation["id"]==request[2]["p_operation"]
-                assert operation["intent"]==dict(field="ancillary",change=request[2]["p_change"])
-                assert request[2]["p_change"]["base"]==3 and request[2]["p_change"]["id"]==SPHERE_GAMMA
+                assert operation["base"]==1 and operation["id"]==rejected_request[2]["p_operation"]
+                assert operation["intent"]==dict(field="ancillary",change=rejected_request[2]["p_change"])
+                assert rejected_request[2]["p_change"]["base"]==3 and rejected_request[2]["p_change"]["id"]==SPHERE_GAMMA
                 assert sphere_receipts[board]=={} and payload(SPHERE_GAMMA,board)["nom"] is False
                 assert five(board)==sphere_initial_five
                 if board==SPHERE_ROW:

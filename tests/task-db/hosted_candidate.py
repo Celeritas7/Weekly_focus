@@ -2187,13 +2187,17 @@ def check_sphere_order(admin,connect):
         admin.execute("""
           CREATE FUNCTION public.fixture_sphere_rollback() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
           BEGIN
-            IF TG_TABLE_NAME='weekly_focus_entries' AND NEW.board_id='mixed-sphere-rollback-row' AND NEW.item_key='__board' THEN
-              IF NOT EXISTS(SELECT FROM public.weekly_focus_entries WHERE user_id=NEW.user_id AND board_id=NEW.board_id AND item_key='app:d' AND payload->'sph'='true')
-                OR NOT EXISTS(SELECT FROM wf_revision_private.receipts WHERE user_id=NEW.user_id AND board_id=NEW.board_id AND retained ? 'sphere') THEN RAISE EXCEPTION 'Fixture did not observe project and receipt'; END IF;
-              RETURN NULL;
-            ELSIF TG_TABLE_NAME='inventory' AND NEW.board_id='mixed-sphere-rollback-board' THEN
-              IF NOT EXISTS(SELECT FROM public.weekly_focus_entries WHERE user_id=NEW.user_id AND board_id=NEW.board_id AND item_key='__board' AND payload->'targetOrder' ? 'app:d') THEN RAISE EXCEPTION 'Fixture did not observe board write'; END IF;
-              RETURN NULL;
+            IF TG_TABLE_NAME='weekly_focus_entries' THEN
+              IF NEW.board_id='mixed-sphere-rollback-row' AND NEW.item_key='__board' THEN
+                IF NOT EXISTS(SELECT FROM public.weekly_focus_entries WHERE user_id=NEW.user_id AND board_id=NEW.board_id AND item_key='app:d' AND payload->'sph'='true')
+                  OR NOT EXISTS(SELECT FROM wf_revision_private.receipts WHERE user_id=NEW.user_id AND board_id=NEW.board_id AND retained ? 'sphere') THEN RAISE EXCEPTION 'Fixture did not observe project and receipt'; END IF;
+                RETURN NULL;
+              END IF;
+            ELSIF TG_TABLE_NAME='inventory' THEN
+              IF NEW.board_id='mixed-sphere-rollback-board' THEN
+                IF NOT EXISTS(SELECT FROM public.weekly_focus_entries WHERE user_id=NEW.user_id AND board_id=NEW.board_id AND item_key='__board' AND payload->'targetOrder' ? 'app:d') THEN RAISE EXCEPTION 'Fixture did not observe board write'; END IF;
+                RETURN NULL;
+              END IF;
             END IF;
             RETURN NEW;
           END $$;
