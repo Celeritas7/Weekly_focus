@@ -1295,6 +1295,31 @@ BEGIN
    jsonb_typeof(l.value) IS DISTINCT FROM 'string' OR nullif(btrim(l.value#>>'{}'),'') IS NULL) THEN RETURN NULL; END IF;
  RETURN leads;
 END $$;
+-- Exact standalone link edit. Attached source destinations stay immutable.
+CREATE FUNCTION wf_revision_private.goal_link_title_ok(p_title jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(jsonb_typeof(p_title)='string' AND length(p_title#>>'{}') BETWEEN 1 AND 120
+   AND p_title#>>'{}' !~ '^[[:space:]]|[[:space:]]$|[[:cntrl:]]',false)
+$$;
+CREATE FUNCTION wf_revision_private.goal_link_edit(p_links jsonb,p_pos int,p_name jsonb,p_url jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE old_link jsonb;
+BEGIN
+ IF wf_revision_private.goal_links(p_links) IS NULL OR p_pos IS NULL OR p_pos<0
+    OR p_pos>=jsonb_array_length(p_links) OR NOT wf_revision_private.goal_link_title_ok(p_name)
+    OR jsonb_typeof(p_url) IS DISTINCT FROM 'string' OR NOT wf_revision_private.safe_goal_url(p_url#>>'{}') THEN RETURN NULL; END IF;
+ old_link:=p_links->p_pos;
+ IF coalesce(old_link->>'kind','web')<>'web' OR old_link?'cid'
+    OR EXISTS(SELECT FROM jsonb_array_elements(p_links) WITH ORDINALITY q(l,ord)
+         WHERE ord<>p_pos+1 AND l->'url'=p_url) THEN RETURN NULL; END IF;
+ IF old_link->'t' IS NOT DISTINCT FROM p_name AND old_link->'url' IS NOT DISTINCT FROM p_url THEN RETURN NULL; END IF;
+ RETURN jsonb_set(p_links,ARRAY[p_pos::text],old_link||jsonb_build_object('t',p_name,'url',p_url),false);
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.goal_link_title_ok(jsonb),wf_revision_private.goal_link_edit(jsonb,int,jsonb,jsonb)
+ FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.goal_link_title_ok(jsonb),wf_revision_private.goal_link_edit(jsonb,int,jsonb,jsonb)
+ TO wf_revision_writer;
+
 -- Independent fence: exactly one lead key OR one goal's links may change.
 -- Existing link identities/order/extension fields survive append or toggle.
 CREATE FUNCTION wf_revision_private.goal_aux_change_ok(p_old jsonb,p_new jsonb) RETURNS boolean
@@ -1330,14 +1355,17 @@ BEGIN
      AND tail->>'kind'='web' AND tail->>'id' ~ '^gl_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
      AND jsonb_typeof(tail->'t')='string';
  END IF;
+ IF jsonb_array_length(new_links)=n-1 THEN
+   RETURN EXISTS(SELECT FROM generate_series(0,n-1) i WHERE old_links-i=new_links);
+ END IF;
  IF jsonb_array_length(new_links)<>n THEN RETURN false; END IF;
- IF (SELECT jsonb_agg(x-'off' ORDER BY ord) FROM jsonb_array_elements(old_links) WITH ORDINALITY rows(x,ord))
-    IS DISTINCT FROM
-    (SELECT jsonb_agg(x-'off' ORDER BY ord) FROM jsonb_array_elements(new_links) WITH ORDINALITY rows(x,ord)) THEN RETURN false; END IF;
- SELECT count(*) INTO changed_count FROM jsonb_array_elements(old_links) WITH ORDINALITY x(l,ord)
-   JOIN jsonb_array_elements(new_links) WITH ORDINALITY y(l,ord) USING(ord)
-   WHERE x.l IS DISTINCT FROM y.l;
- RETURN changed_count=1;
+ SELECT count(*),min((x.ord-1)::int) INTO changed_count,pos FROM jsonb_array_elements(old_links) WITH ORDINALITY x(l,ord)
+   JOIN jsonb_array_elements(new_links) WITH ORDINALITY y(l,ord) USING(ord) WHERE x.l IS DISTINCT FROM y.l;
+ IF changed_count<>1 THEN RETURN false; END IF;
+ a:=old_links->pos;z:=new_links->pos;
+ IF (a-'off')=(z-'off') AND jsonb_typeof(z->'off')='boolean'
+    AND coalesce(a->'off','false'::jsonb) IS DISTINCT FROM z->'off' THEN RETURN true; END IF;
+ RETURN coalesce(wf_revision_private.goal_link_edit(old_links,pos,z->'t',z->'url')=new_links,false);
 END $$;
 -- Do not allow archive to hide any member or silently prune the target
 -- order. Restore may reveal an existing project, but only mapped members.
@@ -2721,9 +2749,37 @@ BEGIN
  RETURN to_char(p_day::date,'YYYY-MM-DD')=p_day;
 EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN RETURN false;
 END $$;
--- Independent trigger fence: exactly one same-ID update, append, or
--- Inbox removal. The typed command verifies the exact transfer destination
--- and records removed Inbox content in the same transaction.
+CREATE FUNCTION wf_revision_private.special_text_ok(p_text jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(jsonb_typeof(p_text)='string' AND length(p_text#>>'{}') BETWEEN 1 AND 4000
+   AND p_text#>>'{}' !~ '^[[:space:]]|[[:space:]]$'
+   AND translate(p_text#>>'{}',E'\n\r\t','') !~ '[[:cntrl:]]',false)
+$$;
+CREATE FUNCTION wf_revision_private.special_loc_ok(p_loc jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(jsonb_typeof(p_loc)='string' AND length(p_loc#>>'{}')<=120
+   AND p_loc#>>'{}' !~ '^[[:space:]]|[[:space:]]$|[[:cntrl:]]',false)
+$$;
+CREATE FUNCTION wf_revision_private.inbox_batch_ok(p_items jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF jsonb_typeof(p_items) IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+ IF jsonb_array_length(p_items) NOT BETWEEN 2 AND 50 THEN RETURN false; END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(p_items) x
+    WHERE jsonb_typeof(x) IS DISTINCT FROM 'object' OR x-ARRAY['id','text']<>'{}'::jsonb
+      OR jsonb_typeof(x->'id') IS DISTINCT FROM 'string'
+      OR x->>'id' !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      OR NOT wf_revision_private.special_text_ok(x->'text'))
+    OR EXISTS(SELECT FROM jsonb_array_elements(p_items) x GROUP BY x->>'id' HAVING count(*)<>1)
+    OR (SELECT sum(length(x->>'text')) FROM jsonb_array_elements(p_items) x)>32000 THEN RETURN false; END IF;
+ RETURN true;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.special_text_ok(jsonb),wf_revision_private.special_loc_ok(jsonb),
+ wf_revision_private.inbox_batch_ok(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.special_text_ok(jsonb),wf_revision_private.special_loc_ok(jsonb),
+ wf_revision_private.inbox_batch_ok(jsonb) TO wf_revision_writer;
+
+-- Independent fence: exact field change, append-only batch or single removal.
 CREATE FUNCTION wf_revision_private.timeline_inbox_change_ok(p_key text,p_old jsonb,p_new jsonb)
 RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
 DECLARE a jsonb; z jsonb; field text; n integer; m integer; pos integer; changes integer; previous jsonb; next_row jsonb;
@@ -2740,7 +2796,16 @@ BEGIN
      AND (CASE WHEN p_key='__timeline' THEN next_row-ARRAY['id','t','ts','done','loc']='{}'::jsonb
        AND next_row->'done'='false'::jsonb ELSE next_row-ARRAY['id','t']='{}'::jsonb END);
  END IF;
- IF p_key='__inbox' AND m=n-1 THEN
+ IF p_key='__inbox' AND m>n+1 AND m-n<=50 THEN
+   IF EXISTS(SELECT FROM generate_series(0,n-1) i WHERE a->i IS DISTINCT FROM z->i)
+      OR EXISTS(SELECT FROM jsonb_array_elements(z) WITH ORDINALITY q(x,ord)
+       WHERE ord>n AND (x-ARRAY['id','t']<>'{}'::jsonb OR NOT wf_revision_private.special_text_ok(x->'t')
+       OR x->>'id' !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))
+      OR (SELECT sum(length(x->>'t')) FROM jsonb_array_elements(z) WITH ORDINALITY q(x,ord) WHERE ord>n)>32000
+      THEN RETURN false; END IF;
+   RETURN true;
+ END IF;
+ IF m=n-1 THEN
    RETURN EXISTS(SELECT FROM generate_series(0,n-1) i WHERE a-i=z);
  END IF;
  IF m<>n THEN RETURN false; END IF;
@@ -2748,13 +2813,17 @@ BEGIN
  JOIN jsonb_array_elements(z) WITH ORDINALITY y(v,ord) USING(ord) WHERE x.v IS DISTINCT FROM y.v;
  IF changes<>1 THEN RETURN false; END IF;
  previous:=a->pos;next_row:=z->pos;
+ IF (previous-'t')=(next_row-'t') AND wf_revision_private.special_text_ok(next_row->'t')
+    AND previous->'t' IS DISTINCT FROM next_row->'t' THEN RETURN true; END IF;
+ IF (previous-'loc')=(next_row-'loc') AND wf_revision_private.special_loc_ok(next_row->'loc')
+    AND coalesce(previous->>'loc','') IS DISTINCT FROM next_row->>'loc' THEN RETURN true; END IF;
  IF p_key='__timeline' THEN
    RETURN coalesce((previous-'done')=(next_row-'done') AND jsonb_typeof(next_row->'done')='boolean'
       AND coalesce(previous->'done','false'::jsonb) IS DISTINCT FROM next_row->'done',false);
  END IF;
- RETURN coalesce(((previous-'loc')=(next_row-'loc') AND jsonb_typeof(next_row->'loc')='string')
-   OR ((previous-'day')=(next_row-'day') AND jsonb_typeof(next_row->'day')='string'
-       AND wf_revision_private.valid_inbox_day(next_row->>'day')),false);
+ RETURN coalesce((previous-'day')=(next_row-'day') AND jsonb_typeof(next_row->'day')='string'
+       AND wf_revision_private.valid_inbox_day(next_row->>'day')
+       AND coalesce(previous->>'day','') IS DISTINCT FROM next_row->>'day',false);
 END $$;
 REVOKE ALL ON FUNCTION wf_revision_private.timeline_inbox_rows(text,jsonb),wf_revision_private.valid_inbox_day(text),
  wf_revision_private.timeline_inbox_change_ok(text,jsonb,jsonb) FROM PUBLIC,anon,authenticated,service_role;
@@ -2868,7 +2937,7 @@ BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','edit_goal_link','remove_goal_link','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
@@ -2889,6 +2958,12 @@ BEGIN
        OR jsonb_typeof(p_change->'url') IS DISTINCT FROM 'string' OR NOT wf_revision_private.safe_goal_url(link_url)
        OR jsonb_typeof(p_change->'name') IS DISTINCT FROM 'string' OR new_name<>btrim(new_name)
        OR length(new_name) NOT BETWEEN 1 AND 120 OR new_name ~ '[[:cntrl:]]'))
+    OR (kind IN ('edit_goal_link','remove_goal_link') AND (jsonb_typeof(p_change->'link') IS DISTINCT FROM 'string'
+       OR nullif(btrim(link_id),'') IS NULL OR length(link_id)>256 OR link_id~'[[:cntrl:]]'))
+    OR (kind='edit_goal_link' AND ((p_change-ARRAY['kind','id','link','name','url'])<>'{}'::jsonb
+       OR NOT wf_revision_private.goal_link_title_ok(p_change->'name') OR jsonb_typeof(p_change->'url') IS DISTINCT FROM 'string'
+       OR NOT wf_revision_private.safe_goal_url(link_url)))
+    OR (kind='remove_goal_link' AND (p_change-ARRAY['kind','id','link'])<>'{}'::jsonb)
     OR (kind='set_link_off' AND ((p_change-ARRAY['kind','id','link','off'])<>'{}'::jsonb
        OR jsonb_typeof(p_change->'link') IS DISTINCT FROM 'string' OR nullif(btrim(link_id),'') IS NULL
        OR jsonb_typeof(p_change->'off') IS DISTINCT FROM 'boolean'))
@@ -2921,13 +2996,20 @@ BEGIN
        OR (left(target_id,4)='__c:' AND edit_field NOT IN ('title','folder','url','tag','hue'))
        OR (left(target_id,4)='__v:' AND edit_field IN ('tag','hue'))
        OR NOT wf_revision_private.record_edit_value_ok(edit_field,wf_revision_private.record_edit_value(edit_field,p_change->'value'))))
-    OR (kind IN ('append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR (kind IN ('append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
        AND (length(target_id)>256 OR target_id ~ '[[:cntrl:]]'))
     OR (kind IN ('append_timeline','append_inbox') AND
       ((p_change-ARRAY['kind','id','text'])<>'{}'::jsonb
        OR target_id !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
        OR jsonb_typeof(p_change->'text') IS DISTINCT FROM 'string'
        OR note_text<>btrim(note_text) OR length(note_text) NOT BETWEEN 1 AND 4000))
+    OR (kind='append_inbox_batch' AND ((p_change-ARRAY['kind','id','items'])<>'{}'::jsonb
+       OR NOT wf_revision_private.inbox_batch_ok(p_change->'items') OR target_id IS DISTINCT FROM p_change#>>'{items,0,id}'))
+    OR (kind IN ('edit_timeline_text','edit_inbox_text') AND ((p_change-ARRAY['kind','id','text'])<>'{}'::jsonb
+       OR NOT wf_revision_private.special_text_ok(p_change->'text')))
+    OR (kind IN ('delete_timeline','delete_inbox') AND (p_change-ARRAY['kind','id'])<>'{}'::jsonb)
+    OR (kind='set_timeline_loc' AND ((p_change-ARRAY['kind','id','loc'])<>'{}'::jsonb
+       OR NOT wf_revision_private.special_loc_ok(p_change->'loc')))
     OR (kind='set_timeline_done' AND ((p_change-ARRAY['kind','id','on'])<>'{}'::jsonb OR jsonb_typeof(p_change->'on') IS DISTINCT FROM 'boolean'))
     OR (kind='set_inbox_day' AND ((p_change-ARRAY['kind','id','day'])<>'{}'::jsonb OR jsonb_typeof(p_change->'day') IS DISTINCT FROM 'string' OR NOT wf_revision_private.valid_inbox_day(note_day)))
     OR (kind='set_inbox_loc' AND ((p_change-ARRAY['kind','id','loc'])<>'{}'::jsonb OR jsonb_typeof(p_change->'loc') IS DISTINCT FROM 'string'
@@ -2953,8 +3035,8 @@ BEGIN
  IF b.closed OR NOT EXISTS(SELECT FROM wf_revision_private.read_scope(p_board) sc WHERE sc.mode='mixed' AND sc.epoch=p_epoch) THEN
    RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
  END IF;
- IF kind IN ('append_timeline','append_inbox','set_timeline_done','set_inbox_day','set_inbox_loc','move_inbox_to_timeline') THEN
-   special_key:=CASE WHEN kind IN ('append_timeline','set_timeline_done') THEN '__timeline' ELSE '__inbox' END;
+ IF kind IN ('append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline') THEN
+   special_key:=CASE WHEN kind IN ('append_timeline','set_timeline_done','set_timeline_loc','edit_timeline_text','delete_timeline') THEN '__timeline' ELSE '__inbox' END;
    special_field:=CASE WHEN special_key='__timeline' THEN 'notes' ELSE 'items' END;
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key=special_key AND NOT x.removed FOR UPDATE;
@@ -2962,7 +3044,12 @@ BEGIN
    special_rows:=wf_revision_private.timeline_inbox_rows(special_key,e.payload);
    IF special_rows IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
    SELECT (ord-1)::int,x INTO special_pos,special_note FROM jsonb_array_elements(special_rows) WITH ORDINALITY q(x,ord) WHERE x->>'id'=target_id;
-   IF kind IN ('append_timeline','append_inbox') THEN
+   IF kind='append_inbox_batch' THEN
+     IF EXISTS(SELECT FROM jsonb_array_elements(p_change->'items') n JOIN jsonb_array_elements(special_rows) x
+       ON n->>'id'=x->>'id') THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     SELECT special_rows||jsonb_agg(jsonb_build_object('id',x->'id','t',x->'text') ORDER BY ord) INTO special_rows
+       FROM jsonb_array_elements(p_change->'items') WITH ORDINALITY q(x,ord);
+   ELSIF kind IN ('append_timeline','append_inbox') THEN
      IF FOUND THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
      special_note:=jsonb_build_object('id',target_id,'t',note_text);
      IF special_key='__timeline' THEN special_note:=special_note||jsonb_build_object('ts',to_char(statement_timestamp() AT TIME ZONE 'Asia/Tokyo','YYYY-MM-DD"T"HH24:MI'),'done',false,'loc',''); END IF;
@@ -2970,13 +3057,19 @@ BEGIN
    ELSE
      IF NOT FOUND THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
      retained:=jsonb_build_object('key',special_key,'record',special_note);
-     IF kind='set_timeline_done' THEN
+     IF kind IN ('delete_timeline','delete_inbox') THEN
+       retained:=retained||jsonb_build_object('position',special_pos);
+       special_rows:=special_rows-special_pos;
+     ELSIF kind IN ('edit_timeline_text','edit_inbox_text') THEN
+       IF special_note->'t'=p_change->'text' THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+       special_rows:=jsonb_set(special_rows,ARRAY[special_pos::text,'t'],p_change->'text',false);
+     ELSIF kind='set_timeline_done' THEN
        IF coalesce(special_note->'done','false'::jsonb)=p_change->'on' THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
        special_rows:=jsonb_set(special_rows,ARRAY[special_pos::text,'done'],p_change->'on',true);
      ELSIF kind='set_inbox_day' THEN
        IF coalesce(special_note->>'day','')=note_day THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
        special_rows:=jsonb_set(special_rows,ARRAY[special_pos::text,'day'],p_change->'day',true);
-     ELSIF kind='set_inbox_loc' THEN
+     ELSIF kind IN ('set_inbox_loc','set_timeline_loc') THEN
        IF coalesce(special_note->>'loc','')=note_loc THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
        special_rows:=jsonb_set(special_rows,ARRAY[special_pos::text,'loc'],p_change->'loc',true);
      ELSE
@@ -3160,7 +3253,7 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=target_id RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Record change not confirmed'; END IF;
- ELSIF kind IN ('set_lead','add_goal_link','set_link_off') THEN
+ ELSIF kind IN ('set_lead','add_goal_link','set_link_off','edit_goal_link','remove_goal_link') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
    IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
@@ -3191,10 +3284,20 @@ BEGIN
        links:=links||jsonb_build_array(jsonb_build_object('id',link_id,'kind','web','t',new_name,'url',link_url));
      ELSE
        SELECT (ord-1)::integer INTO link_pos FROM jsonb_array_elements(link_rows) WITH ORDINALITY rows(l,ord)
-         WHERE l->>'id'=link_id AND l->'off' IS DISTINCT FROM p_change->'off';
+         WHERE l->>'id'=link_id;
        IF NOT FOUND THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
        retained:=links->link_pos;
-       links:=jsonb_set(links,ARRAY[link_pos::text,'off'],p_change->'off',true);
+       IF kind='remove_goal_link' THEN
+         retained:=jsonb_build_object('goal',target_id,'position',link_pos,'link',retained);
+         links:=links-link_pos;
+       ELSIF kind='edit_goal_link' THEN
+         links:=wf_revision_private.goal_link_edit(links,link_pos,p_change->'name',p_change->'url');
+         IF links IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+       ELSE
+         IF coalesce((links->link_pos)->'off','false'::jsonb) IS NOT DISTINCT FROM p_change->'off'
+           THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+         links:=jsonb_set(links,ARRAY[link_pos::text,'off'],p_change->'off',true);
+       END IF;
      END IF;
      changed:=jsonb_set(e.payload,ARRAY['meta','goals',pos::text,'links'],links,true);
    END IF;
