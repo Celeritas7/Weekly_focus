@@ -2683,9 +2683,12 @@ def check_mounted_revision(connect,browser):
                 load_sphere();click(sphere_page,label)
                 status(sphere_page,"Mixed checklist ready · other records retained")
             def sphere_place(name,at):
-                load_sphere();panel.get_by_label("Target slot: "+name,exact=True).select_option(str(at))
+                load_sphere();slot=panel.get_by_label("Target slot: "+name,exact=True)
+                slot.select_option(value=str(at))
+                expect(slot).to_have_value(str(at))
                 click(sphere_page,"Place in the Five: "+name)
                 status(sphere_page,"Mixed checklist ready · other records retained")
+                assert sphere_calls(SPHERE)[-1][2]["p_change"]["at"]==at
             def sphere_rank(name,value):
                 load_sphere();panel.get_by_label("App rank: "+name,exact=True).fill(str(value))
                 click(sphere_page,"Set app rank: "+name)
@@ -2752,7 +2755,8 @@ def check_mounted_revision(connect,browser):
             assert five()==[SPHERE_GAMMA,SPHERE_BETA,SPHERE_ALPHA,SPHERE_STUDY,SPHERE_OFFICE]
             assert payload(SPHERE_ALPHA)["nom"] is True
             load_sphere()
-            panel.get_by_label("Target slot: Sphere alpha",exact=True).select_option("2")
+            panel.get_by_label("Target slot: Sphere alpha",exact=True).select_option(value="2")
+            expect(panel.get_by_label("Target slot: Sphere alpha",exact=True)).to_have_value("2")
             expect(panel.get_by_role("button",name="Place in the Five: Sphere alpha",exact=True)).to_be_disabled()
             no_op_count=len(sphere_calls(SPHERE))
             before_completion=json.loads(json.dumps(sphere_boards[SPHERE]))
