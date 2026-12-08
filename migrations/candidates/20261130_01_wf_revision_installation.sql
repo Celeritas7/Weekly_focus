@@ -352,7 +352,8 @@ BEGIN
        ELSIF wf_revision_private.extra_change_ok(OLD.payload,NEW.payload) THEN
          -- Exact board definition operation; no routine/place state mutation.
          NULL;
-       ELSIF wf_revision_private.goal_aux_change_ok(OLD.payload,NEW.payload) THEN
+       ELSIF wf_revision_private.goal_aux_change_ok(OLD.payload,NEW.payload)
+          OR wf_revision_private.goal_chat_attachment_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
          -- Exact one-link or one-lead transition; no unrelated field change.
          NULL;
        ELSE
@@ -1874,6 +1875,75 @@ GRANT EXECUTE ON FUNCTION wf_revision_private.record_new_payload(jsonb,bigint),
  wf_revision_private.record_new_ok(text,jsonb),wf_revision_private.record_create_order(uuid,text,text,jsonb,text),
  wf_revision_private.record_order_append_ok(uuid,text,jsonb,jsonb) TO wf_revision_writer;
 
+
+-- Saved Chat attachments retain the original inner cid and derive every
+-- displayed field from the authoritative source. Do not copy Chat notes,
+-- private extensions or source metadata into the goal link or receipt.
+CREATE FUNCTION wf_revision_private.goal_chat_link(p_key text,p_payload jsonb,p_link text)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE source_url text:=p_payload#>>'{r,url}'; source_title text:=p_payload#>>'{r,t}';
+ source_host text; source_path text; link_kind text;
+BEGIN
+ IF left(p_key,4) IS DISTINCT FROM '__c:' OR NOT wf_revision_private.record_ready(p_key,p_payload,NULL)
+    OR wf_revision_private.record_trashed(p_payload)
+    OR wf_revision_private.record_edit_path(p_key,p_payload,'url') IS NULL
+    OR wf_revision_private.record_edit_path(p_key,p_payload,'title') IS NULL
+    OR p_link IS NULL OR p_link !~ '^gl_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    OR jsonb_typeof(p_payload#>'{r,url}') IS DISTINCT FROM 'string'
+    OR NOT wf_revision_private.safe_goal_url(source_url)
+    OR (p_payload#>'{r,t}' IS NOT NULL AND jsonb_typeof(p_payload#>'{r,t}') NOT IN ('string','null'))
+    OR coalesce(source_title ~ '[[:cntrl:]]',false) THEN RETURN NULL; END IF;
+ source_host:=lower(substring(source_url FROM '^https?://([A-Za-z0-9][A-Za-z0-9.-]*)'));
+ source_host:=regexp_replace(source_host,'^www\.','');
+ source_path:=regexp_replace(source_url,'^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?','');
+ link_kind:=CASE WHEN source_host='code.claude.com' OR
+   (source_host='claude.ai' AND source_path ~* '^/code($|[^[:alnum:]_])') THEN 'code'
+   WHEN source_host='claude.ai' THEN 'chat' ELSE 'web' END;
+ source_title:=coalesce(nullif(left(btrim(source_title),120),''),CASE link_kind
+   WHEN 'code' THEN 'Claude Code session' WHEN 'chat' THEN 'Claude chat' ELSE source_host END);
+ RETURN jsonb_build_object('id',p_link,'kind',link_kind,'t',source_title,'url',source_url,'cid',substr(p_key,5));
+END $$;
+
+-- Independent board fence. The pure standalone-link grammar is unchanged:
+-- only a single append that matches a current active same-board Chat may
+-- contain cid. A source link cannot be forged by bypassing the typed RPC.
+CREATE FUNCTION wf_revision_private.goal_chat_attachment_ok(p_owner uuid,p_board text,p_old jsonb,p_new jsonb)
+RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE old_goals jsonb:=p_old#>'{meta,goals}'; new_goals jsonb:=p_new#>'{meta,goals}';
+ old_links jsonb; new_links jsonb; tail jsonb; source_key text; expected jsonb;
+ changed_count integer; pos integer; n integer; source public.weekly_focus_entries%ROWTYPE;
+BEGIN
+ IF wf_revision_private.goal_names(p_old) IS NULL OR wf_revision_private.goal_names(p_new) IS NULL
+    OR jsonb_typeof(old_goals) IS DISTINCT FROM 'array' OR jsonb_typeof(new_goals) IS DISTINCT FROM 'array'
+    OR jsonb_array_length(old_goals)<>jsonb_array_length(new_goals)
+    OR wf_revision_private.record_create_order(p_owner,p_board,'__c:',p_old,NULL) IS NULL THEN RETURN false; END IF;
+ SELECT count(*),min((a.ord-1)::int) INTO changed_count,pos
+   FROM jsonb_array_elements(old_goals) WITH ORDINALITY a(g,ord)
+   JOIN jsonb_array_elements(new_goals) WITH ORDINALITY z(g,ord) USING(ord) WHERE a.g IS DISTINCT FROM z.g;
+ IF changed_count<>1 THEN RETURN false; END IF;
+ old_links:=coalesce(old_goals->pos->'links','[]'::jsonb); new_links:=new_goals->pos->'links';
+ IF wf_revision_private.goal_links(old_links) IS NULL OR wf_revision_private.goal_links(new_links) IS NULL
+    OR new_links IS NULL THEN RETURN false; END IF;
+ n:=jsonb_array_length(old_links);
+ IF jsonb_array_length(new_links)<>n+1 THEN RETURN false; END IF;
+ tail:=new_links->n;
+ IF jsonb_typeof(tail->'cid') IS DISTINCT FROM 'string' THEN RETURN false; END IF;
+ source_key:='__c:'||(tail->>'cid');
+ SELECT * INTO source FROM public.weekly_focus_entries e WHERE e.user_id=p_owner AND e.board_id=p_board
+   AND e.item_key=source_key AND NOT e.removed;
+ IF NOT FOUND OR NOT wf_revision_private.record_ready(source_key,source.payload,p_old) THEN RETURN false; END IF;
+ expected:=wf_revision_private.goal_chat_link(source_key,source.payload,tail->>'id');
+ IF expected IS NULL OR tail IS DISTINCT FROM expected
+    OR EXISTS(SELECT FROM jsonb_array_elements(old_links) l WHERE l ? 'cid' AND
+      (jsonb_typeof(l->'cid') IS DISTINCT FROM 'string' OR nullif(btrim(l->>'cid'),'') IS NULL))
+    OR EXISTS(SELECT FROM jsonb_array_elements(old_links) l WHERE l->'url'=tail->'url' OR l->'cid'=tail->'cid') THEN RETURN false; END IF;
+ RETURN wf_revision_private.goal_aux_change_ok(p_old,
+   jsonb_set(p_new,ARRAY['meta','goals',pos::text,'links',n::text],(tail-'cid')||'{"kind":"web"}'::jsonb,false));
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.goal_chat_link(text,jsonb,text),
+ wf_revision_private.goal_chat_attachment_ok(uuid,text,jsonb,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.goal_chat_link(text,jsonb,text),
+ wf_revision_private.goal_chat_attachment_ok(uuid,text,jsonb,jsonb) TO wf_revision_writer;
 
 -- Shared legacy folder definitions and order-only record movement.
 -- Return only live, verified IDs; reserved IDs and Trash remain in the
@@ -3544,6 +3614,7 @@ DECLARE actor uuid:=wf_revision_private.subject(); b wf_revision_private.invento
  names jsonb; pos integer; changed jsonb; actual jsonb; next_version bigint; ord_next bigint;
  board_payload jsonb; ids jsonb; retained jsonb; member public.weekly_focus_group_apps%ROWTYPE;
  links jsonb; link_rows jsonb; leads jsonb; link_id text:=p_change->>'link'; link_pos integer; link_url text:=p_change->>'url'; archive_at timestamptz;
+ source_key text:=p_change->>'source'; source_chat public.weekly_focus_entries%ROWTYPE; source_link jsonb;
  special_key text; special_field text; special_rows jsonb; special_note jsonb; special_pos integer;
  special_other public.weekly_focus_entries%ROWTYPE; other_rows jsonb; other_changed jsonb;
  note_text text:=p_change->>'text'; note_day text:=p_change->>'day'; note_loc text:=p_change->>'loc';
@@ -3557,7 +3628,7 @@ BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','attach_goal_chat','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
     OR (kind IN ('set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin') AND NOT coalesce(wf_revision_private.activity_intent_ok(p_change),false))
     OR (kind IN ('create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item') AND NOT coalesce(wf_revision_private.extra_intent_ok(p_change),false))
@@ -3580,6 +3651,14 @@ BEGIN
        OR jsonb_typeof(p_change->'url') IS DISTINCT FROM 'string' OR NOT wf_revision_private.safe_goal_url(link_url)
        OR jsonb_typeof(p_change->'name') IS DISTINCT FROM 'string' OR new_name<>btrim(new_name)
        OR length(new_name) NOT BETWEEN 1 AND 120 OR new_name ~ '[[:cntrl:]]'))
+    OR (kind='attach_goal_chat' AND ((p_change-ARRAY['kind','id','link','source','sourceRevision'])<>'{}'::jsonb
+       OR jsonb_typeof(p_change->'link') IS DISTINCT FROM 'string'
+       OR link_id !~ '^gl_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+       OR jsonb_typeof(p_change->'source') IS DISTINCT FROM 'string'
+       OR source_key !~ '^__c:[^[:cntrl:]]+$' OR length(source_key)>256
+       OR jsonb_typeof(p_change->'sourceRevision') IS DISTINCT FROM 'number'
+       OR p_change->>'sourceRevision' !~ '^[1-9][0-9]{0,15}$'
+       OR p_change->'sourceRevision'>'9007199254740991'::jsonb))
     OR (kind IN ('edit_goal_link','remove_goal_link') AND (jsonb_typeof(p_change->'link') IS DISTINCT FROM 'string'
        OR nullif(btrim(link_id),'') IS NULL OR length(link_id)>256 OR link_id~'[[:cntrl:]]'))
     OR (kind='edit_goal_link' AND ((p_change-ARRAY['kind','id','link','name','url'])<>'{}'::jsonb
@@ -3920,7 +3999,7 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=target_id RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Record change not confirmed'; END IF;
- ELSIF kind IN ('set_lead','add_goal_link','set_link_off','edit_goal_link','remove_goal_link') THEN
+ ELSIF kind IN ('set_lead','add_goal_link','attach_goal_chat','set_link_off','edit_goal_link','remove_goal_link') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
    IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
@@ -3944,7 +4023,26 @@ BEGIN
      links:=coalesce(e.payload#>ARRAY['meta','goals',pos::text,'links'],'[]'::jsonb);
      link_rows:=wf_revision_private.goal_links(links);
      IF link_rows IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
-     IF kind='add_goal_link' THEN
+     IF kind='attach_goal_chat' THEN
+       -- The committed receipt has already been checked above. A replay
+       -- never depends on whether this source was later edited or trashed.
+       IF wf_revision_private.record_create_order(actor,p_board,'__c:',e.payload,NULL) IS NULL THEN
+         RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+       END IF;
+       SELECT * INTO source_chat FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+         AND x.item_key=source_key AND NOT x.removed FOR SHARE;
+       IF NOT FOUND OR source_chat.revision IS DISTINCT FROM (p_change->>'sourceRevision')::bigint
+          OR NOT wf_revision_private.record_ready(source_key,source_chat.payload,e.payload) THEN
+         RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+       END IF;
+       source_link:=wf_revision_private.goal_chat_link(source_key,source_chat.payload,link_id);
+       IF source_link IS NULL OR EXISTS(SELECT FROM jsonb_array_elements(links) l
+          WHERE l->>'id'=link_id OR l->'url'=source_link->'url' OR l->'cid'=source_link->'cid') THEN
+         RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+       END IF;
+       retained:=jsonb_build_object('goal',target_id,'source',source_key,'sourceRevision',source_chat.revision);
+       links:=links||jsonb_build_array(source_link);
+     ELSIF kind='add_goal_link' THEN
        IF EXISTS(SELECT FROM jsonb_array_elements(link_rows) l WHERE l->>'id'=link_id OR l->>'url'=link_url) THEN
          RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
        END IF;
@@ -3968,7 +4066,10 @@ BEGIN
      END IF;
      changed:=jsonb_set(e.payload,ARRAY['meta','goals',pos::text,'links'],links,true);
    END IF;
-   IF NOT wf_revision_private.goal_aux_change_ok(e.payload,changed) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   IF NOT (wf_revision_private.goal_aux_change_ok(e.payload,changed)
+      OR wf_revision_private.goal_chat_attachment_ok(actor,p_board,e.payload,changed)) THEN
+     RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+   END IF;
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Goal detail change not confirmed'; END IF;

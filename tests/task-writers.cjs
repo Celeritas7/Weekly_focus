@@ -561,6 +561,42 @@ test("mixed ancillary rename contract retains exact scope, name-only grammar and
 });
 
 
+test("saved Chat goal attachment pins active source identity and revision without copying source values",async()=>{
+  const {validateAncillaryRows,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const source={id:"__c:saved",revision:7,trashed:false,starred:false};
+  const projection={owner_id:OWNER,board_id:"weekly",epoch:EPOCH,revision:12,payload:{
+    goals:[{id:"g1",name:"Goal one"}],groups:[],liveGroups:[],archiveReady:[],restoreReady:[],leads:{},assignments:[],
+    goalDetails:[{id:"g1",links:[]}],recordCreate:{chat:true,vault:true},
+    recordState:{held:0,records:[source,{id:"__v:other",revision:1,trashed:false,starred:null}]},
+    specialState:{timeline:null,inbox:null}}};
+  const row=validateAncillaryRows([projection],{owner:OWNER,board:"weekly",epoch:EPOCH});
+  const before=structuredClone(row),change={kind:"attach_goal_chat",id:"g1",link:"gl_"+EPOCH,source:source.id,sourceRevision:7};
+  assert(validAncillaryChange(change));assert(eligibleAncillaryChange(row,change));
+  assert.deepEqual(Object.keys(change).sort(),["id","kind","link","source","sourceRevision"]);
+  for(const invalid of [{...change,source:"__v:other"},{...change,source:"__c:"},{...change,source:"__c:bad\nkey"},
+    {...change,sourceRevision:0},{...change,sourceRevision:-1},{...change,sourceRevision:1.5},
+    {...change,sourceRevision:"7"},{...change,sourceRevision:Number.MAX_SAFE_INTEGER+1},
+    {...change,link:"existing"},{...change,url:"https://example.invalid/client-value"},
+    {...change,name:"Client title"},{...change,cid:"other"},{...change,note:"Private source note"}]){
+    assert.equal(validAncillaryChange(invalid),false);
+    assert.equal(eligibleAncillaryChange(row,invalid),false);
+  }
+  for(const held of [{...change,sourceRevision:6},{...change,sourceRevision:8},
+    {...change,source:"__c:missing"},{...change,id:"missing-goal"}])assert.equal(eligibleAncillaryChange(row,held),false);
+  const withPayload=updates=>({...row,payload:{...row.payload,...updates}});
+  assert(!eligibleAncillaryChange(withPayload({recordCreate:{chat:false,vault:true}}),change));
+  assert(!eligibleAncillaryChange(withPayload({recordState:{held:1,records:[]}}),change));
+  assert(!eligibleAncillaryChange(withPayload({recordState:{held:0,records:[{...source,trashed:true}]}}),change));
+  assert(!eligibleAncillaryChange(withPayload({recordState:{held:0,records:[source,source]}}),change));
+  assert(!eligibleAncillaryChange(withPayload({goalDetails:[{id:"g1",links:null}]}),change));
+  assert(!eligibleAncillaryChange(withPayload({goalDetails:[{id:"g1",links:[{id:change.link}]}]}),change));
+  assert(!eligibleAncillaryChange({...row,revision:Number.MAX_SAFE_INTEGER},change));
+  // The source is read-only: its highest valid revision can still be referenced.
+  assert(eligibleAncillaryChange(withPayload({recordState:{held:0,records:[{...source,revision:Number.MAX_SAFE_INTEGER}]}}),
+    {...change,sourceRevision:Number.MAX_SAFE_INTEGER}));
+  assert.deepEqual(row,before);
+});
+
 test("record recovery projects only identities and state; private labels require exact scope and revision",async()=>{
   const {validRecordState,validateRecordLabels,validateAncillaryRows,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
   const scope={owner:OWNER,board:"weekly",epoch:EPOCH};

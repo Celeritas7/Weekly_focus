@@ -1882,6 +1882,7 @@ def check_hosted_candidate(admin,connect,pwd):
     assert admin.execute("select retained->>'id' from wf_revision_private.receipts where item_key='__ancillary' and operation=%s",(UUID(int=146),)).fetchone()==("g",)
     print("PASS A2C authoritative scope disposition: owner-isolated legacy/revision/held, incomplete enrollment and retained private evidence holds")
     check_ordinary_lifecycle(admin,connect)
+    check_goal_chat_attachments(admin,connect)
     try:
         with admin.transaction():
             admin.execute("delete from auth.users where id=%s",(FIRST,))
@@ -1890,6 +1891,215 @@ def check_hosted_candidate(admin,connect,pwd):
     else:
         raise AssertionError("enrolled owner deletion bypassed retention fence")
     print("PASS hosted-shaped install: unqualified/drift refusal, unchanged legacy rows/history, scoped RPC grants, original-table writes, inventory mirror, mixed completion boundary, lifecycle hold, owner/service/truncate fences")
+
+
+def check_goal_chat_attachments(admin,connect):
+    """Source-bound goal references; all records are disposable synthetic data."""
+    board="mixed-goal-chat"
+    other=board+"-other"
+    card={"id":ITEM,"name":"Chat attachment fixture","extension":{"retain":True}}
+    def chat(id,url,title="Saved source",**outer):
+        return {"r":{"id":id,"t":title,"url":url,"u":7,"fold":"Keep folder",
+                     "note":"SYNTHETIC_SOURCE_NOTE","extension":{"retain":True}},"u":9,**outer}
+    sources={
+        "web":chat("web","https://example.invalid/chat-source","  Original saved title  "),
+        "chat":chat("chat","https://claude.ai/chat/synthetic","Claude conversation"),
+        "code":chat("code","https://www.claude.ai/code/synthetic","Code session"),
+        "code-host":chat("code-host","https://code.claude.com/synthetic",""),
+        "code-lookalike":chat("code-lookalike","https://code.claude.com.evil.invalid/synthetic","Lookalike remains web"),
+        "chat-lookalike":chat("chat-lookalike","https://claude.ai.evil.invalid/synthetic","Lookalike also web"),
+        "long-title":chat("long-title","https://example.invalid/long-title","Long title "*30),
+        "max-revision":chat("max-revision","https://example.invalid/max-revision","Read-only source at maximum revision"),
+        "duplicate-url":chat("duplicate-url","https://example.invalid/chat-source","Another source with same destination"),
+        "trash":chat("trash","https://example.invalid/trash"),
+        "unsafe":chat("unsafe","javascript:alert(1)"),
+        "missing-url":chat("missing-url",""),
+        "bad-title":chat("bad-title","https://example.invalid/bad-title",{"invalid":True}),
+        "control-title":chat("control-title","https://example.invalid/control-title","Bad\nTitle"),
+    }
+    sources["trash"]["del"]=True
+    old_link={"id":"old-reference","kind":"web","t":"Keep original","url":"https://example.invalid/old","off":True,"extension":{"retain":True}}
+    original={"meta":{"goals":[{"id":"go_source","name":"Source goal","ord":8,"links":[old_link],"extension":{"retain":True}},
+                {"id":"go_other","name":"Other goal","ord":11}],"cord":list(sources),"cchats":[],"retain":{"unknown":True}},
+              "targetOrder":[ITEM],"u":5,"extension":{"retain":True}}
+    def seed(owner,name,document,records,removed=None):
+        admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps) values(%s,%s,%s::jsonb)",
+                      (owner,name,json.dumps([card])))
+        for key,payload in [(ITEM,{"subtasks":[],"notes":"Keep project"}),("__board",document),*records]:
+            admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,%s,%s::jsonb)",
+                          (owner,name,key,json.dumps(payload)))
+        # The ordinary-write fence resets these columns. Seed retained
+        # boundary evidence only in this disposable, not-yet-enrolled
+        # fixture, then restore the real trigger before every tested action.
+        if removed or any(key=="__c:max-revision" for key,_ in records):
+            assert not admin.execute("select 1 from wf_revision_private.enrollment where user_id=%s and board_id=%s",(owner,name)).fetchall()
+            admin.execute("alter table public.weekly_focus_entries disable trigger zz_wf_revision_fence")
+            if removed:
+                admin.execute("update public.weekly_focus_entries set removed=true where user_id=%s and board_id=%s and item_key=%s",(owner,name,removed))
+            admin.execute("update public.weekly_focus_entries set revision=9007199254740991 where user_id=%s and board_id=%s and item_key='__c:max-revision'",(owner,name))
+            admin.execute("alter table public.weekly_focus_entries enable trigger zz_wf_revision_fence")
+        admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(owner,name,EPOCH))
+        admin.execute("insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects) values(%s,%s,1,true,%s::jsonb)",
+                      (owner,name,json.dumps({ITEM:card})))
+    with admin.transaction():
+        seed(FIRST,board,original,[("__c:"+id,payload) for id,payload in sources.items()])
+        foreign=chat("foreign","https://example.invalid/foreign")
+        seed(SECOND,board,{"meta":{"goals":[],"cord":["foreign"]}},[("__c:foreign",foreign)])
+        seed(FIRST,other,{"meta":{"goals":[],"cord":["elsewhere"]}},[("__c:elsewhere",chat("elsewhere","https://example.invalid/elsewhere"))])
+        for suffix,document,payload,removed in (
+            ("inline",{"meta":{"goals":original["meta"]["goals"],"cord":["source"],"cchats":[{"id":"source","t":"Ambiguous inline"}]}},
+             chat("source","https://example.invalid/inline"),None),
+            ("malformed",{"meta":{"goals":original["meta"]["goals"],"cord":["source"]}},
+             chat("wrong-id","https://example.invalid/malformed"),None),
+            ("removed",{"meta":{"goals":original["meta"]["goals"],"cord":["source"]}},
+             chat("source","https://example.invalid/removed"),"__c:source"),
+        ):
+            seed(FIRST,board+"-"+suffix,document,[("__c:source",payload)],removed)
+    def snapshot():
+        return admin.execute("select to_jsonb(e) from public.weekly_focus_entries e where board_id like 'mixed-goal-chat%' and item_key<>'__board' order by user_id,board_id,item_key").fetchall()
+    sources_before=snapshot()
+    def saved(db,key="__board",name=board):
+        return db.execute("select revision,payload from public.weekly_focus_entries where user_id=%s and board_id=%s and item_key=%s",(FIRST,name,key)).fetchone()
+    def intent(id="web",n=6000,revision=1):
+        return {"kind":"attach_goal_chat","id":"go_source","link":"gl_"+str(UUID(int=n)),"source":"__c:"+id,"sourceRevision":revision}
+    def apply(db,n,base,change,name=board,epoch=EPOCH):
+        return db.execute("select * from public.wf_rev_change_ancillary(%s,%s,%s,%s,%s::jsonb)",
+                          (name,epoch,UUID(int=n),base,json.dumps(change))).fetchone()
+    expected=json.loads(json.dumps(original))
+    first=intent()
+    with connect("authenticator") as db:
+        with auth_request(db):
+            assert db.execute("select mode from public.wf_rev_read_scope(%s)",(board,)).fetchone()==("mixed",)
+            denied(db,"select wf_revision_private.goal_chat_link('__c:web','{}','x')")
+            denied(db,"select wf_revision_private.goal_chat_attachment_ok(%s,%s,'{}','{}')",(FIRST,board))
+            for n,bad in enumerate((
+                {**first,"source":"__v:web"},{**first,"source":"__c:"},{**first,"source":"__c:web\n"},
+                {**first,"sourceRevision":0},{**first,"sourceRevision":-1},{**first,"sourceRevision":1.5},
+                {**first,"sourceRevision":"1"},{**first,"sourceRevision":9007199254740992},
+                {**first,"url":"https://example.invalid/forged"},{**first,"name":"Forged title"},{**first,"cid":"forged"},
+                {k:v for k,v in first.items() if k!="sourceRevision"},
+            ),6100):
+                assert apply(db,n,1,bad)==("refused",None),bad
+            for n,id in enumerate(("foreign","elsewhere","missing","trash","unsafe","missing-url","bad-title","control-title"),6120):
+                assert apply(db,n,1,intent(id,n))==("blocked",1),id
+            assert apply(db,6130,1,{**first,"sourceRevision":2})==("blocked",1)
+            assert apply(db,6131,1,first,epoch=UUID(int=1))==("refused",None)
+            for n,suffix in enumerate(("inline","malformed","removed"),6132):
+                assert apply(db,n,1,intent("source",n),name=board+"-"+suffix)==("blocked",1),suffix
+            assert saved(db)==(1,original)
+            base=1
+            for n,id,kind,title in (
+                (6000,"web","web","Original saved title"),
+                (6001,"chat","chat","Claude conversation"),
+                (6002,"code","code","Code session"),
+                (6003,"code-host","code","Claude Code session"),
+                (6004,"code-lookalike","web","Lookalike remains web"),
+                (6005,"chat-lookalike","web","Lookalike also web"),
+                (6006,"long-title","web",sources["long-title"]["r"]["t"].strip()[:120]),
+                (6007,"max-revision","web","Read-only source at maximum revision"),
+            ):
+                command=intent(id,n,9007199254740991 if id=="max-revision" else 1)
+                assert apply(db,n,base,command)==("applied",base+1)
+                assert apply(db,n,base,command)==("replayed",base+1)
+                expected["meta"]["goals"][0]["links"].append({"id":command["link"],"kind":kind,"t":title,"url":sources[id]["r"]["url"],"cid":id})
+                base+=1
+                assert saved(db)==(base,expected)
+            assert apply(db,6140,base,intent("duplicate-url",6140))==("blocked",base)
+            assert apply(db,6141,base,intent("web",6141))==("blocked",base)
+            assert apply(db,6142,base-1,intent("web",6142))==("conflict",base)
+            assert apply(db,6000,1,{**first,"sourceRevision":2})==("id-reused",base)
+            # Linked destinations remain held in the ordinary link editor.
+            assert apply(db,6143,base,{"kind":"edit_goal_link","id":"go_source","link":first["link"],
+              "name":"Forged rewrite","url":"https://example.invalid/rewritten"})==("blocked",base)
+        assert snapshot()==sources_before
+        # The source-bound independent fence refuses fabricated identity,
+        # title, destination, kind, extra fields, duplicate source and sibling edits.
+        def fence(old,new,owner=FIRST,name=board):
+            return admin.execute("select wf_revision_private.goal_chat_attachment_ok(%s,%s,%s::jsonb,%s::jsonb)",
+                                 (owner,name,json.dumps(old),json.dumps(new))).fetchone()[0]
+        just_first=json.loads(json.dumps(original))
+        just_first["meta"]["goals"][0]["links"].append(expected["meta"]["goals"][0]["links"][1])
+        assert fence(original,just_first)
+        assert not admin.execute("select wf_revision_private.goal_aux_change_ok(%s::jsonb,%s::jsonb)",(json.dumps(original),json.dumps(just_first))).fetchone()[0]
+        for field,value in (("cid","foreign"),("t","Forged title"),("url","https://example.invalid/forged"),("kind","code"),("extra","not permitted")):
+            forged=json.loads(json.dumps(just_first));forged["meta"]["goals"][0]["links"][-1][field]=value
+            assert not fence(original,forged),(field,value)
+        forged=json.loads(json.dumps(just_first));forged["meta"]["goals"][1]["name"]="Unexpected rewrite"
+        assert not fence(original,forged)
+        forged=json.loads(json.dumps(just_first));forged["meta"]["goals"][0]["links"][0]["extension"]={}
+        assert not fence(original,forged)
+        assert not fence(original,just_first,SECOND)
+        assert not fence(original,just_first,name=other)
+        duplicate=json.loads(json.dumps(expected));duplicate["meta"]["goals"][0]["links"].append({**just_first["meta"]["goals"][0]["links"][-1],"id":"gl_"+str(UUID(int=6144))})
+        assert not fence(expected,duplicate)
+        # Exercise the actual protected table trigger as the isolated writer,
+        # while preserving the real authenticator/authenticated request scope.
+        # Direct SET ROLE from fixture_admin makes subject() NULL and would
+        # update zero rows under RLS without ever reaching the row fence.
+        forged=json.loads(json.dumps(expected));forged["meta"]["goals"][0]["links"].append({"id":"gl_"+str(UUID(int=6145)),"kind":"web","t":"Forged","url":"https://example.invalid/forged","cid":"foreign"})
+        protected_before=admin.execute("select to_jsonb(e) from public.weekly_focus_entries e where user_id=%s and board_id=%s and item_key='__board'",(FIRST,board)).fetchone()
+        admin.execute("""
+          CREATE FUNCTION public.fixture_goal_attachment_forge(p_board text,p_payload jsonb)
+          RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+          DECLARE actor uuid:=wf_revision_private.subject(); visible integer; changed integer;
+          BEGIN
+            SELECT count(*) INTO visible FROM public.weekly_focus_entries e
+              WHERE e.user_id=actor AND e.board_id=p_board AND e.item_key='__board';
+            IF actor IS NULL OR visible<>1 THEN
+              RAISE EXCEPTION 'Fixture did not reach the protected board row';
+            END IF;
+            UPDATE public.weekly_focus_entries SET payload=p_payload
+              WHERE user_id=actor AND board_id=p_board AND item_key='__board';
+            GET DIAGNOSTICS changed=ROW_COUNT;
+            RETURN changed;
+          END $$;
+          REVOKE ALL ON FUNCTION public.fixture_goal_attachment_forge(text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+          ALTER FUNCTION public.fixture_goal_attachment_forge(text,jsonb) OWNER TO wf_revision_writer;
+          GRANT EXECUTE ON FUNCTION public.fixture_goal_attachment_forge(text,jsonb) TO authenticated;
+        """)
+        try:
+            with auth_request(db):
+                try:
+                    with db.transaction():
+                        db.execute("select public.fixture_goal_attachment_forge(%s,%s::jsonb)",(board,json.dumps(forged)))
+                except InsufficientPrivilege as exc:
+                    assert "Goal identity, order and other fields must remain unchanged" in str(exc),str(exc)
+                else:
+                    raise AssertionError("Forged source attachment bypassed the protected board fence")
+        finally:
+            admin.execute("drop function public.fixture_goal_attachment_forge(text,jsonb)")
+        assert admin.execute("select to_jsonb(e) from public.weekly_focus_entries e where user_id=%s and board_id=%s and item_key='__board'",(FIRST,board)).fetchone()==protected_before
+        with auth_request(db):
+            # A newer source cannot be substituted into a retained selection.
+            edit={"kind":"edit_record","id":"__c:web","field":"url","value":"https://example.invalid/changed-source"}
+            assert apply(db,6150,base,edit)==("applied",base+1);base+=1
+            assert apply(db,6151,base,intent("web",6151,1))==("blocked",base)
+            assert apply(db,6152,base,intent("web",6152,2))==("blocked",base)  # duplicate cid despite new URL
+            assert apply(db,6000,1,first)==("replayed",2)
+            assert apply(db,6153,base,{"kind":"trash_record","id":"__c:web"})==("applied",base+1);base+=1
+            assert apply(db,6000,1,first)==("replayed",2)
+            original_source=saved(db,"__c:web")
+            before_detach=saved(db)[1]
+            remove={"kind":"remove_goal_link","id":"go_source","link":first["link"]}
+            assert apply(db,6154,base,remove)==("applied",base+1);base+=1
+            assert saved(db,"__c:web")==original_source
+            detached=saved(db)[1]
+            assert detached["meta"]["goals"][0]["links"]==[l for l in before_detach["meta"]["goals"][0]["links"] if l["id"]!=first["link"]]
+            assert detached["meta"]["goals"][1:]==before_detach["meta"]["goals"][1:]
+            assert apply(db,6000,1,first)==("replayed",2)
+            assert saved(db)[1]==detached
+            denied(db,"update public.weekly_focus_entries set payload='{}' where board_id=%s",(board,))
+        with auth_request(db,SECOND):
+            assert apply(db,6160,1,first)==("blocked",1)
+            assert not db.execute("select * from public.wf_rev_read_record_editor(%s,'__c:web')",(board,)).fetchall()
+        for role in ("anon","service_role"):
+            with auth_request(db,role=role):
+                denied(db,"select * from public.wf_rev_change_ancillary(%s,%s,%s,1,%s::jsonb)",(board,EPOCH,UUID(int=6161),json.dumps(first)))
+    receipt=admin.execute("select intent,retained from wf_revision_private.receipts where user_id=%s and board_id=%s and operation=%s",(FIRST,board,UUID(int=6000))).fetchone()
+    assert receipt==(["ancillary-v1",1,first],{"goal":"go_source","source":"__c:web","sourceRevision":1})
+    assert "SYNTHETIC_SOURCE_NOTE" not in json.dumps(receipt)
+    assert admin.execute("select retained->'link' from wf_revision_private.receipts where user_id=%s and board_id=%s and operation=%s",(FIRST,board,UUID(int=6154))).fetchone()==(just_first["meta"]["goals"][0]["links"][-1],)
+    print("PASS A2C saved Chat goal attachment: authoritative source, exact revisions/host kinds, independent row fence, duplicate holds, source preservation and replay after edit/Trash/detach")
 
 
 def check_ordinary_lifecycle(admin,connect):
