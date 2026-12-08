@@ -23,7 +23,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity","read_schedule"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({readTapal(context){return readTapalRows(client,context);},rpc(name,args){
@@ -589,9 +589,48 @@ export function validateBoardActivity(rows,{owner,board,epoch},observed){
   }
   return copy(p);
 }
+const scheduleKinds=["create_schedule","set_schedule_done","remove_schedule"];
+const scheduleItem=id=>item(id)&&id!=="app:cost-requests"&&Array.from(id).length<=256&&id===id.trim()&&
+  !/[\u0000-\u001f\u007f-\u009f]/.test(id);
+export function validScheduleChange(c){
+  if(!object(c)||!scheduleKinds.includes(c.kind)||!scheduleItem(c.id)||!c.day||!validDay(c.day)||
+     !version(c.base)||c.base>=Number.MAX_SAFE_INTEGER)return false;
+  const keys=Object.keys(c).sort().join(",");
+  if(c.kind==="create_schedule")return keys==="base,day,id,kind";
+  if(c.base===0)return false;
+  return c.kind==="set_schedule_done"?keys==="base,day,id,kind,on"&&typeof c.on==="boolean":keys==="base,day,id,kind";
+}
+// Read existing Calendar state and labels only on demand. The durable
+// queue retains the explicit day in each typed change; that chosen civil
+// day never follows a later clock or timezone change.
+export function validateSchedule(rows,{owner,board,epoch},observed,day){
+  const row=Array.isArray(rows)&&rows.length===1?rows[0]:null,p=row?.payload;
+  const fail=()=>{throw Error("Calendar schedule needs review");};
+  if(!day||!validDay(day)||!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||
+     !version(observed?.revision)||observed.revision<1||row.revision!==observed.revision||
+     !object(p)||Object.keys(p).sort().join(",")!=="day,projects"||p.day!==day||!Array.isArray(p.projects)||
+     p.projects.some(x=>!object(x)||Object.keys(x).sort().join(",")!=="available,id,name,state"||
+       !scheduleItem(x.id)||!text(x.name)||typeof x.available!=="boolean")||
+     new Set(p.projects.map(x=>x.id)).size!==p.projects.length)fail();
+  for(const x of p.projects){
+    const st=x.state;
+    if(st===null)continue;
+    if(!object(st)||Object.keys(st).sort().join(",")!=="done,removed,revision"||!version(st.revision)||
+       typeof st.removed!=="boolean"||typeof st.done!=="boolean"||st.revision===0&&(st.removed||st.done))fail();
+  }
+  return copy(p);
+}
+export function eligibleScheduleChange(details,change){
+  if(!validScheduleChange(change)||details?.day!==change.day||!Array.isArray(details.projects))return false;
+  const project=details.projects.find(x=>x.id===change.id),st=project?.state;
+  if(project?.available!==true||!st||st.revision!==change.base)return false;
+  if(change.kind==="create_schedule")return st.revision===0||st.removed===true;
+  return st.revision>0&&!st.removed&&(change.kind==="remove_schedule"||st.done!==change.on);
+}
 export function validAncillaryChange(change){
   if(!object(change)||!text(change.id))return false;
   const keys=Object.keys(change).sort().join(",");
+  if(scheduleKinds.includes(change.kind))return validScheduleChange(change);
   if(activityKinds.includes(change.kind))return validBoardActivityChange(change);
   if(extraKinds.includes(change.kind))return validBoardExtraChange(change);
   if(specialKinds.includes(change.kind)){
@@ -827,7 +866,7 @@ export function eligibleAncillaryChange(row,change){
   const p=row.payload;
   // Definition details are deliberately not durable. The typed writer
   // rechecks exact section/identity/field under the original revision.
-  if(activityKinds.includes(change.kind)||extraKinds.includes(change.kind))return object(p);
+  if(activityKinds.includes(change.kind)||extraKinds.includes(change.kind)||scheduleKinds.includes(change.kind))return object(p);
   if(specialKinds.includes(change.kind)){
     const list=p?.specialState?.[timelineKind(change.kind)?"timeline":"inbox"];
     if(!list||list.revision>=Number.MAX_SAFE_INTEGER)return false;
@@ -908,7 +947,9 @@ export function eligibleAncillaryChange(row,change){
 export function createMixedCompletionView({client,owner,board,epoch,token,current,host,engine,online=()=>navigator.onLine}){
   if(!uuid(owner)||!uuid(epoch)||!text(board)||!text(token)||!host||!engine||typeof current!=="function")
     throw Error("Verified mixed-board scope required");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,boardActivity=null,goalChatPicker=null,operations=[],handoffState={clear:false};
+  const openedAt=new Date();
+  let calendarDay=[String(openedAt.getFullYear()).padStart(4,"0"),String(openedAt.getMonth()+1).padStart(2,"0"),String(openedAt.getDate()).padStart(2,"0")].join("-");
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,boardActivity=null,calendarSchedule=null,goalChatPicker=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -941,6 +982,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(specialDetails&&specialDetails.revision!==observed.revision)specialDetails=null;
     if(boardExtras&&boardExtras.revision!==observed.revision)boardExtras=null;
     if(boardActivity&&boardActivity.revision!==observed.revision)boardActivity=null;
+    if(calendarSchedule&&calendarSchedule.revision!==observed.revision)calendarSchedule=null;
     if(goalChatPicker&&goalChatPicker.revision!==observed.revision)goalChatPicker=null;
     ancillary=observed;return observed;
   }
@@ -1031,7 +1073,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;goalChatPicker=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;goalChatPicker=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
@@ -1071,6 +1113,81 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   const specialPanel=add("div","","mixed-special");
   const extraPanel=add("div","","mixed-board-extras");
   const activityPanel=add("div","","mixed-board-activity");
+  const calendarPanel=add("div","","mixed-calendar");
+  function revealSchedule(){
+    if(!ready()||!calendarDay||!validDay(calendarDay))return;
+    const requestedDay=calendarDay;
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary)throw Error("Calendar schedule held");
+      await admitMixed();
+      const result=await scopedRead(scope,"read_schedule",{p_board:board,p_day:requestedDay});
+      guard();
+      if(calendarDay!==requestedDay)return; // A late read cannot change the selected day.
+      const details=validateSchedule(result,scope,ancillary,requestedDay);
+      calendarSchedule={revision:ancillary.revision,details};
+    });
+  }
+  function paintCalendar(){
+    calendarPanel.replaceChildren();
+    const heading=document.createElement("strong");heading.textContent="Calendar schedule";calendarPanel.append(heading);
+    const label=document.createElement("label"),date=document.createElement("input"),detailsPanel=document.createElement("div");
+    label.textContent="Calendar date ";date.type="date";date.setAttribute("aria-label","Calendar date");date.value=calendarDay;
+    // Selecting a day is local view state, including while a read is pending.
+    date.disabled=!inScope()||!online();
+    date.oninput=date.onchange=()=>{
+      if(!inScope()||!online())return;
+      calendarDay=date.value;calendarSchedule=null;detailsPanel.replaceChildren();
+      load.disabled=!ready()||!calendarDay||!validDay(calendarDay);
+    };
+    label.append(date);calendarPanel.append(label);
+    const load=taskControl(calendarPanel,"Load calendar schedule",ready()&&!!calendarDay&&validDay(calendarDay),revealSchedule);
+    calendarPanel.append(detailsPanel);
+    if(!calendarSchedule||calendarSchedule.revision!==ancillary.revision||calendarSchedule.details.day!==calendarDay)return;
+    const loaded=calendarSchedule,observed=ancillary,{day,projects}=loaded.details;
+    const summary=document.createElement("p");summary.textContent="Scheduled projects for "+day;detailsPanel.append(summary);
+    function retain(change,message,confirmation){
+      if(!ready()||calendarSchedule!==loaded||calendarDay!==day||ancillary.revision!==observed.revision||
+         !eligibleScheduleChange(loaded.details,change))return;
+      if(confirmation&&!confirm(confirmation))return;
+      if(calendarSchedule!==loaded||calendarDay!==day)return;
+      retainNewRecord(observed,change,message);
+    }
+    const candidates=projects.filter(x=>x.available&&x.state?.revision===0);
+    if(candidates.length){
+      const form=document.createElement("section"),label=document.createElement("label"),select=document.createElement("select"),message=document.createElement("p");
+      label.textContent="Project to schedule ";select.setAttribute("aria-label","Project to schedule");select.disabled=!ready();
+      const placeholder=document.createElement("option");placeholder.value="";placeholder.textContent="Choose a project";select.append(placeholder);
+      for(const project of candidates){
+        const option=document.createElement("option");option.value=project.id;
+        option.textContent=project.name+" ("+project.id.slice(0,project.id.indexOf(":"))+")";select.append(option);
+      }
+      label.append(select);form.append(label);message.setAttribute("role","status");form.append(message);
+      const change=()=>({kind:"create_schedule",id:select.value,day,base:0});
+      const save=taskControl(form,"Schedule project",false,()=>retain(change(),message));
+      select.onchange=()=>{save.disabled=!ready()||!eligibleScheduleChange(loaded.details,change());};
+      detailsPanel.append(form);
+    }
+    for(const project of projects){
+      const st=project.state;
+      if(project.available&&st?.revision===0)continue;
+      const row=document.createElement("section"),description=document.createElement("p"),message=document.createElement("p");
+      description.textContent=!project.available?"Unavailable for scheduling: "+project.name:
+        st===null?"Schedule needs review: "+project.name:
+        project.name+" · "+(st.removed?"Removed from this day":st.done?"Completed":"Open");
+      row.append(description);message.setAttribute("role","status");row.append(message);detailsPanel.append(row);
+      if(!project.available||st===null)continue;
+      const command=(kind,fields={})=>({kind,id:project.id,day,base:st.revision,...fields});
+      function control(label,change,confirmation){
+        taskControl(row,label,ready()&&eligibleScheduleChange(loaded.details,change),()=>retain(change,message,confirmation));
+      }
+      if(st.removed){
+        control("Schedule again: "+project.name,command("create_schedule"),"Schedule this project again on "+day+" and reset this occurrence to open? Its saved details will be preserved.");
+      }else{
+        control((st.done?"Reopen scheduled project: ":"Complete scheduled project: ")+project.name,command("set_schedule_done",{on:!st.done}));
+        control("Remove scheduled project: "+project.name,command("remove_schedule"),"Remove this project from "+day+"? Its saved schedule will be retained.");
+      }
+    }
+  }
   function revealActivity(){
     if(!ready())return;
     run(async()=>{
@@ -1290,7 +1407,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(privateCreateSlots.includes(slot)&&(!observed.payload.recordCreate.vault||
       observed.payload.recordState.records.some(r=>r.id===id)))return;
     const operation=crypto.randomUUID();
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;goalChatPicker=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;goalChatPicker=null;paint();
     status.textContent="Submitting private replacement online…";
     let failed=false;
     try{
@@ -1364,7 +1481,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // outbox lock). Never advertise a ready board while that is pending.
     // Keep the form attached until the write is confirmed so a storage
     // refusal cannot erase the user's input.
-    status.textContent=newRecordKinds.includes(change.kind)?"Retaining new record draft…":
+    status.textContent=scheduleKinds.includes(change.kind)?"Retaining calendar change…":newRecordKinds.includes(change.kind)?"Retaining new record draft…":
       ["edit_record","refresh_tapal"].includes(change.kind)?"Retaining record edit draft…":specialKinds.includes(change.kind)?"Retaining Timeline/Inbox draft…":extraKinds.includes(change.kind)?"Retaining board definition draft…":"Retaining record layout draft…";
     sync.disabled=true;
     const controls=Array.from(message.parentElement.querySelectorAll("input,select,textarea,button")).filter(el=>!el.disabled);
@@ -1554,8 +1671,8 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
     list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();extraPanel.replaceChildren();activityPanel.replaceChildren();
-    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;goalChatPicker=null;}
-    if(ancillary){paintBoardExtras();paintBoardActivity();}
+    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;goalChatPicker=null;}
+    if(ancillary){paintBoardExtras();paintBoardActivity();paintCalendar();}
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Timeline and Inbox";specialPanel.append(heading);
       const state=ancillary.payload.specialState;
@@ -2142,11 +2259,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;goalChatPicker=null;if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;goalChatPicker=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;goalChatPicker=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;goalChatPicker=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,

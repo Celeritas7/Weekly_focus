@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the twenty-four namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the twenty-five namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity","read_schedule"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,24);assert.equal(client.from,undefined);
+  assert.equal(calls.length,25);assert.equal(client.from,undefined);
 });
 
 
@@ -1118,4 +1118,65 @@ test("routine/place activity pins date and row version; on-demand projection rej
     {...row,payload:{...payload,routines:[{...payload.routines[0],state:{...payload.routines[0].state,prev:{secret:true}}}]}},
     {...row,payload:{...payload,places:[{...payload.places[0],state:{...payload.places[0].state,canReset:false}}]}}])
     assert.throws(()=>validateBoardActivity([bad],scope,observed),/Routine\/place activity needs review/);
+});
+
+test("Calendar commands pin the full project identity, civil day and exact schedule revision",async()=>{
+  const {validScheduleChange,validAncillaryChange,eligibleAncillaryChange}=await import("../js/wf-revision-mount.mjs");
+  const create={kind:"create_schedule",id:"app:inactive:part",day:"2028-02-29",base:0};
+  const complete={kind:"set_schedule_done",id:"study:book",day:"2026-12-31",base:4,on:true};
+  const remove={kind:"remove_schedule",id:"office:meeting",day:"2027-01-01",base:2};
+  const observed={revision:12,payload:{goals:[],groups:[]}};
+  for(const change of [create,{...create,base:3},complete,{...complete,on:false},remove,
+    {...create,day:"0001-01-01"},{...create,day:"9999-12-31"}]){
+    assert(validScheduleChange(change));assert(validAncillaryChange(change));assert(eligibleAncillaryChange(observed,change));
+  }
+  for(const change of [{...create,kind:"replace_schedule"},{...create,day:""},{...create,day:"2026-02-29"},
+    {...create,day:"0000-01-01"},{...create,day:"2028-02-29T00:00:00Z"},{...create,day:"2028-2-29"},
+    {...create,id:"app:cost-requests"},{...create,id:"app:"},{...create,id:"sched:2028-02-29:app:x"},
+    {...create,id:"app:x\n"},{...create,id:"app:"+"x".repeat(253)},
+    {...create,base:-1},{...create,base:1.5},{...create,base:Number.MAX_SAFE_INTEGER},{...create,base:"0"},
+    {...create,done:false},{...create,payload:{done:false}},{...create,owner:OWNER},
+    {...complete,base:0},{...complete,on:1},{...complete,removed:false},{...remove,base:0},{...remove,force:true}])
+    assert(!validAncillaryChange(change));
+  assert(!eligibleAncillaryChange({...observed,revision:Number.MAX_SAFE_INTEGER},create));
+  assert(!JSON.stringify(create).includes("name"));
+});
+
+test("Calendar projection is scope/day-bound and supports only the observed occurrence lifecycle",async()=>{
+  const {validateSchedule,eligibleScheduleChange}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH},observed={revision:7,payload:{}},day="2026-12-31";
+  const projects=[
+    {id:"app:inactive:part",name:"Inactive project",available:true,state:{revision:0,removed:false,done:false}},
+    {id:"study:book",name:"Study project",available:true,state:{revision:3,removed:false,done:false}},
+    {id:"office:meeting",name:"Office project",available:true,state:{revision:2,removed:true,done:true}},
+    {id:"app:malformed",name:"Held project",available:true,state:null},
+    {id:"app:special",name:"Special project",available:false,state:{revision:5,removed:false,done:true}},
+    {id:"app:archived",name:"Archived project",available:false,state:{revision:0,removed:false,done:false}}
+  ];
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload:{day,projects}};
+  const details=validateSchedule([row],scope,observed,day);
+  assert.deepEqual(details,row.payload);
+  const c=(kind,index,fields={})=>({kind,id:projects[index].id,day,base:projects[index].state?.revision??1,...fields});
+  for(const change of [c("create_schedule",0),c("create_schedule",2),c("set_schedule_done",1,{on:true}),c("remove_schedule",1)])
+    assert(eligibleScheduleChange(details,change));
+  for(const change of [c("create_schedule",1),c("set_schedule_done",0,{on:true}),c("remove_schedule",0),
+    c("set_schedule_done",2,{on:false}),c("remove_schedule",2),c("remove_schedule",3),c("create_schedule",5),
+    c("set_schedule_done",4,{on:false}),c("set_schedule_done",1,{on:false}),
+    c("set_schedule_done",1,{on:true,day:"2027-01-01"}),c("set_schedule_done",1,{on:true,base:4}),
+    c("create_schedule",2,{base:0}),c("create_schedule",0,{id:"app:missing"})])
+    assert(!eligibleScheduleChange(details,change));
+  const replace=(index,patch)=>({...row,payload:{day,projects:projects.map((x,i)=>i===index?{...x,...patch}:x)}});
+  for(const bad of [{...row,owner_id:OTHER},{...row,board_id:"other"},{...row,epoch:OTHER},{...row,revision:8},
+    {...row,payload:{...row.payload,day:"2027-01-01"}},{...row,payload:{...row.payload,history:[]}},
+    {...row,payload:{day,projects:[...projects,projects[0]]}},replace(0,{id:"app:cost-requests"}),
+    replace(0,{name:""}),replace(0,{available:"yes"}),replace(0,{private:"hidden"}),
+    replace(0,{state:{revision:0,removed:true,done:false}}),replace(0,{state:{revision:0,removed:false,done:true}}),
+    replace(1,{state:{revision:3,removed:false,done:false,extension:"private"}}),
+    replace(1,{state:{revision:3,removed:false,done:"false"}}),replace(1,{state:{revision:-1,removed:false,done:false}})])
+    assert.throws(()=>validateSchedule([bad],scope,observed,day),/Calendar schedule needs review/);
+  for(const invalidDay of ["","2026-02-30","2026-12-31T00:00Z"])
+    assert.throws(()=>validateSchedule([row],scope,observed,invalidDay),/Calendar schedule needs review/);
+  details.projects[0].name="Changed copy";
+  assert.equal(row.payload.projects[0].name,"Inactive project");
+  assert.equal(JSON.stringify(observed),'{"revision":7,"payload":{}}');
 });

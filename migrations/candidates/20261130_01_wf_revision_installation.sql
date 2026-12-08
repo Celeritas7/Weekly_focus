@@ -243,6 +243,102 @@ END $$;
 REVOKE ALL ON FUNCTION wf_revision_private.retained_definition_state_ok(text,jsonb,boolean,jsonb) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION wf_revision_private.retained_definition_state_ok(text,jsonb,boolean,jsonb) TO wf_revision_writer;
 
+-- Calendar occurrences keep their original key and {done} payload. The
+-- selected civil day is explicit; it is never shifted to the server day.
+-- Match ECMAScript String.trim exactly, including NBSP and the BOM. POSIX
+-- whitespace depends on the database locale and is not the original UI rule.
+CREATE FUNCTION wf_revision_private.schedule_trim(p_text text)
+RETURNS text LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT btrim(p_text,U&'\0009\000A\000B\000C\000D\0020\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000\FEFF')
+$$;
+CREATE FUNCTION wf_revision_private.schedule_day_ok(p_day text)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF p_day IS NULL OR p_day !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' OR left(p_day,4)='0000' THEN RETURN false; END IF;
+ RETURN to_char(p_day::date,'YYYY-MM-DD')=p_day;
+EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN RETURN false;
+END $$;
+CREATE FUNCTION wf_revision_private.schedule_id_ok(p_item text)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(p_item ~ '^(app|study|office):.+$' AND p_item<>'app:cost-requests'
+   AND length(p_item)<=256 AND p_item=wf_revision_private.schedule_trim(p_item)
+   AND p_item !~ U&'[\0001-\001F\007F-\009F]',false)
+$$;
+CREATE FUNCTION wf_revision_private.schedule_item(p_key text)
+RETURNS text LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF p_key IS NULL OR left(p_key,6)<>'sched:' OR substr(p_key,17,1)<>':'
+    OR NOT wf_revision_private.schedule_day_ok(substr(p_key,7,10))
+    OR NOT wf_revision_private.schedule_id_ok(substr(p_key,18)) THEN RETURN NULL; END IF;
+ RETURN substr(p_key,18);
+END $$;
+-- Identity recognition deliberately does not depend on occurrence state,
+-- active flags, Special classification or group visibility. Those can hold
+-- an individual action without making unrelated mixed checklists disappear.
+CREATE FUNCTION wf_revision_private.schedule_project(p_owner uuid,p_board text,p_item text)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT b.projects->p_item
+ FROM public.weekly_focus_inventory i JOIN wf_revision_private.inventory b USING(user_id,board_id)
+ WHERE i.user_id=p_owner AND i.board_id=p_board AND b.created AND NOT b.closed
+   AND wf_revision_private.schedule_id_ok(p_item)
+   AND jsonb_typeof(i.apps)='array' AND jsonb_typeof(i.study)='array' AND jsonb_typeof(i.office)='array'
+   AND (SELECT count(*) FROM (VALUES ('app',i.apps),('study',i.study),('office',i.office)) a(kind,items)
+     CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(a.items)='array' THEN a.items ELSE '[]'::jsonb END) n(card)
+     WHERE n.card->>'id'=p_item)=1
+   AND EXISTS(SELECT FROM (VALUES ('app',i.apps),('study',i.study),('office',i.office)) a(kind,items)
+     CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(a.items)='array' THEN a.items ELSE '[]'::jsonb END) n(card)
+     WHERE a.kind=split_part(p_item,':',1) AND jsonb_typeof(n.card)='object' AND jsonb_typeof(n.card->'id')='string'
+       AND n.card->>'id'=p_item AND n.card=b.projects->p_item)
+$$;
+CREATE FUNCTION wf_revision_private.retained_schedule_identity_ok(p_owner uuid,p_board text,p_key text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT wf_revision_private.schedule_item(p_key) IS NOT NULL
+   AND wf_revision_private.schedule_project(p_owner,p_board,wf_revision_private.schedule_item(p_key)) IS NOT NULL
+$$;
+CREATE FUNCTION wf_revision_private.schedule_available(p_owner uuid,p_board text,p_item text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(jsonb_typeof(p.card)='object' AND jsonb_typeof(p.card->'name')='string'
+   AND nullif(wf_revision_private.schedule_trim(p.card->>'name'),'') IS NOT NULL
+   AND (NOT (p.card ? 'group') OR p.card->'group'='null'::jsonb OR jsonb_typeof(p.card->'group')='string')
+   AND lower(wf_revision_private.schedule_trim(coalesce(p.card->>'group','')))<>'special',false)
+   AND NOT EXISTS(SELECT FROM public.weekly_focus_entries e WHERE e.user_id=p_owner AND e.board_id=p_board AND e.item_key=p_item AND e.removed)
+   AND (NOT EXISTS(SELECT FROM public.weekly_focus_group_apps a WHERE a.user_id=p_owner AND a.board_id=p_board AND a.item_key=p_item)
+     OR EXISTS(SELECT FROM public.weekly_focus_group_apps a JOIN public.weekly_focus_groups g
+       ON (g.user_id,g.board_id,g.id)=(a.user_id,a.board_id,a.group_id)
+       WHERE a.user_id=p_owner AND a.board_id=p_board AND a.item_key=p_item AND g.archived_at IS NULL))
+ FROM (SELECT wf_revision_private.schedule_project(p_owner,p_board,p_item) card) p
+$$;
+CREATE FUNCTION wf_revision_private.schedule_state_ok(p_payload jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(jsonb_typeof(p_payload)='object'
+   AND (NOT (p_payload ? 'done') OR jsonb_typeof(p_payload->'done')='boolean'),false)
+$$;
+CREATE FUNCTION wf_revision_private.schedule_change_ok(p_old jsonb,p_old_removed boolean,p_new jsonb,p_new_removed boolean,p_insert boolean)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF p_insert IS TRUE THEN RETURN coalesce(p_new_removed IS FALSE AND p_new='{"done":false}'::jsonb,false); END IF;
+ IF p_insert IS NOT FALSE OR p_old_removed IS NULL OR p_new_removed IS NULL
+    OR NOT wf_revision_private.schedule_state_ok(p_old) OR NOT wf_revision_private.schedule_state_ok(p_new) THEN RETURN false; END IF;
+ IF p_old_removed THEN
+   RETURN NOT p_new_removed AND p_new=p_old||'{"done":false}'::jsonb;
+ ELSIF p_new_removed THEN
+   RETURN p_new=p_old;
+ END IF;
+ RETURN coalesce(jsonb_typeof(p_new->'done')='boolean'
+   AND coalesce(p_old->'done','false'::jsonb) IS DISTINCT FROM p_new->'done'
+   AND p_new=p_old||jsonb_build_object('done',p_new->'done'),false);
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.schedule_trim(text),wf_revision_private.schedule_day_ok(text),wf_revision_private.schedule_id_ok(text),
+ wf_revision_private.schedule_item(text),wf_revision_private.schedule_project(uuid,text,text),
+ wf_revision_private.retained_schedule_identity_ok(uuid,text,text),wf_revision_private.schedule_available(uuid,text,text),
+ wf_revision_private.schedule_state_ok(jsonb),wf_revision_private.schedule_change_ok(jsonb,boolean,jsonb,boolean,boolean)
+ FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.schedule_trim(text),wf_revision_private.schedule_day_ok(text),wf_revision_private.schedule_id_ok(text),
+ wf_revision_private.schedule_item(text),wf_revision_private.schedule_project(uuid,text,text),
+ wf_revision_private.retained_schedule_identity_ok(uuid,text,text),wf_revision_private.schedule_available(uuid,text,text),
+ wf_revision_private.schedule_state_ok(jsonb),wf_revision_private.schedule_change_ok(jsonb,boolean,jsonb,boolean,boolean)
+ TO wf_revision_writer;
+
 -- A2C: typed checklist edits of a single ordinary, mapped checklist need not rewrite
 -- or convert co-resident board metadata, Vault/Code, reviews, Cost or groups.
 -- This is deliberately NOT a mixed-board mount/admission decision. Unknown
@@ -256,6 +352,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog 
      AND e.item_key !~ '^(app|study|office):.+$'
      AND e.item_key NOT IN ('__board','__timeline','__inbox')
      AND e.item_key !~ '^(__v|__c|__week_review):.+$'
+     AND NOT wf_revision_private.retained_schedule_identity_ok(e.user_id,e.board_id,e.item_key)
      AND NOT EXISTS(SELECT FROM public.weekly_focus_entries b
        WHERE b.user_id=e.user_id AND b.board_id=e.board_id AND b.item_key='__board' AND NOT b.removed
          AND wf_revision_private.retained_definition_state_ok(e.item_key,e.payload,e.removed,b.payload)))
@@ -380,6 +477,14 @@ BEGIN
               WHERE a.g IS DISTINCT FROM b.g)<>1 THEN
          RAISE EXCEPTION 'Goal identity, order and other fields must remain unchanged' USING ERRCODE='42501';
        END IF;
+       END IF;
+     ELSIF left(NEW.item_key,6)='sched:' THEN
+       IF (TG_OP='UPDATE' AND OLD.item_key IS DISTINCT FROM NEW.item_key)
+          OR NOT wf_revision_private.retained_schedule_identity_ok(NEW.user_id,NEW.board_id,NEW.item_key)
+          OR NOT wf_revision_private.schedule_available(NEW.user_id,NEW.board_id,wf_revision_private.schedule_item(NEW.item_key))
+          OR NOT wf_revision_private.schedule_change_ok(CASE WHEN TG_OP='INSERT' THEN NULL ELSE OLD.payload END,
+            CASE WHEN TG_OP='INSERT' THEN false ELSE OLD.removed END,NEW.payload,NEW.removed,TG_OP='INSERT') THEN
+         RAISE EXCEPTION 'Only exact Calendar occurrence changes are admitted' USING ERRCODE='42501';
        END IF;
      ELSIF TG_OP='INSERT' AND NEW.item_key IN ('__timeline','__inbox') THEN
        IF NEW.removed OR NOT wf_revision_private.timeline_inbox_insert_ok(NEW.item_key,NEW.payload) THEN
@@ -3587,6 +3692,49 @@ REVOKE ALL ON FUNCTION public.wf_rev_read_board_activity(text) FROM PUBLIC,anon,
 ALTER FUNCTION public.wf_rev_read_board_activity(text) OWNER TO wf_revision_writer;
 GRANT EXECUTE ON FUNCTION public.wf_rev_read_board_activity(text) TO authenticated;
 
+CREATE FUNCTION wf_revision_private.schedule_intent_ok(c jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE k text:=c->>'kind'; row_base numeric;
+BEGIN
+ IF jsonb_typeof(c) IS DISTINCT FROM 'object' OR k IS NULL
+    OR k NOT IN ('create_schedule','set_schedule_done','remove_schedule')
+    OR jsonb_typeof(c->'id') IS DISTINCT FROM 'string' OR NOT wf_revision_private.schedule_id_ok(c->>'id')
+    OR jsonb_typeof(c->'day') IS DISTINCT FROM 'string' OR NOT wf_revision_private.schedule_day_ok(c->>'day')
+    OR jsonb_typeof(c->'base') IS DISTINCT FROM 'number' OR c->>'base' !~ '^[0-9]{1,16}$' THEN RETURN false; END IF;
+ row_base:=(c->>'base')::numeric;
+ IF row_base NOT BETWEEN 0 AND 9007199254740990 OR (k<>'create_schedule' AND row_base=0) THEN RETURN false; END IF;
+ IF k='set_schedule_done' THEN
+   RETURN coalesce(c-ARRAY['kind','id','day','base','on']='{}'::jsonb AND jsonb_typeof(c->'on')='boolean',false);
+ END IF;
+ RETURN c-ARRAY['kind','id','day','base']='{}'::jsonb;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.schedule_intent_ok(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.schedule_intent_ok(jsonb) TO wf_revision_writer;
+
+-- Selected-day details are fetched explicitly and never extend durable
+-- ancillary snapshots with existing Calendar payloads or private fields.
+CREATE FUNCTION public.wf_rev_read_schedule(p_board text,p_day text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,i.revision,jsonb_build_object('day',p_day,'projects',
+   coalesce((SELECT jsonb_agg(jsonb_build_object('id',p.key,'name',p.value->>'name',
+       'available',wf_revision_private.schedule_available(s.owner_id,s.board_id,p.key),
+       'state',CASE WHEN e.item_key IS NULL THEN jsonb_build_object('revision',0,'removed',false,'done',false)
+         WHEN NOT wf_revision_private.schedule_state_ok(e.payload) THEN NULL
+         ELSE jsonb_build_object('revision',e.revision,'removed',e.removed,'done',coalesce(e.payload->'done','false'::jsonb)) END)
+       ORDER BY p.key)
+     FROM jsonb_each(i.projects) p
+     LEFT JOIN public.weekly_focus_entries e ON e.user_id=s.owner_id AND e.board_id=s.board_id AND e.item_key='sched:'||p_day||':'||p.key
+     WHERE wf_revision_private.schedule_project(s.owner_id,s.board_id,p.key) IS NOT NULL
+       AND jsonb_typeof(p.value->'name')='string' AND nullif(wf_revision_private.schedule_trim(p.value->>'name'),'') IS NOT NULL),'[]'::jsonb))
+ FROM wf_revision_private.read_scope(p_board) s
+ JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
+ WHERE s.mode='mixed' AND wf_revision_private.schedule_day_ok(p_day)
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_schedule(text,text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_schedule(text,text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_schedule(text,text) TO authenticated;
+
 CREATE FUNCTION wf_revision_private.read_ancillary(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
@@ -3645,13 +3793,15 @@ DECLARE actor uuid:=wf_revision_private.subject(); b wf_revision_private.invento
  folder_record public.weekly_focus_entries%ROWTYPE; folder_members jsonb:='[]'::jsonb;
  folder_destination jsonb; folder_plan jsonb; folder_next jsonb;
  activity_key text; activity_def jsonb; activity_old jsonb; activity_base bigint; activity_now timestamp;
+ schedule_key text; schedule_base bigint; schedule_new boolean; schedule_removed boolean; actual_removed boolean;
  intent jsonb:=jsonb_build_array('ancillary-v1',p_base,p_change);
 BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','attach_goal_chat','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','attach_goal_chat','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','create_schedule','set_schedule_done','remove_schedule','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_chat','create_vault','import_tapal','refresh_tapal','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
     OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
+    OR (kind IN ('create_schedule','set_schedule_done','remove_schedule') AND NOT coalesce(wf_revision_private.schedule_intent_ok(p_change),false))
     OR (kind IN ('set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin') AND NOT coalesce(wf_revision_private.activity_intent_ok(p_change),false))
     OR (kind IN ('create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item') AND NOT coalesce(wf_revision_private.extra_intent_ok(p_change),false))
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
@@ -3758,7 +3908,44 @@ BEGIN
  IF b.closed OR NOT EXISTS(SELECT FROM wf_revision_private.read_scope(p_board) sc WHERE sc.mode='mixed' AND sc.epoch=p_epoch) THEN
    RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
  END IF;
- IF kind IN ('append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline') THEN
+ IF kind IN ('create_schedule','set_schedule_done','remove_schedule') THEN
+   -- The original receipt was checked above before current mapping,
+   -- visibility, occurrence presence, removal and row-revision checks.
+   IF NOT wf_revision_private.schedule_available(actor,p_board,target_id) THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   schedule_key:='sched:'||(p_change->>'day')||':'||target_id;
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=schedule_key FOR UPDATE;
+   schedule_new:=NOT FOUND;
+   schedule_base:=CASE WHEN schedule_new THEN 0 ELSE e.revision END;
+   IF schedule_base<>(p_change->>'base')::bigint OR schedule_base>=9007199254740991
+      OR (NOT schedule_new AND NOT wf_revision_private.schedule_state_ok(e.payload)) THEN
+     RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+   END IF;
+   IF kind='create_schedule' THEN
+     IF NOT schedule_new AND NOT e.removed THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     changed:=CASE WHEN schedule_new THEN '{"done":false}'::jsonb ELSE e.payload||'{"done":false}'::jsonb END;
+     schedule_removed:=false;
+   ELSE
+     IF schedule_new OR e.removed THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+     schedule_removed:=kind='remove_schedule';
+     changed:=CASE WHEN schedule_removed THEN e.payload ELSE e.payload||jsonb_build_object('done',p_change->'on') END;
+   END IF;
+   IF NOT wf_revision_private.schedule_change_ok(CASE WHEN schedule_new THEN NULL ELSE e.payload END,
+     CASE WHEN schedule_new THEN false ELSE e.removed END,changed,schedule_removed,schedule_new) THEN
+     RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
+   END IF;
+   retained:=jsonb_build_object('key',schedule_key,'previousPresent',NOT schedule_new,
+     'record',CASE WHEN schedule_new THEN NULL ELSE to_jsonb(e) END);
+   IF schedule_new THEN
+     INSERT INTO public.weekly_focus_entries(user_id,board_id,item_key,payload,updated_at)
+       VALUES(actor,p_board,schedule_key,changed,statement_timestamp()) RETURNING payload,revision,removed INTO actual,next_version,actual_removed;
+   ELSE
+     UPDATE public.weekly_focus_entries x SET payload=changed,removed=schedule_removed,updated_at=statement_timestamp()
+       WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key=schedule_key RETURNING x.payload,x.revision,x.removed INTO actual,next_version,actual_removed;
+   END IF;
+   IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM schedule_base+1 OR actual_removed IS DISTINCT FROM schedule_removed THEN
+     RAISE EXCEPTION 'Calendar occurrence change not confirmed';
+   END IF;
+ ELSIF kind IN ('append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline') THEN
    special_key:=CASE WHEN kind IN ('append_timeline','set_timeline_done','set_timeline_loc','edit_timeline_text','delete_timeline') THEN '__timeline' ELSE '__inbox' END;
    special_field:=CASE WHEN special_key='__timeline' THEN 'notes' ELSE 'items' END;
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
