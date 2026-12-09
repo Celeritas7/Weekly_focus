@@ -22,3 +22,26 @@ export function planFlowMove(saved,visible,from,to){
   sequence.push(...next.slice(cursor));
   return {changed:true,sequence};
 }
+
+
+// Identity-only command: the caller must supply the complete, scoped
+// projection (including every eligible task and its owning row revision).
+const revision=n=>Number.isSafeInteger(n)&&n>0&&n<Number.MAX_SAFE_INTEGER;
+const exact=(x,fields)=>x&&typeof x==="object"&&!Array.isArray(x)&&Object.keys(x).sort().join(",")===fields;
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+export function validFlowChange(c){
+  return !!(exact(c,"base,from,kind,rows,to,visible")&&c.kind==="move_flow"&&revision(c.base)&&
+    validId(c.from)&&validId(c.to)&&c.from!==c.to&&Array.isArray(c.visible)&&c.visible.length<=5000&&
+    c.visible.every(validId)&&unique(c.visible)&&c.visible.includes(c.from)&&c.visible.includes(c.to)&&
+    Array.isArray(c.rows)&&c.rows.length>0&&c.rows.length<=500&&
+    c.rows.every(r=>exact(r,"base,id")&&validId(r.id)&&revision(r.base))&&unique(c.rows.map(r=>r.id)));
+}
+export function makeFlowChange(details,from,to){
+  if(!details?.ready||!Array.isArray(details.rows)||!Array.isArray(details.visible))return null;
+  const c={kind:"move_flow",base:details.base,rows:details.rows.map(r=>({id:r.id,base:r.base})),visible:details.visible.slice(),from,to};
+  return eligibleFlowChange(details,c)?c:null;
+}
+export function eligibleFlowChange(details,c){
+  return !!(details?.ready&&validFlowChange(c)&&details.base===c.base&&
+    same(details.rows,c.rows)&&same(details.visible,c.visible)&&planFlowMove(details.saved,c.visible,c.from,c.to)?.changed);
+}
