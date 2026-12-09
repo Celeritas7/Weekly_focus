@@ -32,3 +32,16 @@ test("Flow matches the original visible move for every pair",async()=>{
  assert.deepEqual(result.sequence.filter(x=>!visible.includes(x)),["historical","older"]);
  }
 });
+
+test("Flow intention pins board row and complete project revisions without source content",async()=>{
+ const {makeFlowChange,validFlowChange,eligibleFlowChange}=await flow;
+ const details={ready:true,base:5,rows:[{id:"app:a",base:2},{id:"app:b",base:3}],visible:["a","b","c"],saved:["a","old","b"]};
+ const c=makeFlowChange(details,"c","a");
+ assert(validFlowChange(c));assert(eligibleFlowChange(details,c));
+ assert.deepEqual(c.rows,details.rows);assert.notEqual(c.rows,details.rows);
+ for(const patch of [{base:6},{rows:details.rows.slice(1)},{rows:[{id:"app:a",base:3},details.rows[1]]},{visible:["b","a","c"]},{ready:false}])
+ assert(!eligibleFlowChange({...details,...patch},c));
+ for(const bad of [{...c,extra:"raw"},{...c,rows:[...c.rows,c.rows[0]]},{...c,base:0},{...c,visible:["a","a","c"]}])
+ assert(!validFlowChange(bad));
+ assert.equal(makeFlowChange({...details,saved:["a","a"]},"c","a"),null);
+});
