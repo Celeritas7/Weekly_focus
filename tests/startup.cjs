@@ -146,7 +146,7 @@ test('offline installation requires only same-origin files, including the pinned
       requireCached('js/'+m[1]);
   }
   requireCached('js/wf-revision-mount.mjs');assert(seen.has('js/wf-tapal-address.mjs'));
-  assert(seen.has('js/wf-revision-sphere.mjs'));assert.equal(seen.size,9);
+  assert(seen.has('js/wf-revision-sphere.mjs'));assert(seen.has('js/wf-revision-flow.mjs'));assert.equal(seen.size,10);
 });
 
 test('late optional broadcaster waits for an owner, starts once and cannot abort sign-in',()=>{
