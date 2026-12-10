@@ -40,7 +40,7 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the twenty-six namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the twenty-seven namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
@@ -49,7 +49,7 @@ test("hosted revision transport uses only the twenty-six namespaced endpoint con
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,26);assert.equal(client.from,undefined);
+  assert.equal(calls.length,27);assert.equal(client.from,undefined);
 });
 
 
