@@ -1183,3 +1183,5 @@ test("Calendar projection is scope/day-bound and supports only the observed occu
 
 // Run Sphere contract and original-application differential coverage in this required gate.
 require("./task-sphere.cjs");
+
+require("./task-flow.cjs");
