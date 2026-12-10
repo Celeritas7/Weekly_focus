@@ -444,6 +444,10 @@ BEGIN
          IF NOT wf_revision_private.sphere_write_ok(OLD.user_id,OLD.board_id,OLD.item_key,OLD.payload,OLD.revision,OLD.removed,NEW.payload,NEW.removed) THEN
            RAISE EXCEPTION 'Only an exact atomic Sphere board plan is admitted' USING ERRCODE='42501';
          END IF;
+       ELSIF OLD.payload#>'{meta,seq}' IS DISTINCT FROM NEW.payload#>'{meta,seq}' THEN
+         IF (OLD.payload #- '{meta,seq}') IS DISTINCT FROM (NEW.payload #- '{meta,seq}') OR NOT wf_revision_private.sphere_write_ok(OLD.user_id,OLD.board_id,OLD.item_key,OLD.payload,OLD.revision,OLD.removed,NEW.payload,NEW.removed) THEN
+           RAISE EXCEPTION 'Flow sequence requires an exact retained plan' USING ERRCODE='42501';
+         END IF;
        ELSIF wf_revision_private.record_order_append_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
          -- The exact order append is paired with the new separated row.
          NULL;
@@ -3970,7 +3974,7 @@ RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.retained->'sphere')='array' THEN r.retained->'sphere' ELSE '[]'::jsonb END) p
    WHERE r.user_id=p_owner AND r.board_id=p_board AND r.item_key='__ancillary'
      AND r.applied_revision=i.revision+1 AND r.intent->0='"ancillary-v1"'::jsonb AND r.intent->1=to_jsonb(i.revision)
-     AND r.intent#>>'{2,kind}' IN ('sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank')
+     AND r.intent#>>'{2,kind}' IN ('move_flow','sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank')
      AND p->>'key'=p_key AND p#>'{before,payload}'=p_old AND p#>'{before,revision}'=to_jsonb(p_revision)
      AND p#>'{before,removed}'='false'::jsonb AND p->'after'=p_new)
 $$;
@@ -3982,6 +3986,91 @@ GRANT EXECUTE ON FUNCTION wf_revision_private.sphere_truthy(jsonb),wf_revision_p
  wf_revision_private.sphere_state(jsonb,bigint,boolean),wf_revision_private.sphere_snapshot(uuid,text),wf_revision_private.sphere_intent_ok(jsonb),
  wf_revision_private.sphere_ranked(text[],jsonb,jsonb),wf_revision_private.sphere_plan(uuid,text,jsonb),
  wf_revision_private.sphere_write_ok(uuid,text,text,jsonb,bigint,boolean,jsonb,boolean) TO wf_revision_writer;
+-- Read only the Special lists and task identities needed for a reorder.
+CREATE FUNCTION wf_revision_private.flow_snapshot(p_owner uuid,p_board text)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE b public.weekly_focus_entries%ROWTYPE; r record; t jsonb; tasks jsonb;
+ projects jsonb:='[]'; saved jsonb; seen text[]:='{}'; task_id text;
+BEGIN
+ SELECT * INTO b FROM public.weekly_focus_entries WHERE user_id=p_owner AND board_id=p_board AND item_key='__board' AND NOT removed;
+ IF NOT FOUND OR jsonb_typeof(b.payload->'meta') IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ saved:=coalesce(b.payload#>'{meta,seq}','[]');
+ IF jsonb_typeof(saved)<>'array' THEN RETURN NULL; END IF;
+ IF jsonb_array_length(saved)>5000 OR EXISTS(SELECT FROM jsonb_array_elements(saved) a WHERE jsonb_typeof(a)<>'string' OR a='""')
+ OR (SELECT count(*)<>count(DISTINCT a) FROM jsonb_array_elements(saved) a) THEN RETURN NULL; END IF;
+ FOR r IN SELECT card,e.item_key,e.revision,e.payload FROM public.weekly_focus_inventory i
+ CROSS JOIN LATERAL jsonb_array_elements(i.apps||i.study) WITH ORDINALITY cards(card,ord)
+ JOIN public.weekly_focus_entries e ON e.user_id=p_owner AND e.board_id=p_board AND e.item_key=card->>'id'
+ WHERE i.user_id=p_owner AND i.board_id=p_board AND NOT e.removed AND e.payload->'active'='true'
+ AND lower(wf_revision_private.schedule_trim(card->>'group'))='special'
+ AND NOT wf_revision_private.sphere_truthy(e.payload->'arch')
+ AND (NOT EXISTS(SELECT FROM public.weekly_focus_group_apps a WHERE (a.user_id,a.board_id,a.item_key)=(p_owner,p_board,e.item_key))
+ OR EXISTS(SELECT FROM public.weekly_focus_group_apps a JOIN public.weekly_focus_groups g ON (g.user_id,g.board_id,g.id)=(a.user_id,a.board_id,a.group_id)
+ WHERE (a.user_id,a.board_id,a.item_key)=(p_owner,p_board,e.item_key) AND g.archived_at IS NULL))
+ ORDER BY ord LOOP
+   IF r.item_key='app:cost-requests' OR wf_revision_private.schedule_project(p_owner,p_board,r.item_key) IS DISTINCT FROM r.card
+      OR jsonb_typeof(r.card->'name') IS DISTINCT FROM 'string'
+      OR jsonb_typeof(coalesce(r.payload->'spord','null')) NOT IN ('number','null')
+      OR jsonb_typeof(coalesce(r.payload->'subtasks','[]'))<>'array' THEN RETURN NULL; END IF;
+   tasks:='[]';
+   FOR t IN SELECT value FROM jsonb_array_elements(r.payload->'subtasks') LOOP
+     task_id:=t->>'id';
+     IF jsonb_typeof(t->'id') IS DISTINCT FROM 'string' OR task_id='' OR task_id=ANY(seen)
+        OR t->>'parentId' IS NOT NULL THEN RETURN NULL; END IF;
+     seen:=array_append(seen,task_id);
+     IF cardinality(seen)>5000 THEN RETURN NULL; END IF;
+     IF NOT (wf_revision_private.sphere_truthy(t->'archived') OR wf_revision_private.sphere_truthy(t->'del') OR wf_revision_private.sphere_truthy(t->'lat')) THEN
+       tasks:=tasks||jsonb_build_array(jsonb_build_object('id',task_id,'label',coalesce(t->>'t',task_id)));
+     END IF;
+   END LOOP;
+   projects:=projects||jsonb_build_array(jsonb_build_object('id',r.item_key,'base',r.revision,'name',r.card->>'name','ord',r.payload->'spord','tasks',tasks));
+ END LOOP;
+ RETURN jsonb_build_object('base',b.revision,'saved',saved,'projects',projects);
+END $$;
+
+CREATE FUNCTION wf_revision_private.flow_plan(p_owner uuid,p_board text,c jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE snap jsonb:=wf_revision_private.flow_snapshot(p_owner,p_board); rows jsonb; membership jsonb;
+ visible jsonb:=c->'visible'; saved jsonb:=snap->'saved'; working jsonb; moved jsonb; final_seq jsonb:='[]';
+ item jsonb; pos integer:=0; b public.weekly_focus_entries%ROWTYPE;
+BEGIN
+ IF snap IS NULL OR c->'base' IS DISTINCT FROM snap->'base' OR jsonb_typeof(visible) IS DISTINCT FROM 'array'
+ OR (c-ARRAY['kind','from','to','rows','base','visible'])<>'{}' THEN RETURN NULL; END IF;
+ SELECT coalesce(jsonb_agg(jsonb_build_object('id',p->'id','base',p->'base') ORDER BY n),'[]') INTO rows
+ FROM jsonb_array_elements(snap->'projects') WITH ORDINALITY a(p,n);
+ SELECT coalesce(jsonb_agg(t->'id'),'[]') INTO membership FROM jsonb_array_elements(snap->'projects') p CROSS JOIN LATERAL jsonb_array_elements(p->'tasks') t;
+ IF rows IS DISTINCT FROM c->'rows' OR jsonb_array_length(membership)<>jsonb_array_length(visible)
+ OR NOT membership <@ visible OR NOT visible <@ membership OR NOT visible ? (c->>'from') OR NOT visible ? (c->>'to')
+ OR jsonb_typeof(c->'from') IS DISTINCT FROM 'string' OR jsonb_typeof(c->'to') IS DISTINCT FROM 'string' OR c->'from'=c->'to' THEN RETURN NULL; END IF;
+ SELECT coalesce(jsonb_agg(v ORDER BY source,n),'[]') INTO working FROM (
+ SELECT v,n,1 source FROM jsonb_array_elements(saved) WITH ORDINALITY a(v,n) WHERE visible @> jsonb_build_array(v)
+ UNION ALL SELECT v,n,2 FROM jsonb_array_elements(visible) WITH ORDINALITY a(v,n) WHERE NOT saved @> jsonb_build_array(v)) seq;
+ moved:='[]';
+ FOR item IN SELECT value FROM jsonb_array_elements(working) LOOP
+   IF item=c->'to' THEN moved:=moved||jsonb_build_array(c->'from'); END IF;
+   IF item<>c->'from' THEN moved:=moved||jsonb_build_array(item); END IF;
+ END LOOP;
+ IF moved=working THEN RETURN NULL; END IF;
+ FOR item IN SELECT value FROM jsonb_array_elements(saved) LOOP
+   IF visible @> jsonb_build_array(item) THEN item:=moved->pos; pos:=pos+1; END IF;
+   final_seq:=final_seq||jsonb_build_array(item);
+ END LOOP;
+ SELECT final_seq||coalesce(jsonb_agg(v ORDER BY n),'[]') INTO final_seq FROM jsonb_array_elements(moved) WITH ORDINALITY a(v,n) WHERE n>pos;
+ SELECT * INTO STRICT b FROM public.weekly_focus_entries WHERE user_id=p_owner AND board_id=p_board AND item_key='__board';
+ RETURN jsonb_build_array(jsonb_build_object('key','__board','before',to_jsonb(b),'after',jsonb_set(b.payload,'{meta,seq}',final_seq,true)));
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.flow_snapshot(uuid,text),wf_revision_private.flow_plan(uuid,text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.flow_snapshot(uuid,text),wf_revision_private.flow_plan(uuid,text,jsonb) TO wf_revision_writer;
+CREATE FUNCTION public.wf_rev_read_flow(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,i.revision,wf_revision_private.flow_snapshot(s.owner_id,s.board_id)
+ FROM wf_revision_private.read_scope(p_board) s JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
+ WHERE s.mode='mixed'
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_flow(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_flow(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_flow(text) TO authenticated;
 CREATE FUNCTION public.wf_rev_read_sphere(p_board text)
 RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
@@ -4080,8 +4169,9 @@ BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','attach_goal_chat','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','create_schedule','set_schedule_done','remove_schedule','sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','create_chat','create_vault','import_tapal','refresh_tapal','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
-    OR jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL
+    OR kind IS NULL OR kind NOT IN ('move_flow','rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','attach_goal_chat','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','create_schedule','set_schedule_done','remove_schedule','sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','create_chat','create_vault','import_tapal','refresh_tapal','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR (kind<>'move_flow' AND (jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL))
+    OR (kind='move_flow' AND jsonb_typeof(p_change->'rows') IS DISTINCT FROM 'array')
     OR (kind IN ('create_schedule','set_schedule_done','remove_schedule') AND NOT coalesce(wf_revision_private.schedule_intent_ok(p_change),false))
     OR (kind IN ('sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank') AND NOT coalesce(wf_revision_private.sphere_intent_ok(p_change),false))
     OR (kind IN ('set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin') AND NOT coalesce(wf_revision_private.activity_intent_ok(p_change),false))
@@ -4190,13 +4280,13 @@ BEGIN
  IF b.closed OR NOT EXISTS(SELECT FROM wf_revision_private.read_scope(p_board) sc WHERE sc.mode='mixed' AND sc.epoch=p_epoch) THEN
    RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN;
  END IF;
- IF kind IN ('sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank') THEN
+ IF kind IN ('move_flow','sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank') THEN
    -- Lock the original board and every pinned project in one deterministic
    -- order, then derive the exact plan from current original payloads.
    PERFORM 1 FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND (x.item_key='__board' OR EXISTS(SELECT FROM jsonb_array_elements(p_change->'rows') r WHERE r->>'id'=x.item_key))
      ORDER BY x.item_key FOR UPDATE;
-   sphere_changes:=wf_revision_private.sphere_plan(actor,p_board,p_change);
+   sphere_changes:=CASE WHEN kind='move_flow' THEN wf_revision_private.flow_plan(actor,p_board,p_change) ELSE wf_revision_private.sphere_plan(actor,p_board,p_change) END;
    IF sphere_changes IS NULL THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
    retained:=jsonb_build_object('sphere',sphere_changes);
    INSERT INTO wf_revision_private.receipts(user_id,board_id,epoch,item_key,operation,intent,applied_revision,retained)
