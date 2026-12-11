@@ -1624,7 +1624,7 @@ RETURNS text[] LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
 $$;
 CREATE FUNCTION wf_revision_private.record_editor_fields()
 RETURNS text[] LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
- SELECT ARRAY['title','folder','url','note','body','tag','hue','addr_last','addr_first','addr_last_kana','addr_first_kana','addr_name','addr_postal_code','addr_prefecture','addr_city','addr_street','addr_building','addr_romaji','addr_ph','addr_note','addr_house','addr_district','addr_state','addr_pin','addr_a1']
+ SELECT ARRAY['title','folder','url','note','body','tool','tag','hue','addr_last','addr_first','addr_last_kana','addr_first_kana','addr_name','addr_postal_code','addr_prefecture','addr_city','addr_street','addr_building','addr_romaji','addr_ph','addr_note','addr_house','addr_district','addr_state','addr_pin','addr_a1']
 $$;
 -- Validate canonical new values; existing noncanonical text is retained
 -- unchanged until the user explicitly edits that field.
@@ -1687,6 +1687,8 @@ BEGIN
    IF left(p_key,4)='__c:' THEN path:=ARRAY['r','url'];
    ELSIF cat IN ('vchat','link','implink') THEN path:=ARRAY['r','f','url']; END IF;
  ELSIF left(p_key,4)='__v:' AND p_field='note' AND cat IN ('vchat','link','implink','prompt') THEN path:=ARRAY['r','f','note'];
+ ELSIF left(p_key,4)='__v:' AND cat='prompt' AND p_field='tool'
+    AND p_payload#>>'{r,f,tool}' IN ('Claude Chat','Claude Code','Other') THEN path:=ARRAY['r','f','tool'];
  ELSIF left(p_key,4)='__v:' AND p_field='body' AND cat='prompt' THEN path:=ARRAY['r','f','body'];
  END IF;
  IF path IS NULL OR (p_payload#>path IS NOT NULL AND jsonb_typeof(p_payload#>path) NOT IN ('string','null')) THEN RETURN NULL; END IF;
@@ -1710,6 +1712,7 @@ BEGIN
    WHEN 'folder' THEN length(v) BETWEEN 1 AND 80 AND v=btrim(v) AND v !~ '[[:cntrl:]]'
    WHEN 'url' THEN v='' OR wf_revision_private.safe_goal_url(v)
    WHEN 'note' THEN length(v)<=16000 AND translate(v,E'\n\r\t','') !~ '[[:cntrl:]]'
+   WHEN 'tool' THEN v IN ('Claude Chat','Claude Code','Other')
    WHEN 'body' THEN length(v)<=50000 AND translate(v,E'\n\r\t','') !~ '[[:cntrl:]]'
    ELSE false END,false);
 END $$;
@@ -1902,8 +1905,7 @@ BEGIN
    ELSIF cat='prompt' THEN
      IF p_change-ARRAY['kind','id','category','title','folder','tool','body','note']<>'{}'::jsonb
         OR NOT wf_revision_private.record_edit_value_ok('note',p_change->'note')
-        OR jsonb_typeof(p_change->'tool') IS DISTINCT FROM 'string'
-        OR p_change->>'tool' NOT IN ('Claude Chat','Claude Code','Other')
+        OR NOT wf_revision_private.record_edit_value_ok('tool',p_change->'tool')
         OR NOT wf_revision_private.record_edit_value_ok('body',p_change->'body') THEN RETURN NULL; END IF;
      fields:=jsonb_build_object('t',p_change->'title','tool',p_change->'tool','body',p_change->'body','note',p_change->'note');
    ELSE RETURN NULL; END IF;
