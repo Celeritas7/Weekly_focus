@@ -992,12 +992,12 @@ def check_hosted_candidate(admin,connect,pwd):
             assert editor(new_prompt["id"],"mixed-due")[4]["fields"]["body"]==new_prompt["body"]
             with db.transaction(force_rollback=True):
                 change=dict(kind="edit_record",id=new_prompt["id"],field="tool",value="Other")
-                before=editor(new_prompt["id"],"mixed-due")[4]["fields"]
-                assert before["tool"]=="Claude Code"
+                prompt_fields_before=editor(new_prompt["id"],"mixed-due")[4]["fields"]
+                assert prompt_fields_before["tool"]=="Claude Code"
                 assert create(51001,7,{**change,"value":"Unknown"})==("refused",None)
                 assert create(51002,7,change)==("applied",8)
                 assert create(51002,7,change)==("replayed",8)
-                assert editor(new_prompt["id"],"mixed-due")[4]["fields"]=={**before,"tool":"Other"}
+                assert editor(new_prompt["id"],"mixed-due")[4]["fields"]=={**prompt_fields_before,"tool":"Other"}
                 assert "tool" not in editor(new_link["id"],"mixed-due")[4]["fields"]
             denied(db,"insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,'mixed-due','__c:direct','{}')",(FIRST,))
             denied(db,"update public.weekly_focus_entries set payload='{}' where board_id='mixed-due' and item_key='__board'")
