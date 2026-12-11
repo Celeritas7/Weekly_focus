@@ -335,7 +335,9 @@ const safeGoalUrl=url=>typeof url==="string"&&url.length<=2048&&
 const recordKey=id=>typeof id==="string"&&Array.from(id).length<=256&&/^(__v|__c):[^\u0000-\u001f\u007f-\u009f]+$/.test(id);
 const chatTags=Object.freeze({"":"No tag",ca:"Claude AI",cd:"Claude Design",cw:"Cowork",td:"3D Model"});
 const chatHues=Object.freeze({"":"Folder colour","20":"20°","45":"45°","85":"85°","145":"145°","175":"175°","210":"210°","255":"255°","290":"290°","320":"320°"});
-const recordChoices=field=>field==="tag"?chatTags:field==="hue"?chatHues:null;
+const promptTools=["Claude Chat","Claude Code","Other"];
+const promptToolChoices=Object.freeze(Object.fromEntries(promptTools.map(tool=>[tool,tool])));
+const recordChoices=field=>field==="tag"?chatTags:field==="hue"?chatHues:field==="tool"?promptToolChoices:null;
 const addressFields=Object.freeze({"JP":["addr_last","addr_first","addr_last_kana","addr_first_kana","addr_name","addr_postal_code","addr_prefecture","addr_city","addr_street","addr_building","addr_romaji","addr_ph","addr_note"],"IN":["addr_name","addr_house","addr_street","addr_city","addr_district","addr_state","addr_pin","addr_ph","addr_note"],"_":["addr_name","addr_a1","addr_city","addr_ph","addr_note"],"held":[]});
 const addressNames=Object.freeze({"addr_last":"surname (姓)","addr_first":"given name (名)","addr_last_kana":"surname kana (セイ)","addr_first_kana":"given name kana (メイ)","addr_name":"name (one box)","addr_postal_code":"postal code (郵便番号)","addr_prefecture":"prefecture (都道府県)","addr_city":"city / ward","addr_street":"street / block","addr_building":"building / room","addr_romaji":"romaji address","addr_ph":"phone","addr_note":"address notes","addr_house":"house / flat / building","addr_district":"district","addr_state":"state","addr_pin":"PIN code","addr_a1":"legacy street / building"});
 const addressField=field=>Object.hasOwn(addressNames,field);
@@ -391,7 +393,7 @@ export function validPrivateMarker(intent){
     recordKey(intent.record)&&intent.record.startsWith("__v:")&&privateOperationSlotOk(intent.slot)&&
     (!privateCreateSlots.includes(intent.slot)||uuid(intent.record.slice(4)));
 }
-const recordFields=id=>id.startsWith("__c:")?["title","folder","url","tag","hue"]:["title","folder","url","note","body",...Object.keys(addressNames)];
+const recordFields=id=>id.startsWith("__c:")?["title","folder","url","tag","hue"]:["title","folder","url","note","body","tool",...Object.keys(addressNames)];
 // Same half-width, kana and postal-code conventions as the original
 // Vault editor, applied only to the user's explicitly entered field.
 export function normalizeAddressField(field,value){
@@ -468,7 +470,6 @@ function validNewAddress(change,keys){
   return Object.keys(change.address).sort().join(",")===fields.map(field=>field.slice(5)).sort().join(",")&&
     fields.every(field=>recordAddressValueOk(field,change.address[field.slice(5)]));
 }
-const promptTools=["Claude Chat","Claude Code","Other"];
 function validNewRecord(change,keys){
   if(!recordKey(change.id)||!uuid(change.id.slice(4))||!recordValueOk("title",change.title)||!recordValueOk("folder",change.folder))return false;
   if(change.kind==="create_chat")return change.id.startsWith("__c:")&&keys==="folder,id,kind,title,url"&&recordValueOk("url",change.url);
@@ -2041,7 +2042,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
           const caption=document.createElement("p");caption.textContent="Edit one field at a time. Existing values are visible online only. Submitted new values are retained on this device until resolved. Do not enter passwords, keys, or other secrets here.";editor.append(caption);
           const fields=recordEditor.details.fields,id=recordEditor.details.id,observed=ancillary;
           const shape=recordEditor.details.addressShape;
-          const names={title:"title",folder:"folder",url:"link",note:"notes",body:"prompt",tag:"tag",hue:"colour",...addressNames};
+          const names={title:"title",folder:"folder",url:"link",note:"notes",body:"prompt",tool:"prompt tool",tag:"tag",hue:"colour",...addressNames};
           const message=document.createElement("p");message.setAttribute("role","status");editor.append(message);
           if(shape!==undefined){
             const description=document.createElement("p");
@@ -2056,7 +2057,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
             const wrap=document.createElement("div"),label=document.createElement("label"),input=document.createElement(choices?"select":["note","body"].includes(field)||addressMultiline(field)?"textarea":"input");
             const labelText="Record "+names[field];label.textContent=labelText;input.setAttribute("aria-label",labelText);
             if(choices){
-              for(const value of ["",...Object.keys(choices).filter(k=>k!=="")]){
+              for(const value of Object.hasOwn(choices,"")?["",...Object.keys(choices).filter(k=>k!=="")]:Object.keys(choices)){
                 const option=document.createElement("option");option.value=value;option.textContent=choices[value];input.append(option);
               }
             }
