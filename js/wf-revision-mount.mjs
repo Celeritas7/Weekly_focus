@@ -1,3 +1,4 @@
+import {validFlowChange,makeFlowChange} from "./wf-revision-flow.mjs";
 // A2B-10: production-shaped, disabled-by-default mount candidate.
 // Only verified existing enrollments are admitted. The caller owns the
 // Auth lifetime; this module never enrolls, changes grants or uses legacy writes.
@@ -24,7 +25,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity","read_schedule","read_sphere"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity","read_schedule","read_sphere","read_flow"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({readTapal(context){return readTapalRows(client,context);},rpc(name,args){
@@ -629,6 +630,7 @@ export function eligibleScheduleChange(details,change){
   return st.revision>0&&!st.removed&&(change.kind==="remove_schedule"||st.done!==change.on);
 }
 export function validAncillaryChange(change){
+  if(change?.kind==="move_flow")return validFlowChange(change);
   if(!object(change)||!text(change.id))return false;
   const keys=Object.keys(change).sort().join(",");
   if(SPHERE_KINDS.includes(change.kind))return validSphereChange(change);
@@ -868,7 +870,7 @@ export function eligibleAncillaryChange(row,change){
   const p=row.payload;
   // Definition details are deliberately not durable. The typed writer
   // rechecks exact section/identity/field under the original revision.
-  if(activityKinds.includes(change.kind)||extraKinds.includes(change.kind)||scheduleKinds.includes(change.kind)||SPHERE_KINDS.includes(change.kind))return object(p);
+  if(change.kind==="move_flow"||activityKinds.includes(change.kind)||extraKinds.includes(change.kind)||scheduleKinds.includes(change.kind)||SPHERE_KINDS.includes(change.kind))return object(p);
   if(specialKinds.includes(change.kind)){
     const list=p?.specialState?.[timelineKind(change.kind)?"timeline":"inbox"];
     if(!list||list.revision>=Number.MAX_SAFE_INTEGER)return false;
@@ -951,7 +953,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     throw Error("Verified mixed-board scope required");
   const openedAt=new Date();
   let calendarDay=[String(openedAt.getFullYear()).padStart(4,"0"),String(openedAt.getMonth()+1).padStart(2,"0"),String(openedAt.getDate()).padStart(2,"0")].join("-");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,boardActivity=null,calendarSchedule=null,sphereDetails=null,goalChatPicker=null,operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,boardActivity=null,calendarSchedule=null,sphereDetails=null,flowDetails=null,goalChatPicker=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -1076,7 +1078,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;goalChatPicker=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
@@ -1118,6 +1120,42 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   const activityPanel=add("div","","mixed-board-activity");
   const calendarPanel=add("div","","mixed-calendar");
   const spherePanel=add("div","","mixed-sphere");
+  const flowPanel=add("div","","mixed-flow");
+  function paintFlow(){
+    flowPanel.replaceChildren();
+    taskControl(flowPanel,"Load Special Flow",ready(),()=>run(async()=>{
+      await admitMixed();
+      const result=await scopedRead(scope,"read_flow",{p_board:board});
+      guard();
+      const row=result?.[0];
+      if(result?.length!==1||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||row.revision!==ancillary.revision)
+        throw Error("Special Flow changed. Refresh the board.");
+      flowDetails=row;
+    }));
+    if(!flowDetails||flowDetails.revision!==ancillary.revision)return;
+    const p=flowDetails.payload, observed=ancillary, loaded=flowDetails;
+    const message=document.createElement("p");message.setAttribute("role","status");
+    flowPanel.append(message);
+    if(!p){message.textContent="Special Flow order needs review.";return;}
+    const projects=p.projects.slice().sort((a,b)=>a.ord!=null&&b.ord!=null?a.ord-b.ord:
+      a.ord!=null?-1:b.ord!=null?1:a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    const tasks=projects.flatMap(project=>project.tasks);
+    const visible=tasks.map(t=>t.id),labels=new Map(tasks.map(t=>[t.id,t.label]));
+    const details={ready:true,base:p.base,saved:p.saved,visible,rows:p.projects.map(({id,base})=>({id,base}))};
+    const order=[...p.saved.filter(id=>labels.has(id)),...visible.filter(id=>!p.saved.includes(id))];
+    if(order.length<2){message.textContent="At least two available tasks are needed to reorder Special Flow.";return;}
+    const selectors=["Move task","Before task"].map(label=>{
+      const select=document.createElement("select");select.setAttribute("aria-label",label);
+      for(const id of order){const option=document.createElement("option");option.value=id;option.textContent=labels.get(id);select.append(option);}
+      flowPanel.append(select);return select;
+    });
+    taskControl(flowPanel,"Move before",ready(),()=>{
+      if(flowDetails!==loaded||ancillary!==observed)return;
+      const change=makeFlowChange(details,selectors[0].value,selectors[1].value);
+      if(change)retainNewRecord(observed,change,message);
+      else message.textContent="Choose a move that changes the sequence.";
+    });
+  }
   function revealSphere(){
     if(!ready())return;
     run(async()=>{
@@ -1468,7 +1506,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(privateCreateSlots.includes(slot)&&(!observed.payload.recordCreate.vault||
       observed.payload.recordState.records.some(r=>r.id===id)))return;
     const operation=crypto.randomUUID();
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;goalChatPicker=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;paint();
     status.textContent="Submitting private replacement online…";
     let failed=false;
     try{
@@ -1732,8 +1770,9 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
     list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();extraPanel.replaceChildren();activityPanel.replaceChildren();
-    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;goalChatPicker=null;}
-    if(ancillary){paintBoardExtras();paintBoardActivity();paintCalendar();paintSphere();}
+    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;}
+    flowPanel.replaceChildren();
+    if(ancillary){paintFlow();paintBoardExtras();paintBoardActivity();paintCalendar();paintSphere();}
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Timeline and Inbox";specialPanel.append(heading);
       const state=ancillary.payload.specialState;
@@ -2320,11 +2359,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;goalChatPicker=null;if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;goalChatPicker=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,

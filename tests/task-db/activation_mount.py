@@ -209,6 +209,7 @@ def check_mounted_revision(connect,browser):
         "meta":{"seq":["historical-reference"],"custom":{"keep":True}},"u":"board original clock","extension":[1,2]})
         for board in SPHERE_BOARDS if board!=SPHERE_HELD}
     sphere_receipts={board:{} for board in SPHERE_BOARDS}
+    flow_sequence=["archived","first","second"]
     sphere_external={board:0 for board in SPHERE_BOARDS}
     sphere_drop_after=set();sphere_races=set()
     def sphere_state(board,item):
@@ -451,10 +452,15 @@ def check_mounted_revision(connect,browser):
                     rows=db.execute("select * from wf_activation.read_entry(%s,%s)",(board,ITEM)).fetchall()
                     return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),item_key=ITEM,name="Mixed project",
                                          revision=v,payload=p) for e,v,p in rows],"error":None}
-                if board in SPHERE_BOARDS and name in ("read_ancillary","read_sphere","change_ancillary"):
+                if board in SPHERE_BOARDS and name in ("read_ancillary","read_sphere","read_flow","change_ancillary"):
                     assert owner==FIRST and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
                     receipts=sphere_receipts[board];current=v+len(receipts)+sphere_external[board]
+                    if name=="read_flow":
+                        assert args=={"p_board":board}
+                        payload=dict(base=1,saved=flow_sequence[:],projects=[dict(id="app:special",base=1,name="Special",ord=None,
+                            tasks=[dict(id="first",label="First task"),dict(id="second",label="Second task")])])
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=payload)],"error":None}
                     if name in ("read_ancillary","read_sphere"):
                         assert set(args)=={"p_board"}
                         payload=calendar_ancillary() if name=="read_ancillary" else sphere_projection(board)
@@ -465,6 +471,13 @@ def check_mounted_revision(connect,browser):
                         retained=receipts[op]
                         assert retained["request"]==args
                         return {"data":[dict(status="replayed",version=retained["version"])],"error":None}
+                    if change["kind"]=="move_flow":
+                        assert args["p_base"]==current
+                        assert change==dict(kind="move_flow",base=1,rows=[dict(id="app:special",base=1)],
+                            visible=["first","second"],**{"from":"second","to":"first"})
+                        flow_sequence[:]=["archived","second","first"]
+                        receipts[op]={"request":json.loads(json.dumps(args)),"version":current+1}
+                        return {"data":None,"error":{"message":"Synthetic Flow acknowledgment lost"}}
                     assert change["kind"] in ("sphere_add","sphere_place","sphere_orbit","sphere_remove",
                         "set_sphere_nomination","set_target_done","set_app_rank")
                     extra={"at"} if change["kind"]=="sphere_place" else {"on"} if change["kind"] in ("set_sphere_nomination","set_target_done") else {"rank"} if change["kind"]=="set_app_rank" else set()
@@ -2865,6 +2878,17 @@ def check_mounted_revision(connect,browser):
             status(sphere_page,"Mixed checklist ready · other records retained")
             load_sphere()
             expect(panel.get_by_label("Target slot: Sphere gamma",exact=True)).to_be_visible()
+            click(sphere_page,"Load Special Flow")
+            flow_panel=sphere_page.locator("#mixed-flow")
+            flow_panel.get_by_label("Move task").select_option(value="second")
+            flow_panel.get_by_label("Before task").select_option(value="first")
+            click(sphere_page,"Move before")
+            expect(sphere_page.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+            pending=sphere_queue(SPHERE)
+            assert len(pending)==1 and pending[0]["intent"]["change"]["kind"]=="move_flow"
+            sphere_page.reload()
+            status(sphere_page,"Mixed checklist ready · other records retained")
+            assert sphere_queue(SPHERE)==[] and flow_sequence==["archived","second","first"]
             before_scope=len(sphere_calls(SPHERE))
             select_board(sphere_page,FIRST_EMPTY)
             status(sphere_page,"Mixed checklist ready · other records retained")

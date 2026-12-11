@@ -315,7 +315,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==26
+    assert len(endpoints)==27
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -1957,6 +1957,7 @@ def check_sphere_order(admin,connect):
             if key==c: value["targetDone"]=True
             if key in (a,b,c,d,e,f,special,second_core):
                 value["rank"]={a:1,b:2,c:3,d:6,e:7,f:8,special:9,second_core:10}[key]
+            if variant=="flow" and key==special: value["subtasks"].append({"id":"second","t":"Other task"})
             if key==malformed: value["sph"]="historical invalid flag"
             if key==inactive: value.update(sph=None,nom=None,targetDone=None,rank="old nonnumeric rank",ord=None,pri="",upd=[])
             if variant=="invalid-priority" and key==special: value["pri"]="unknown"
@@ -1992,6 +1993,7 @@ def check_sphere_order(admin,connect):
     held=["null-order","duplicate","orphan","core-target","special-target","inactive-target","malformed-board","absent-board",
           "removed-board","ambiguous","wrong-kind","bad-name","invalid-priority","unsafe-rank","underflow","bad-flag","active-cost","board-max","row-max"]
     with admin.transaction():
+        seed("flow",variant="flow")
         for name in ("normal","concurrent","rollback-row","rollback-board","fence"): seed(name)
         for name in held+["absent-order","empty","missing-done","precision"]: seed(name,variant=name)
         seed("owner",owner=SECOND)
@@ -2019,6 +2021,22 @@ def check_sphere_order(admin,connect):
     def five(db,name): return payload(db,name,"__board").get("targetOrder",[])
     original_inventory=admin.execute("select to_jsonb(i) from public.weekly_focus_inventory i where board_id like %s order by user_id,board_id",(prefix+"%",)).fetchall()
     with connect("authenticator") as db:
+        with auth_request(db):
+            found=db.execute("select * from public.wf_rev_read_flow(%s)",(prefix+"flow",)).fetchone()
+            assert found[:4]==(UUID(FIRST),prefix+"flow",EPOCH,1)
+            detail=found[4]
+            assert [x["id"] for x in detail["projects"]]==[special]
+            change=dict(kind="move_flow",base=detail["base"],rows=[dict(id=special,base=detail["projects"][0]["base"])],
+                        visible=["leaf","second"],**{"from":"second","to":"leaf"})
+            original_board=payload(db,"flow","__board")
+            original_project=payload(db,"flow",special)
+            assert request(db,"flow",70001,1,{**change,"rows":[]})==("blocked",1)
+            assert request(db,"flow",70002,1,change)==("applied",2)
+            assert request(db,"flow",70002,1,change)==("replayed",2)
+            assert request(db,"flow",70003,1,change)==("conflict",2)
+            expected=json.loads(json.dumps(original_board))
+            expected["meta"]["seq"]=["historical-flow-reference","second","leaf"]
+            assert payload(db,"flow","__board")==expected and payload(db,"flow",special)==original_project
         original=snapshot("normal")
         with auth_request(db):
             found=read(db,"normal")
