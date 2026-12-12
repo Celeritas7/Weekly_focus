@@ -1,3 +1,16 @@
+# v210 — Code tab: deleting a folder asks what to do with its files, with Undo · built on v209
+
+Upload `js/wf-code.js`, `js/wf-revision-mount.mjs`, `js/weekly-focus-app.js` (build number), `index.html` and `sw.js` (cache → `weekly-focus-v210`, `?v=210`). **No SQL ships with this build.**
+
+- **Delete folder** (⋯ on a folder) now opens a window with three buttons: **Delete folder and N files**, **Keep the files, move to All code**, and **Cancel** (tap outside or Esc also cancels). Subfolders go with the folder either way.
+- After either choice a dark bar shows **Undo** for 7 seconds. Undo brings the folder, its subfolders and its files back where they were, text included.
+- **Why deleted files came back in All code:** files saved before revision tokens existed (no `codeRevision`) and bigger than 2 KB could never be changed in the cloud. Every delete of one became a "delete conflict": the cloud copy was kept and a "(delete conflict …)" copy was made, and with the folder gone both showed up in All code. Those rows are now guarded by their timestamp, missing revision and their own `u` change stamp, so the delete really happens. (On 2026-12-12 the live data had 12 such leftover files plus 10 "delete conflict" copies sitting in All code; they can now be deleted normally.)
+- Tests: `node --test tests/code-folder-delete.cjs`.
+
+Check: footer reads **build v210**; delete a test folder with a file in it, both ways, and press Undo once.
+
+---
+
 # v150 — active / inactive apps and links in the goals (dimmed, still visible) · built on v149
 
 Upload `js/wf-sphere-draft.js`, `css/wf-sphere-draft.css`, `js/weekly-focus-app.js`, `css/weekly-focus.css` and `sw.js` (cache → `weekly-focus-v150`). **No SQL ships with this build.**
