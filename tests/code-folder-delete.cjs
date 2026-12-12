@@ -18,7 +18,7 @@ function boot() {
   }
   els.wfcToast = el(); els.wfcModal = el();
   const c = {
-    document: { readyState: "loading", addEventListener() {}, removeEventListener() {}, getElementById: id => els[id] || null, querySelector: () => null },
+    document: { readyState: "loading", addEventListener() {}, removeEventListener() {}, getElementById: id => els[id] || null, querySelector: () => null, querySelectorAll: () => [] },
     navigator: { onLine: true }, window: {}, Blob, TextEncoder, crypto: require("node:crypto").webcrypto,
     Date: class extends Date { static now() { return now; } },
     setTimeout(fn, delay) { timers.push({ fn, delay }); return timers.length; }, clearTimeout() {}
@@ -51,7 +51,7 @@ function boot() {
     db = {}; paintTreeSoon = function () {};
     authClient = window.__wfSb; ownerReady = true;
     currentScope = {owner:"fixture",items,queue,deviceState};
-    globalThis.fixture = {save,items,remoteRecord,delFolder,applyFolderDelete,all,filesIn};
+    globalThis.fixture = {save,items,remoteRecord,delFolder,applyFolderDelete,all,filesIn,applyFilesDelete,delPicked,pickFile,selAction,picked};
     if (document.readyState`);
   c.commits = commits;
   vm.runInNewContext(source, c);
@@ -136,4 +136,34 @@ test("the dialog offers delete / keep / cancel, and Cancel changes nothing", asy
   m.onclick({ target: { closest: () => ({ getAttribute: () => "all" }) } });
   await t.settle();
   assert.equal(t.cloud.get("code:x").payload.del, true);
+});
+
+test("v211: pick several files and delete them together, conflict copies included; Undo restores them", async () => {
+  const t = boot();
+  const rev = "c".repeat(32);
+  await seed(t, [{ id: "F", kind: "folder", name: "Gone", parent: "", c: 1, u: 10, del: true },
+    { id: "conflict-" + rev, kind: "file", name: "index (delete conflict cccccccccccc).html", folder: "F", lang: "HTML", code: big, vers: [], c: 1, u: 30, del: false,
+      codeRevision: rev, codeConflict: { originId: "a", originName: "index.html", editRevision: rev, action: "delete" } },
+    legacyFile("a", "F", 20), legacyFile("keep", "", 22)]);
+  // Both orphans show in All code because their folder is gone.
+  assert.equal(t.f.filesIn("").map(r => r.id).sort().join(), ["a", "conflict-" + rev, "keep"].sort().join());
+  t.f.selAction("toggle");
+  t.f.pickFile("a"); t.f.pickFile("conflict-" + rev);
+  assert.equal(t.f.picked.size, 2);
+  t.f.delPicked();
+  const m = t.els.wfcModal;
+  assert.match(m.innerHTML, /Delete 2 files/);
+  m.onclick({ target: { closest: () => ({ getAttribute: () => "all" }) } });
+  await t.settle();
+  assert.equal(t.cloud.get("code:a").payload.del, true);
+  assert.equal(t.cloud.get("code:conflict-" + rev).payload.del, true);
+  assert.equal([...t.cloud.keys()].filter(k => k.includes("conflict-") && k !== "code:conflict-" + rev).length, 0, "no new conflict copies");
+  assert.equal(t.f.filesIn("").map(r => r.id).join(), "keep");
+  assert.equal(t.f.picked.size, 0);
+  t.els.wfcToast.buttons[".wfc-undo"].onclick();
+  await t.settle();
+  assert.equal(t.cloud.get("code:a").payload.del, false);
+  assert.equal(t.cloud.get("code:a").payload.code, big + "a");
+  assert.equal(t.cloud.get("code:a").payload.folder, "", "folder is gone, so it comes back in All code");
+  assert.equal(t.cloud.get("code:conflict-" + rev).payload.del, false);
 });
