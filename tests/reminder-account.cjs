@@ -27,10 +27,11 @@ const due=(owner,id,title)=>({user_id:owner,id,title,category:'general',state:'s
 const saves=f=>f.calls.filter(c=>c.name==='akatsuki_app_task_save');
 const selectedKeys=['queue','held','cache','groups','week-rows','week-drafts','task-confirmed','board-confirmed'];
 
-async function fixture(){
+async function fixture({compact=false}={}){
   const {Window}=await import('happy-dom'),w=new Window({url:'https://wf-fixture.test/Weekly_focus/'});
   const calls=[],natives=[],clients=[],holds=[],errors=[],toasts=[],statuses=[],nativeCalls=[],alarms={[A]:[],[B]:[]};
-  const holdsByName=new Map();
+  const holdsByName=new Map(),reminders={[A]:[],[B]:[]};
+  let reminderReadFailure=false,foreignStatus=null;
   let online=true,pending=0,confirmed=true,logout=null,refresh=null,signouts=0;
   Object.assign(w,{Request,Response,Headers,AbortController,TextEncoder,TextDecoder,WebSocket});
   Object.defineProperty(w.navigator,'onLine',{configurable:true,get:()=>online});
@@ -42,14 +43,25 @@ async function fixture(){
     const claims=JSON.parse(Buffer.from(auth.slice(7).split('.')[1],'base64url').toString());
     assert([A,B].includes(claims.sub),'no anonymous or mutable native fallback');
     assert.equal(req.cache,'no-store');assert.equal(req.headers.get('x-akatsuki-app'),'wf');
-    const call={owner:claims.sub,rev:claims.rev,name,method:req.method,cache:req.cache,args:req.method==='POST'?await req.json():null};
+    const call={owner:claims.sub,rev:claims.rev,name,method:req.method,cache:req.cache,query:Object.fromEntries(url.searchParams),args:req.method==='POST'?await req.json():null};
     calls.push(call);
     let data;
     if(name==='akatsuki_broadcast_feed')data=alarms[call.owner];
     else if(name==='akatsuki_broadcast_shown')data=null;
     else if(name==='akatsuki_broadcast_done'){alarms[call.owner]=alarms[call.owner].filter(r=>r.id!==call.args.p_id);data=null;}
     else if(name==='akatsuki_app_task_save')data='fixture-occurrence';
-    else if(['akatsuki_task_status','akatsuki_broadcasts','akatsuki_task_conditions','akatsuki_places','akatsuki_areas'].includes(name))data=[];
+    else if(name==='akatsuki_task_status'){
+      const filter=url.searchParams.get('source_task_id')||'';
+      if(filter.startsWith('in.(')){
+        assert.equal(url.searchParams.get('user_id'),'eq.'+call.owner);
+        assert.equal(url.searchParams.get('source_app'),'eq.wf');
+        assert.equal(url.searchParams.get('select'),'user_id,source_app,source_task_id,status,next_show_at');
+        if(reminderReadFailure)return new Response(JSON.stringify({message:'fixture status unavailable'}),{status:403,headers:{'content-type':'application/json'}});
+        const ids=JSON.parse('['+filter.slice(4,-1)+']');
+        data=foreignStatus?[foreignStatus]:reminders[call.owner].filter(r=>ids.includes(r.source_task_id));
+      }else data=reminders[call.owner].filter(r=>filter==='eq.'+r.source_task_id);
+    }
+    else if(['akatsuki_broadcasts','akatsuki_task_conditions','akatsuki_places','akatsuki_areas'].includes(name))data=[];
     else throw Error('Unexpected route '+name);
     const result=new Response(JSON.stringify(data),{headers:{'content-type':'application/json'}});
     if(holdsByName.has(name)){const h=holdsByName.get(name);holdsByName.delete(name);h.call=call;await h.release.promise;}
@@ -72,6 +84,11 @@ async function fixture(){
     const bytes=fs.readFileSync(path.join(root,'.github/fixtures/sec1',file.path));
     assert.equal(bytes.length,file.bytes);
     assert.equal(crypto.createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex'),file.gitBlobSha);
+    if(!(compact&&file.source==='js/akatsuki-broadcast-panel.js'))w.eval(bytes.toString('utf8'));
+  }
+  if(compact){
+    const bytes=fs.readFileSync(path.join(root,'.github/fixtures/a1-reminder-ux/akatsuki-broadcast-panel.js'));
+    assert.equal(crypto.createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex'),'a61481abc42eb2db67a2b49c6d9d8e297f18994f');
     w.eval(bytes.toString('utf8'));
   }
   w.fixtureNative={
@@ -91,6 +108,7 @@ async function fixture(){
     function activeSubs(rows){return rows.filter(x=>!x.del&&!x.lat)}
     function subs(k){return entries[k]?.subtasks||[]}
     function toast(m){d.toasts.push(m)}
+    function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
     function cloudSetStatus(m,err){d.statuses.push({m,err})}
     function pendingCount(){return d.pendingCount()}
     function confirm(m){d.nativeCalls.push("confirm");return d.confirm()}
@@ -104,7 +122,7 @@ async function fixture(){
     function initialSync(){synced0=true;d.nativeCalls.push("initialSync");return Promise.resolve()}
     function akStart(){d.nativeCalls.push("akStart")}function flushOutbox(){d.nativeCalls.push("flushOutbox");return Promise.resolve()}
     ${code}
-    return {ensureClient,dropClient,openSubReminder,startBroadcast,signOutBoard,switchBoard,freshAuth,
+    return {ensureClient,dropClient,openSubReminder,startBroadcast,signOutBoard,switchBoard,freshAuth,reminderButton,refreshReminderStatuses,resetReminderStatuses,
       currentReminderAccount,stopReminderAccount,reminderAccountCurrent,reminderEditorCurrent,
       get account(){return reminderAccount},get editor(){return reminderEditor},get session(){return session},
       get boardScope(){return boardScope},get board(){return cloud.board},get native(){return sb},
@@ -117,6 +135,7 @@ async function fixture(){
   const putTasks=(name)=>api.setTasks(key,[{id:sid,t:name,done:false},{id:'deleted',t:'Deleted',del:true},{id:'parked',t:'Parked',lat:true}]);
   const storeWork=()=>{for(const k of selectedKeys)w.localStorage.setItem(k,'retained');};
   return {w,api,calls,natives,clients,alarms,toasts,statuses,nativeCalls,errors,emit,hold,putTasks,storeWork,
+    reminders,setReminderReadFailure:v=>{reminderReadFailure=v},setForeignStatus:v=>{foreignStatus=v},
     setOnline:v=>{online=v;},setPending:v=>{pending=v;},confirm:v=>{confirmed=v;},setLogout:v=>{logout=v;},setRefresh:v=>{refresh=v;},
     get signouts(){return signouts;},
     async close(){api.stopReminderAccount();api.dropClient();for(const h of holds)h.release.resolve();await w.happyDOM.abort();}};
@@ -267,4 +286,45 @@ test('SEC1-C signed-out and native-only startup wiring; release and shared ident
   assert(read('index.html').includes('js/weekly-focus-app.js?v='+build));
   assert(read('sw.js').includes('weekly-focus-v'+build));
   console.log('PASS SEC1-C Weekly Focus actual SDK and shared scripts: account, board, client and logout retirement; no native task mutation or cache fallback');
+});
+
+test('A1 compact editor and checklist status use confirmed exact addresses, preserve checkbox and handle unavailable/cross-scope results',async()=>{
+  const f=await fixture({compact:true}),{w,api,calls}=f;
+  const address=(board,item=key,leaf=sid)=>JSON.stringify([board,item,leaf]);
+  const row=(owner,id,status,next)=>({user_id:owner,source_app:'wf',source_task_id:id,status,next_show_at:next});
+  const render=(item=key,leaf=sid)=>{
+    let host=w.document.getElementById('statusFixture');
+    if(!host){host=w.document.createElement('div');host.id='statusFixture';w.document.body.appendChild(host);}
+    host.innerHTML=api.reminderButton(item,leaf);return host.firstElementChild;
+  };
+  try{
+    api.ensureClient();f.emit(A);f.putTasks('Original checklist');await until(()=>api.account?.feed,'A feed');
+    let control=render();await api.refreshReminderStatuses(true);assert.equal(control.textContent,'Reminder');
+    await api.openSubReminder(key,sid);const p=panel(w),save=await until(()=>button(p,'Save reminder'),'compact form');
+    assert(p.textContent.includes('Set reminder'));assert(p.textContent.includes('Weekly Focus · Not scheduled'));assert(!p.textContent.includes('purchase or expense'));
+    button(p,'In 10 min').click();
+    const ack=f.hold('akatsuki_app_task_save');save.click();const request=await until(()=>ack.call,'pending save');
+    assert.equal(request.args.p_source_task_id,address(boardA));assert.equal(request.args.p_repeat_days,0);assert.equal(save.textContent,'Saving…');
+    f.reminders[A]=[row(A,address(boardA),'scheduled',request.args.p_due_at)];
+    ack.release.resolve();await until(()=>p.textContent.includes('Reminder saved'),'saved confirmation');await until(()=>control.textContent.startsWith('Scheduled ·'),'confirmed checklist status');
+    assert(f.toasts.includes('Reminder saved'));assert.equal(api.tasks(key)[0].done,false);assert.equal(saves(f).length,1);
+    button(p,'Close').click();
+    f.reminders[A]=[row(A,address(boardA),'done',null),row(A,address(boardB),'paused',null)];
+    await api.refreshReminderStatuses(true);assert.equal(control.textContent,'Reminder done');assert.equal(api.tasks(key)[0].done,false);
+    f.setReminderReadFailure(true);await api.refreshReminderStatuses(true);assert.equal(control.textContent,'Reminder · check');
+    f.setReminderReadFailure(false);f.setForeignStatus(row(B,address(boardA),'scheduled',request.args.p_due_at));await api.refreshReminderStatuses(true);assert.equal(control.textContent,'Reminder · check');
+    f.setForeignStatus(null);await api.refreshReminderStatuses(true);assert.equal(control.textContent,'Reminder done');
+    // Exercise quotes, backslashes and commas in the full identity filter.
+    const unusual='app:a,"b"\\c';api.setTasks(unusual,[{id:sid,t:'Another item',done:false}]);control=render(unusual);
+    f.reminders[A].push(row(A,address(boardA,unusual),'paused',null));await api.refreshReminderStatuses(true);assert.equal(control.textContent,'Paused');
+    control=render();const delayed=f.hold('akatsuki_task_status');const pending=api.refreshReminderStatuses(true);await until(()=>delayed.call,'held old board status');
+    assert.equal(delayed.call.query.source_task_id,'in.('+JSON.stringify(address(boardA))+')');
+    api.switchBoard(boardB);f.putTasks('Board B checklist');control=render();await api.refreshReminderStatuses(true);assert.equal(control.textContent,'Paused');
+    delayed.release.resolve();await pending;assert.equal(control.textContent,'Paused');
+    f.setOnline(false);api.resetReminderStatuses();assert.equal(control.textContent,'Reminder');assert.match(control.title,/live connection/);
+    const before=calls.length;await api.refreshReminderStatuses(true);assert.equal(calls.length,before);
+    f.setOnline(true);f.emit(B);f.putTasks('Owner B checklist');control=render();await api.refreshReminderStatuses(true);assert.equal(control.textContent,'Reminder');
+    f.reminders[B]=[row(B,address(boardB),'pending',null)];await api.refreshReminderStatuses(true);assert.equal(control.textContent,'Reminder due');
+    f.emit(null);assert.equal(control.textContent,'Reminder');assert.equal(saves(f).length,1);
+  }finally{await f.close();}
 });

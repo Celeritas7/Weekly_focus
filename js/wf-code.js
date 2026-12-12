@@ -73,14 +73,16 @@
   function wrapOn() { var w = lsGet("wfc_wrap"); return w == null ? mobile() : w === "1"; }
   function sb() { return window.__wfSb || null; }
   function ownerSession(session) {
-    if (session && session.user && session.user.id) return session;
+    if (session && session.user && session.user.id)
+      return window.__wfRevisionMode===true&&session.user.is_anonymous===true?null:session;
     // Match the app's existing offline-session policy. An expired token can
     // yield null while the SDK retains the saved session after a failed refresh.
     // This only opens that owner's local store; connection() still gates sync.
     if (explicitlySignedOut || navigator.onLine !== false) return null;
     try {
       var saved = JSON.parse(lsGet("wf2_sb_auth") || "null");
-      return saved && saved.user && saved.user.id && saved.refresh_token ? saved : null;
+      return saved && saved.user && saved.user.id && saved.refresh_token &&
+        !(window.__wfRevisionMode===true&&saved.user.is_anonymous===true) ? saved : null;
     } catch (e) { return null; }
   }
   function captureScope() { return currentScope && ownerReady && authClient && sb() === authClient ? { state: currentScope, epoch: ownerEpoch, client: authClient, signal: ownerAbort && ownerAbort.signal } : null; }
@@ -97,6 +99,14 @@
       activateOwner(ownerSession(session)); return null;
     }
     if (!session.access_token) return null;
+    if(window.__wfRevisionMode===true){
+      if(session.user.is_anonymous===true||!window.__wfAncillary)throw Error("Code scope verification unavailable; device files retained");
+      var transport=await window.__wfAncillary.openCode(ctx.state.owner,session.access_token,ctx.signal);
+      if(!isCurrent(ctx)||revision!==authRevision||!transport){
+        var changed=new Error("Code scope changed; retry with the current session.");changed.staleAuth=true;throw changed;
+      }
+      return {scope:ctx,token:session.access_token,transport:transport};
+    }
     return { scope: ctx, token: session.access_token };
   }
   function authorized(query, request) {
@@ -216,7 +226,8 @@
   function codeAddress(owner,key) { return {user_id:owner,board_id:BOARD,item_key:key}; }
   function addressed(query,owner,key) { return query.eq("user_id",owner).eq("board_id",BOARD).eq("item_key",key); }
   async function readCodeRow(ctx,request,key) {
-    var res = await authorized(addressed(ctx.client.from("weekly_focus_entries").select("payload,updated_at"),ctx.state.owner,key).maybeSingle(),request);
+    var res = request.transport ? await request.transport.read(key) :
+      await authorized(addressed(ctx.client.from("weekly_focus_entries").select("payload,updated_at"),ctx.state.owner,key).maybeSingle(),request);
     if (!isCurrent(ctx)) throw new Error("Account changed");
     if (res.error) throw res.error;
     if (res.data && (!res.data.payload || typeof res.data.payload !== "object" || Array.isArray(res.data.payload))) throw new Error("Invalid remote Code row");
@@ -233,25 +244,30 @@
       var legacy = Object.assign({},sent); delete legacy.codeRevision;
       if (sameJSON(remote.payload,legacy)) return {row:remote};
     }
-    var values = {payload:sent,updated_at:new Date(snapshot.u).toISOString()}, query;
+    var values = {payload:sent,updated_at:new Date(snapshot.u).toISOString()}, query, res;
     if (!remote) {
       if (snapshot.syncBase && snapshot.syncBase.observed) return {conflict:true,row:null};
-      query = ctx.client.from("weekly_focus_entries").upsert(Object.assign(codeAddress(ctx.state.owner,key),values),
+      if(request.transport)res=await request.transport.insert(key,values);
+      else query = ctx.client.from("weekly_focus_entries").upsert(Object.assign(codeAddress(ctx.state.owner,key),values),
         {onConflict:"user_id,board_id,item_key",ignoreDuplicates:true});
     } else {
       if (!(await matchesBase(snapshot.syncBase,remote))) return {conflict:true,row:remote};
       if (!isCurrent(ctx)) throw new Error("Account changed");
-      query = addressed(ctx.client.from("weekly_focus_entries").update(values),ctx.state.owner,key).eq("updated_at",remote.updated_at);
-      if (snapshot.syncBase.token) query = query.eq("payload->>codeRevision",snapshot.syncBase.token);
-      else {
-        // Never weaken the legacy predicate for a large payload. Its first
-        // replacement is preserved separately rather than sent as a huge URL.
-        var raw = JSON.stringify(remote.payload);
-        if (bytes(raw) > 2048) return {conflict:true,row:remote};
-        query = query.is("payload->>codeRevision",null).eq("payload",raw);
+      var raw=null;
+      if(!snapshot.syncBase.token){
+        // Never weaken the legacy predicate for a large payload.
+        raw=JSON.stringify(remote.payload);
+        if(bytes(raw)>2048)return {conflict:true,row:remote};
+      }
+      if(request.transport)res=await request.transport.replace(key,values,{stamp:remote.updated_at,
+        revision:snapshot.syncBase.token||null,legacyPayload:raw});
+      else{
+        query = addressed(ctx.client.from("weekly_focus_entries").update(values),ctx.state.owner,key).eq("updated_at",remote.updated_at);
+        if (snapshot.syncBase.token) query = query.eq("payload->>codeRevision",snapshot.syncBase.token);
+        else query = query.is("payload->>codeRevision",null).eq("payload",raw);
       }
     }
-    var res = await authorized(query.select("payload,updated_at").maybeSingle(),request);
+    if(!request.transport)res=await authorized(query.select("payload,updated_at").maybeSingle(),request);
     if (!isCurrent(ctx)) throw new Error("Account changed");
     if (res.error) throw res.error;
     if (isConfirmed(res.data,sent)) return {row:res.data};
@@ -575,10 +591,14 @@
       refreshMessage = "Checking for changes"; showRefresh();
       var after = "", downloaded = 0;
       for (;;) {
-        var query = ctx.client.from("weekly_focus_entries").select("item_key,updated_at,code_revision:payload->>codeRevision")
-          .eq("user_id", ctx.state.owner).eq("board_id", BOARD).order("item_key").limit(100);
-        if (after) query = query.gt("item_key", after);
-        var page = await authorized(query, request);
+        var page;
+        if(request.transport)page=await request.transport.list(after);
+        else{
+          var query = ctx.client.from("weekly_focus_entries").select("item_key,updated_at,code_revision:payload->>codeRevision")
+            .eq("user_id", ctx.state.owner).eq("board_id", BOARD).order("item_key").limit(100);
+          if (after) query = query.gt("item_key", after);
+          page=await authorized(query,request);
+        }
         if (!isCurrent(ctx)) return;
         if (page.error) throw page.error;
         if (!page.data.length) break;
@@ -590,8 +610,9 @@
               (local.codeRevision || null) === (meta.code_revision || null)))) continue;
           var localClock = local && local.u, localRevision = local && local.codeRevision;
           // Each payload can be several MB. Fetch only one at a time.
-          var detail = await authorized(ctx.client.from("weekly_focus_entries").select("payload,updated_at")
-            .eq("user_id", ctx.state.owner).eq("board_id", BOARD).eq("item_key", key).maybeSingle(), request);
+          var detail = request.transport ? await request.transport.read(key) :
+            await authorized(ctx.client.from("weekly_focus_entries").select("payload,updated_at")
+              .eq("user_id", ctx.state.owner).eq("board_id", BOARD).eq("item_key", key).maybeSingle(), request);
           if (!isCurrent(ctx)) return;
           if (detail.error) throw detail.error;
           if (!detail.data) continue;
@@ -984,6 +1005,7 @@
      Links live in wf_code_shares (owner-only RLS); the public reads go through wf_code_shared_list / _file. ---- */
   var SHARES = {}, SHARES_ST = "unknown";   // folder_id ('' = All code) → { token, enabled }
   async function loadShares(ctx) {
+    if(window.__wfRevisionMode===true)return; // Share authority is not qualified by Code admission.
     ctx = ctx || captureScope();
     try {
       var request = await connection(ctx); if (!request) return;
@@ -1001,6 +1023,7 @@
     return base ? base.replace(/#.*$/, "") + "#" + tok : new URL("share.html#" + tok, location.href).href;
   }
   async function shareWrite(fid, patch, ctx) {
+    if(window.__wfRevisionMode===true)throw Error("Sharing changes are held pending separate qualification.");
     var request = await connection(ctx); if (!request) throw new Error("Sign in first.");
     var cur = SHARES[fid], row = { user_id: ctx.state.owner, folder_id: fid, token: (cur && cur.token) || newToken(), enabled: cur ? cur.enabled : true, updated_at: new Date().toISOString() };
     Object.keys(patch).forEach(function (k) { row[k] = patch[k]; });
@@ -1010,6 +1033,7 @@
     SHARES[fid] = { token: row.token, enabled: row.enabled }; SHARES_ST = "ok"; paintTree();
   }
   function openShare(fid) {
+    if(window.__wfRevisionMode===true){toast("Sharing changes are not enabled in this candidate.");return;}
     var ctx = captureScope(); if (!isCurrent(ctx)) return;
     var m = $("wfcModal"), f = fid ? items[fid] : null, label = fid ? (f ? f.name : "Folder") : "All code";
     function paint(msg, err) {
@@ -1196,8 +1220,8 @@
   }
 
   async function boot() {
-    // The dormant revision mount does not grant legacy Code write authority.
-    if(window.__wfRevisionMode===true)return;
+    // Device-owned files remain available. Candidate cloud operations
+    // require the fixed Code transport; boot never grants raw data authority.
     var tries = 0; while (!mount() && tries++ < 50) await new Promise(function (r) { setTimeout(r, 100); });
     if (!$("scrCode")) { console.warn("[code] couldn't mount the Code tab"); return; }
     storageReady = openDb().then(async function (opened) {

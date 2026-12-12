@@ -106,3 +106,10 @@ html:has(.wf-detail-dialog[open]) { overflow: hidden; }
 .urgent-deadlines ul { list-style: none; max-height: 48vh; overflow: auto; padding: 0; }
 .urgent-deadlines li { border-top: 1px solid var(--hair); padding: .55rem 0; overflow-wrap: anywhere; }
 .urgent-deadlines small { display: block; margin-block: .15rem .35rem; }
+
+/* A1 · confirmed reminder state on ordinary and Life checklist rows. */
+.wf-reminder-button { min-height:36px; max-width:100%; padding:4px 8px; border:1px solid currentColor; border-radius:8px; background:transparent; color:inherit; cursor:pointer; font:inherit; font-size:12px; white-space:normal; overflow-wrap:anywhere; }
+.wf-reminder-button[data-reminder-state="scheduled"], .wf-reminder-button[data-reminder-state="snoozed"] { color:#216b44; border-color:#398257; background:#e8f5ec; }
+.wf-reminder-button[data-reminder-state="pending"] { color:#973c19; border-color:#c7783c; background:#fff0df; }
+.wf-reminder-button[data-reminder-state="done"] { color:#246347; border-color:#82aa94; background:#eaf4ed; }
+.wf-reminder-button[data-reminder-state="unknown"] { border-style:dashed; }

@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v196", BUILD_N = 196;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v208", BUILD_N = 208;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -79,7 +79,31 @@
   var REVISION_MOUNT_ENABLED = false;
   if(REVISION_MOUNT_ENABLED)Object.defineProperty(window,"__wfRevisionMode",{value:true});
   var previewSync = null; // Isolated seed or explicitly reviewed revision mount.
-  var revisionMount=null, revisionOpening=null;
+  var revisionMount=null, revisionOpening=null, legacyRoute=null, legacyView=false, scopeSignedOut=false;
+  // The release switch enables discovery, not a blanket write permit.
+  function legacyBoardRoute() {
+    return !REVISION_MOUNT_ENABLED || !!(legacyRoute&&legacyRoute.ctx.current());
+  }
+  function legacyNetworkReady() {
+    return !REVISION_MOUNT_ENABLED || !!(legacyBoardRoute()&&legacyRoute.online&&navigator.onLine);
+  }
+  function paintScopeHold(held) {
+    var main=document.querySelector("main.app");
+    if(main)main.inert=held;
+    if(held){if(typeof tpClose==='function')tpClose();closeBuildSheet();closeAdd();closePicker();closeReminderEditor();
+      if(typeof closeTaskDiagram==="function")closeTaskDiagram(false);
+      document.querySelectorAll(".modal-bg.open:not(#cloudModal)").forEach(function(el){el.classList.remove("open");});
+    }
+  }
+  function suspendLegacyRoute() {
+    legacyRoute=null;stopReminderAccount();akReset();
+    flushing=false;boardWriteFlight=null;taskFencePulls();
+  }
+  function retainLegacyScope() {
+    if(!REVISION_MOUNT_ENABLED||!legacyBoardRoute())return true;
+    if(!saveOutbox())return false;
+    saveHeld();saveCacheNow();return true;
+  }
   function revisionContext() {
     if(!sb||!session||!session.user||session.user.is_anonymous===true||!session.access_token||!cloud||!cloud.board)return null;
     var client=sb,owner=session.user.id,token=session.access_token,board=cloud.board,generation=boardScope;
@@ -87,6 +111,53 @@
       return sb===client&&session&&session.user&&session.user.id===owner&&session.access_token===token&&
         cloud&&cloud.board===board&&boardScope===generation&&
         !(reminderLogoutFence&&reminderLogoutFence.client===client);
+    }};
+  }
+  // Ancillary scopes use the current account/token, NOT the selected
+  // board permit. Only a typed Code transport and a read-only CC review
+  // escape this closure; the general client stays Auth-only in the window.
+  function ancillaryContext(board,owner,token) {
+    if(!REVISION_MOUNT_ENABLED||!sb||!session||!session.user||session.user.is_anonymous===true||
+       session.user.id!==owner||session.access_token!==token||!token||scopeSignedOut||reminderLogoutFence)return null;
+    var client=sb,revision=reminderAuthRevision;
+    return {client:client,owner:owner,board:board,token:token,current:function(){
+      return sb===client&&session&&session.user&&session.user.is_anonymous!==true&&
+        session.user.id===owner&&session.access_token===token&&reminderAuthRevision===revision&&
+        !scopeSignedOut&&!reminderLogoutFence;
+    }};
+  }
+  if(REVISION_MOUNT_ENABLED)Object.defineProperty(window,"__wfAncillary",{value:Object.freeze({
+    async openCode(owner,token,signal){
+      var ctx=ancillaryContext("wf-code",owner,token);
+      if(!ctx||!ctx.current()||!navigator.onLine)return null;
+      var module=await import("./wf-revision-mount.mjs");
+      if(!ctx.current()||!navigator.onLine)return null;
+      return module.openScopedCodeTransport(Object.assign({},ctx,{signal:signal}));
+    },
+    async reviewCC(){
+      var board=(window.WF_CONFIG&&WF_CONFIG.board)||"my_week";
+      var ctx=ancillaryContext(board,session&&session.user&&session.user.id,session&&session.access_token);
+      if(!ctx||!ctx.current()||!navigator.onLine)return {status:"review",board:board,scopeMode:"held",reason:"scope-unverified"};
+      try{
+        var module=await import("./wf-revision-mount.mjs");
+        if(!ctx.current())throw Error("Scope changed");
+        var result=await module.reviewCommandCentreScope(ctx);
+        if(!ctx.current())throw Error("Scope changed");
+        return result;
+      }catch(e){return {status:"review",board:board,scopeMode:"held",reason:"scope-unavailable"};}
+    }
+  })});
+  // A local-only permit belongs to the same saved owner and board generation.
+  // It cannot become a network permit when connectivity or Auth changes.
+  function ordinaryDraftContext() {
+    if(!sb||!cloud||!cloud.board||scopeSignedOut||reminderLogoutFence)return null;
+    var owner=session&&session.user?(session.user.is_anonymous===true?null:session.user.id):storedUid();
+    if(!owner)return null;
+    var client=sb,board=cloud.board,generation=boardScope;
+    return {client:client,owner:owner,board:board,generation:generation,draftOnly:true,current:function(){
+      var active=session&&session.user?(session.user.is_anonymous===true?null:session.user.id):storedUid();
+      return !scopeSignedOut&&!reminderLogoutFence&&sb===client&&active===owner&&
+        cloud&&cloud.board===board&&boardScope===generation;
     }};
   }
   function revisionHost() {
@@ -109,7 +180,7 @@
     refreshGroupLists();renderAll();
   }
   function retireRevisionMount() {
-    var hadScope=!!(revisionMount||revisionOpening);
+    var hadScope=!!revisionMount;
     revisionOpening=null;
     var old=revisionMount;revisionMount=null;
     if(old&&old.view){previewSync=null;old.view.dispose();}
@@ -122,20 +193,71 @@
   }
   async function mountRevisionBoard() {
     if(!REVISION_MOUNT_ENABLED)return;
-    var ctx=revisionContext();
-    if(!ctx||!ctx.current())return;
+    // A retirement in flight must not be bypassed by a periodic sync,
+    // manual pull or connectivity event that restarts the old writer.
+    if(ordinaryLifecycleFlight&&ordinaryLifecycleFlight.kind==="retire"&&ordinaryLifecycleFlight.ctx.current())return;
+    var ctx=revisionContext(),draftCtx=navigator.onLine?null:ordinaryDraftContext(),opening=ctx||draftCtx;
+    if(!opening||!opening.current())return;
     if(revisionMount&&revisionMount.ctx.current()){return revisionMount.view.refresh();}
-    if(revisionOpening&&revisionOpening.current())return;
-    retireRevisionMount();
-    renderRevisionBoard(ctx.board,null);
-    revisionOpening=ctx;
-    var host=revisionHost();host.textContent="Verifying revision enrollment…";
+    if(revisionOpening&&revisionOpening.current()&&!(revisionOpening.draftOnly&&navigator.onLine))return;
+    if(!navigator.onLine&&legacyBoardRoute())return;
+    if(revisionMount)retireRevisionMount();
+    if(!legacyBoardRoute())paintScopeHold(true);
+    revisionOpening=opening;
+    var host=revisionHost();host.textContent="Verifying board access…";
     try {
       var module=await import("./wf-revision-mount.mjs");
-      if(revisionOpening!==ctx||!ctx.current())return;
+      if(revisionOpening!==opening||!opening.current())return;
+      if(!navigator.onLine&&draftCtx&&draftCtx.current()&&module.canOpenOrdinaryDraft(draftCtx)){
+        // Local draft continuation is not server classification. It keeps
+        // the original cache/outbox format and cannot dispatch any request.
+        legacyRoute={ctx:draftCtx,online:false};legacyView=true;
+        lastUid=draftCtx.owner;
+        try{localStorage.setItem("wf2_last_uid",lastUid);}catch(e){}
+        if(!localLoaded){
+          loadOutbox();localLoaded=true;
+          if(!loadLocal())throw Error("Saved ordinary board could not be reopened");
+          ENTER=true;refreshGroupLists();renderAll();try{renderChats();}catch(e){}
+        }
+        revisionOpening=null;host.remove();paintScopeHold(false);updateCloudStatus();return;
+      }
+      if(!ctx||!ctx.current())throw Error("Connect to verify this board before editing");
       var revisionCtx=Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)});
+      var access=navigator.onLine?await module.resolveBoardAccess(revisionCtx):null;
+      if(revisionOpening!==opening||!opening.current())return;
+      if(access&&access.mode==="legacy"){
+        // Only this fresh, exact scope response can open the ordinary board.
+        // A new permit invalidates any outstanding request from an old token
+        // or from before a reconnect. The original local view remains intact.
+        // Refresh before replay after cold open, reconnect or token change.
+        var renewed=!legacyBoardRoute()||!legacyRoute.online;
+        if(renewed){suspendLegacyRoute();legacyRoute={ctx:ctx,online:true};}
+        module.rememberOrdinaryDraft(revisionCtx,access);
+        legacyView=true;revisionOpening=null;host.remove();paintScopeHold(false);updateCloudStatus();
+        var permit=legacyRoute;
+        return Promise.resolve(!renewed&&synced0?legacySyncNow():initialSync()).then(function(){
+          if(legacyRoute===permit&&ctx.current()){scheduleBroadcast();akStart();}
+        });
+      }
+      if(legacyView){
+        // A previously ordinary board may have changed disposition. Keep its
+        // pending work; do not automatically replace its view with an epoch.
+        if(legacyBoardRoute())retainLegacyScope();
+        suspendLegacyRoute();paintScopeHold(true);
+        throw Error("Previous legacy board access changed; saved work held for recovery");
+      }
+      if(access&&access.mode==="mixed"){
+        // A partial checklist projection is not the full application board.
+        // Do not paint it into legacy state or enable any other writers.
+        paintScopeHold(true);
+        var mixed=module.createMixedCompletionView(Object.assign({},revisionCtx,{epoch:access.epoch,host:host,engine:TaskEngine}));
+        revisionMount={ctx:ctx,view:mixed};revisionOpening=null;previewSync=null;
+        updateCloudStatus();return;
+      }
+      if(access&&access.mode!=="revision")throw Error("Board access could not be verified");
       var binding=await module.discoverRevisionScope(revisionCtx);
-      if(revisionOpening!==ctx||!ctx.current())return;
+      if(revisionOpening!==opening||!opening.current())return;
+      paintScopeHold(false);renderRevisionBoard(ctx.board,null);
       var view=module.createMountedRevisionView(Object.assign({},revisionCtx,{epoch:binding.epoch,host:host,engine:TaskEngine}));
       revisionMount={ctx:ctx,view:view};revisionOpening=null;previewSync=view;
       view.mountLifecycle(renderRevisionBoard,{open:openBuildSheet,add:openAdd,createBoard:createBoard,closeBoard:deleteBoard});
@@ -157,16 +279,16 @@
       }
       updateCloudStatus();
     }catch(e){
-      if(revisionOpening===ctx&&ctx.current()){
-        revisionOpening=null;host.textContent="Revision mount held: "+String(e&&e.message||e);
+      if(revisionOpening===opening&&opening.current()){
+        revisionOpening=null;suspendLegacyRoute();paintScopeHold(true);host.textContent="Revision mount held: "+String(e&&e.message||e);updateCloudStatus();
         var retry=document.createElement("button");retry.type="button";retry.textContent="Retry enrollment";retry.onclick=mountRevisionBoard;host.append(retry);
       }
     }
   }
   function scheduleRevisionMount() {
-    if(revisionMount&&!revisionMount.ctx.current()||revisionOpening&&!revisionOpening.current()){
-      retireRevisionMount();if(cloud&&cloud.board)renderRevisionBoard(cloud.board,null);
-    }
+    if(revisionMount&&!revisionMount.ctx.current())retireRevisionMount();
+    if(revisionOpening&&!revisionOpening.current())revisionOpening=null;
+    if(legacyRoute&&!legacyRoute.ctx.current()){suspendLegacyRoute();paintScopeHold(true);}
     // Defer SDK requests until the native Auth callback has returned.
     setTimeout(mountRevisionBoard,0);
   }
@@ -187,7 +309,7 @@
     return lifecyclePreview() && lifecycleBase(null)===null ? ' disabled aria-disabled="true"' : '';
   }
   function patch(k, p) {
-    if (previewSync || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) { toast("This change is not enabled in the revision-aware view."); return false; }
+    if (previewSync || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) { toast("This change is not enabled in the revision-aware view."); return false; }
     var previous = entries[k] || null, next = Object.assign({}, previous, p), issue = taskWriteIssue(k, next);
     if (STALE || issue) { toast(issue || "Update Weekly Focus before editing this newer board."); return false; }
     if (Object.prototype.hasOwnProperty.call(p, "subtasks")) {
@@ -248,7 +370,7 @@
     if (applySeed) Object.keys(n.seedActive).forEach(function (id) { if (entries[id] == null || entries[id].active == null) entries[id] = Object.assign({ active: true }, entries[id]); });
   }
   function saveInv(pushUp) {
-    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) return;
+    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) return;
     invTs = nowISO();
     if (pushUp !== false) cloudPushInv();   // inventory lives in Supabase, not localStorage
   }
@@ -258,7 +380,7 @@
 
   /* ---------------- CRUD ---------------- */
   function addItem(kind, name, group, goalId) {
-    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) return null;
+    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) return null;
     name = (name || "").trim(); if (!name) return null;
     group = (group || "").trim() || (kind === "app" ? "Other" : "General");
     var id = kind + ":" + uid();
@@ -266,10 +388,10 @@
     patch(id, goalId ? { active: true, goals: [goalId] } : { active: true });
     saveInv(); renderAll(); return id;
   }
-  function renameItem(id, name) { if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) return; var it = itemById(id); if (!it) return; it.name = (name || "").trim() || it.name; CORE_MEMO = null; saveInv(); }
-  function regroupItem(id, group) { if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) return; var it = itemById(id); if (!it) return; it.group = (group || "").trim() || it.group; saveInv(); renderAll(); }
+  function renameItem(id, name) { if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) return; var it = itemById(id); if (!it) return; it.name = (name || "").trim() || it.name; CORE_MEMO = null; saveInv(); }
+  function regroupItem(id, group) { if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) return; var it = itemById(id); if (!it) return; it.group = (group || "").trim() || it.group; saveInv(); renderAll(); }
   function deleteItem(id) {
-    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)) return;
+    if (lifecyclePreview() || (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())) return;
     var issue = taskWriteIssue(id); if (STALE || issue) { toast(issue || "Update Weekly Focus before deleting from this newer board."); return; }
     var arr = arrFor(kindOf(id)), i = arr.findIndex(function (x) { return x.id === id; });
     if (i >= 0) arr.splice(i, 1);
@@ -1806,7 +1928,7 @@
       var liCls = x.done ? "" : od ? " od" : x.urg ? " urg" : (v && v.asap ? " asap" : "");
       var metaBits = subModeTag(x) + (x.when ? whenChipHtml(x,id) : "");
       return '<li data-sid="' + esc(x.id) + '" class="spli' + liCls + '"><button class="sub-check' + (x.done ? " on" : "") + '" data-act="subtoggle" aria-label="done"' + subCompletionAttrs(id, x) + '></button>' +
-        '<span class="sub-text-editable' + (x.t ? "" : " empty") + '" data-act="subedit-start" title="Click to edit">' + (x.t ? esc(x.t) : "subtask") + '</span>' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton() +
+        '<span class="sub-text-editable' + (x.t ? "" : " empty") + '" data-act="subedit-start" title="Click to edit">' + (x.t ? esc(x.t) : "subtask") + '</span>' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton(id,x.id) +
         (x.when ? "" : whenChipHtml(x,id)) + subFlagBtn(x,id) + latBtn(x,id) +
         '<button class="sub-del sub-delete-btn" data-act="subdel" title="Delete">\u00d7</button>' +
         (metaBits ? '<span class="sub-meta">' + metaBits + "</span>" : "") + "</li>";
@@ -2244,7 +2366,7 @@
   }
   function stopReminderAccount() {
     var scope=reminderAccount;
-    reminderAccount=null;closeReminderEditor();
+    reminderAccount=null;closeReminderEditor();resetReminderStatuses();
     if(!scope)return;
     clearTimeout(scope.timer);
     var feed=scope.feed;scope.feed=null;scope.client=null;
@@ -2289,7 +2411,10 @@
         reminderEditor=editor;
         var current=function(){return reminderEditorCurrent(editor);};
         var client=reminderTransport(account,current);
-        taskReminderPanel=window.AkatsukiBroadcastPanel(client,{app:"wf",hideLauncher:true,isCurrent:current}).mount();
+        taskReminderPanel=window.AkatsukiBroadcastPanel(client,{
+          app:"wf",hideLauncher:true,isCurrent:current,compactReminderEditor:true,
+          onSaved:function(){if(current()){toast("Reminder saved");scheduleReminderStatuses(true);}}
+        }).mount();
       }else editor=reminderEditor;
       if(!reminderEditorCurrent(editor))return;
       await taskReminderPanel.openTask({sourceTaskId:JSON.stringify([board,key,sid]),title:String(task.t||"Checklist task").slice(0,120),type:"do",category:"general",url:"https://celeritas7.github.io/Weekly_focus/",body:"Reminder for a Weekly Focus checklist item. Reminder completion is separate from the checklist checkbox."});
@@ -2299,7 +2424,134 @@
     }
   }
 
-  function reminderButton() { return '<button type="button" data-act="subreminder" title="Akatsuki reminder schedule and status" aria-label="Akatsuki reminder schedule and status" style="min-height:36px;padding:4px 8px;border:1px solid currentColor;border-radius:8px;background:transparent;color:inherit;cursor:pointer">Reminder</button>'; }
+  // A1: read only the reminder addresses present in rendered checklist rows.
+  // No localStorage, task mutation, native-client fallback, or unscoped reads.
+  var reminderStatusView=null,reminderStatusTimer=null,reminderStatusForce=false;
+  function reminderStatusNodes() {
+    return typeof document!=="undefined" && document.querySelectorAll ?
+      Array.from(document.querySelectorAll("[data-wf-reminder-address]")) : [];
+  }
+  function reminderStatusCurrent(view) {
+    return !!(view && reminderStatusView===view && reminderAccountCurrent(view.account) &&
+      view.board===cloud.board && view.generation===boardScope && navigator.onLine!==false);
+  }
+  function reminderStatusPresentation(row,unavailable) {
+    if(unavailable)return {label:"Reminder · check",state:"unknown",hint:"Reminder status unavailable. Open to check."};
+    if(!row || row.status==="registered")return {label:"Reminder",state:"none",hint:"Open reminder settings"};
+    var labels={scheduled:"Scheduled",pending:"Reminder due",snoozed:"Snoozed",paused:"Paused",
+      waiting_for_conditions:"Waiting for conditions",waiting_for_arrival:"Waiting for arrival",
+      done:"Reminder done",skipped:"Reminder skipped",cancelled:"Reminder cancelled",triggered:"Reminder triggered"};
+    if(!Object.prototype.hasOwnProperty.call(labels,row.status))
+      return {label:"Reminder · check",state:"unknown",hint:"Open to check reminder status"};
+    var label=labels[row.status];
+    if((row.status==="scheduled" || row.status==="snoozed") && typeof row.next_show_at==="string") {
+      var date=new Date(row.next_show_at);
+      if(Number.isFinite(date.getTime())) {
+        var day=date.toDateString()===new Date().toDateString()?"":date.toLocaleDateString(undefined,{month:"short",day:"numeric"})+" ";
+        label+=" · "+day+date.toLocaleTimeString(undefined,{hour:"2-digit",minute:"2-digit",hour12:false});
+      }
+    }
+    return {label:label,state:row.status,hint:"Reminder: "+label+". Open reminder settings."};
+  }
+  function reminderStatusFor(address) {
+    var view=reminderStatusView;
+    if(navigator.onLine===false)return {label:"Reminder",state:"unknown",hint:"Reminders need a live connection."};
+    return reminderStatusCurrent(view)?reminderStatusPresentation(view.rows.get(address),view.unavailable):
+      reminderStatusPresentation(null,false);
+  }
+  function paintReminderStatuses() {
+    reminderStatusNodes().forEach(function(button){
+      var p=reminderStatusFor(button.getAttribute("data-wf-reminder-address"));
+      if(button.textContent!==p.label)button.textContent=p.label;
+      button.setAttribute("data-reminder-state",p.state);
+      button.setAttribute("title",p.hint);button.setAttribute("aria-label",p.hint);
+    });
+  }
+  function resetReminderStatuses() {
+    if(reminderStatusTimer!==null)clearTimeout(reminderStatusTimer);
+    reminderStatusTimer=null;reminderStatusForce=false;reminderStatusView=null;
+    paintReminderStatuses();
+  }
+  // PostgREST quoted IN values must escape the quotes/backslashes inside each
+  // JSON address. The SDK's .in() wrapper does not escape those inner quotes.
+  function reminderStatusFilter(ids) { return "("+ids.map(function(id){return JSON.stringify(id);}).join(",")+")"; }
+  async function refreshReminderStatuses(force) {
+    var nodes=reminderStatusNodes();
+    if(!nodes.length){resetReminderStatuses();return;}
+    var account=currentReminderAccount(),board=cloud&&cloud.board;
+    if(!account||!board||navigator.onLine===false){resetReminderStatuses();return;}
+    var ids=Array.from(new Set(nodes.map(function(button){return button.getAttribute("data-wf-reminder-address");}).filter(function(id){
+      try{var parts=JSON.parse(id);return Array.isArray(parts)&&parts.length===3&&parts.every(function(p){return typeof p==="string"&&p.length>0;})&&parts[0]===board&&JSON.stringify(parts)===id;}catch(e){return false;}
+    }))).sort();
+    if(!ids.length){resetReminderStatuses();return;}
+    var view=reminderStatusView;
+    if(!reminderStatusCurrent(view)) {
+      resetReminderStatuses();
+      view={account:account,board:board,generation:boardScope,rows:new Map(),unavailable:false,signature:null,checkedAt:0,pending:null,version:0,client:null};
+      reminderStatusView=view;
+    }
+    var signature=JSON.stringify(ids);
+    if(!force && view.signature===signature && Date.now()-view.checkedAt<45000){paintReminderStatuses();return;}
+    if(!force && view.pending===signature)return;
+    var version=++view.version;view.pending=signature;
+    var current=function(){return reminderStatusCurrent(view);};
+    try {
+      if(!view.client)view.client=reminderTransport(account,current);
+      var rows=new Map(),batch=[];
+      // Bound URL length and result size; these are exact source identities,
+      // not titles or an account-wide reminder scan.
+      async function readBatch() {
+        if(!batch.length)return;
+        var requested=new Set(batch);
+        var result=await view.client.from("akatsuki_task_status")
+          .select("user_id,source_app,source_task_id,status,next_show_at")
+          .eq("user_id",account.owner).eq("source_app","wf")
+          .filter("source_task_id","in",reminderStatusFilter(batch));
+        if(!current()||view.version!==version)return;
+        if(result.error||!Array.isArray(result.data))throw Error("Reminder status unavailable");
+        for(var row of result.data) {
+          if(!row||row.user_id!==account.owner||row.source_app!=="wf"||!requested.has(row.source_task_id)||rows.has(row.source_task_id))
+            throw Error("Unexpected reminder status");
+          rows.set(row.source_task_id,row);
+        }
+      }
+      for(var id of ids) {
+        if(batch.length && (batch.length>=20 || encodeURIComponent(reminderStatusFilter(batch.concat(id))).length>4000)) {
+          await readBatch();if(!current()||view.version!==version)return;batch=[];
+        }
+        batch.push(id);
+      }
+      await readBatch();if(!current()||view.version!==version)return;
+      view.rows=rows;view.unavailable=false;
+    } catch(e) {
+      if(!current()||view.version!==version)return;
+      view.rows=new Map();view.unavailable=true;
+    }
+    if(current()&&view.version===version) {
+      view.signature=signature;view.checkedAt=Date.now();view.pending=null;paintReminderStatuses();
+    }
+  }
+  function scheduleReminderStatuses(force) {
+    if(typeof document==="undefined" || !document.querySelectorAll || typeof setTimeout!=="function")return;
+    reminderStatusForce=reminderStatusForce||!!force;
+    if(reminderStatusTimer!==null)return;
+    reminderStatusTimer=setTimeout(function(){
+      var requestedForce=reminderStatusForce;reminderStatusTimer=null;reminderStatusForce=false;
+      if(document.visibilityState!=="hidden")refreshReminderStatuses(requestedForce);
+    },150);
+  }
+  function wireReminderStatuses() {
+    window.addEventListener("online",function(){scheduleReminderStatuses(true);});
+    window.addEventListener("offline",resetReminderStatuses);
+    window.addEventListener("focus",function(){scheduleReminderStatuses(true);});
+    document.addEventListener("visibilitychange",function(){if(document.visibilityState==="visible")scheduleReminderStatuses(true);});
+    setInterval(function(){if(document.visibilityState==="visible")scheduleReminderStatuses(false);},60000);
+  }
+  function reminderButton(key,sid) {
+    var address=JSON.stringify([cloud&&cloud.board,key,sid]),p=reminderStatusFor(address);
+    scheduleReminderStatuses(false);
+    return '<button type="button" class="wf-reminder-button" data-act="subreminder" data-wf-reminder-address="'+esc(address)+'" data-reminder-state="'+esc(p.state)+'" title="'+esc(p.hint)+'" aria-label="'+esc(p.hint)+'">'+esc(p.label)+'</button>';
+  }
   function revisionRunToolsHtml(key) {
     if(!previewSync||typeof previewSync.runControls!=="function")return "";
     var c=previewSync.runControls(key);if(!c)return "";
@@ -2329,7 +2581,7 @@
     var rows = activeSubs(subs(id)).map(function (x) {   // backfill ids so data-sid matches the handlers
       var t = x.t || "";
       return '<li class="sub-row" data-sid="' + esc(x.id) + '"><span class="sub-grip" title="Drag to reorder">\u22ee\u22ee</span><button class="sub-check' + (x.done ? " on" : "") + '" data-act="subtoggle" aria-label="done"' + subCompletionAttrs(id, x) + '></button>' +
-        '<button type="button" class="sub-text-editable' + (t ? "" : " empty") + '" data-act="subedit-start" title="Edit checklist item" aria-haspopup="dialog"' + editAttrs + '>' + (t ? esc(t) : "subtask") + '</button><div class="sub-tools">' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton() +
+        '<button type="button" class="sub-text-editable' + (t ? "" : " empty") + '" data-act="subedit-start" title="Edit checklist item" aria-haspopup="dialog"' + editAttrs + '>' + (t ? esc(t) : "subtask") + '</button><div class="sub-tools">' + subTagBtn(x,id) + subCtxBtn(x,id) + reminderButton(id,x.id) +
         (isSpecialItem(it) ? whenChipHtml(x,id) : '') + latBtn(x,id) + advancedTaskTools(id,x) +
         (previewSync && previewSync.editEnabled ? '<button type="button" data-act="subup" aria-label="Move task up"' + editAttrs + '>↑</button><button type="button" data-act="subdown" aria-label="Move task down"' + editAttrs + '>↓</button>' : '') +
         '<button class="sub-del sub-delete-btn" data-act="subdel" title="Delete" aria-label="Delete checklist item"' + editAttrs + '>\u00d7</button></div></li>';
@@ -3115,7 +3367,7 @@
      ============================================================ */
   var addKind = "app", lifecycleAddBase = null;
   function openAdd(kind) {
-    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&!lifecyclePreview()){toast("Verify the enrolled board first.");return;}
+    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())&&!lifecyclePreview()){toast("Verify the enrolled board first.");return;}
     if (lifecyclePreview()) {
       lifecycleAddBase=lifecycleBase(null);
       if (lifecycleAddBase===null) { toast("Refresh or review the pending board edit first."); return; }
@@ -3141,7 +3393,7 @@
       });
       return;
     }
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return;
     addItem(addKind, name, $("addGroup").value);
     toast((addKind === "app" ? "App" : addKind === "office" ? "Office task" : "Topic") + " added \u2014 it\u2019s active this week.");
     $("addName").value = ""; $("addGroup").value = ""; $("addName").focus();
@@ -3624,18 +3876,21 @@
      ============================================================ */
   function cloudConfigured() { return ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || !(typeof previewSync !== "undefined" && previewSync && previewSync.lifecycleEnabled)) && !!(cloud && cloud.url && cloud.key && cloud.board); }
   function signedIn() { return !!(session && session.user); }
-  function syncReady() { return !(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) && !!(sb && cloudConfigured() && signedIn()); }
+  function syncReady() { return (!(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || legacyNetworkReady()) && !!(sb && cloudConfigured() && signedIn()); }
   function looksSecret(k) { return /^sb_secret_/i.test(k) || /service_role/i.test(k); }
   function saveCloud() {}    // connection is baked into config.js — nothing to persist
   /* v104 (R2): the outbox survives reloads. Stored per user + board BEFORE sending; an entry is removed only after the server
      confirms it. Whole-document blobs (inventory, Timeline, Inbox) are NOT stored — replaying a stale copy days later could
      overwrite newer edits from another device. The __board row IS stored: it carries the keys it changed (dk) and is merged per key. */
   var OB_ERR = null, OB_SKIP = { inv: 1 };
-  function obUid() { if (session && session.user) return session.user.id; try { return localStorage.getItem("wf2_last_uid"); } catch (e) { return null; } }
+  function obUid() {
+    if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&legacyBoardRoute())return legacyRoute.ctx.owner;
+    if (session && session.user) return session.user.id; try { return localStorage.getItem("wf2_last_uid"); } catch (e) { return null; }
+  }
   function obKey() { var u = obUid(); return u && cloud && cloud.board ? "wf_outbox:" + u + ":" + cloud.board : null; }
   function obKeep(q) { return !OB_SKIP[q] && q !== "entry:" + TL_ITEM && q !== "entry:" + IB_ITEM; }
   function saveOutbox() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return false;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return false;
     var k = obKey(); if (!k) return false;
     var keep = {}; Object.keys(outbox).forEach(function (q) { if (obKeep(q)) keep[q] = outbox[q]; });
     try {
@@ -3649,7 +3904,7 @@
     catch (e) { OB_ERR = "this device couldn’t store unsent changes (" + ((e && e.name) || "storage") + ")"; return false; }
   }
   function loadOutbox() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return;
     var k = obKey(); if (!k) return;
     try {
       var raw = localStorage.getItem(k), s = JSON.parse(raw===null ? "{}" : raw), n = 0;
@@ -3681,7 +3936,7 @@
     return n + Object.keys(HELD.dk || {}).length;
   }
   function saveHeld() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return;
     var k = heldKey(); if (!k) return;
     try { if (heldCount()) localStorage.setItem(k, JSON.stringify(HELD)); else localStorage.removeItem(k); }
     catch (e) { OB_ERR = "this device couldn’t store unsent changes (" + ((e && e.name) || "storage") + ")"; }
@@ -3715,7 +3970,7 @@
   function saveCache() { clearTimeout(cacheT); cacheT = setTimeout(saveCacheNow, 800); }   // debounced: flushOutbox runs per keystroke
   function saveCacheNow() {
     clearTimeout(cacheT); cacheT = null;
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return;
     var k = cacheKey(); if (!k || !boardPulled || !invPulled) return;
     try { localStorage.setItem(k, JSON.stringify(cacheOut())); } catch (e) { console.warn("[wf] v105: couldn’t store this device’s copy of the board (" + ((e && e.name) || "storage") + ")"); }
   }
@@ -3867,7 +4122,14 @@
       } } catch (e) {}
     }
   }
-  function syncNow() { if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return mountRevisionBoard(); return freshAuth().then(function () { if (!syncReady()) return; flushOutbox(); cloudPullInventory(false); cloudPullEntries(); cloudPullGroups(); }); }
+  function legacySyncNow() {
+    var origin=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED?legacyRoute:null;
+    return freshAuth().then(function () {
+      if (!syncReady() || origin&&origin!==legacyRoute) return;
+      return Promise.all([flushOutbox(),cloudPullInventory(false),cloudPullEntries(),cloudPullGroups()]);
+    });
+  }
+  function syncNow() { if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return mountRevisionBoard(); return legacySyncNow(); }
 
   function startBroadcast() {
     var scope=currentReminderAccount();
@@ -3914,7 +4176,14 @@
         else if(uidNow&&uidNow!==closing.owner || closing.confirmed&&event==="SIGNED_IN"&&uidNow)reminderLogoutFence=null;
         else if(closing.confirmed&&uidNow)return;
       }
+      if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED&&legacyRoute&&legacyBoardRoute()&&
+         (!sess||!sess.user||sess.user.id!==legacyRoute.ctx.owner))retainLegacyScope();
+      if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true){
+        if(event==="SIGNED_OUT")scopeSignedOut=true;
+        else if(uidNow)scopeSignedOut=false;
+      }
       session = sess || null;
+      if(typeof tpCloseIfStale==='function')tpCloseIfStale();
       if(reminderAccount&&!reminderAccountCurrent(reminderAccount))stopReminderAccount();
       if (event === "SIGNED_OUT" || (uidNow && lastUid && uidNow !== lastUid)) { resetBoardState(); ENTER = true; renderAll(); }   // v100
       if (uidNow) { lastUid = uidNow; try { localStorage.setItem("wf2_last_uid", uidNow); } catch (e) {} }
@@ -3930,7 +4199,8 @@
     return sb;
   }
   function dropClient() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)retireRevisionMount();
+    if(typeof tpClose==='function')tpClose();
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();legacyView=false;paintScopeHold(false);}
     stopReminderAccount();reminderLogoutFence=null;++reminderAuthRevision;
     akReset();
     var sub=authSub;authSub=null;sb=null;window.__wfSb=null;session=null;
@@ -3938,7 +4208,7 @@
     window.dispatchEvent(new Event("wf-client-change"));
   }
 
-  function queue(qkey, op) { if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return; outbox[qkey] = op; saveOutbox(); flushOutbox(); updateCloudStatus(); }
+  function queue(qkey, op) { if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return; outbox[qkey] = op; saveOutbox(); flushOutbox(); updateCloudStatus(); }
   /* ---- v102 guards: never let one save empty a list the cloud still has. SNAP = last copy seen in the cloud. ---- */
   var SNAP = { meta: null, inv: null, tl: null, ib: null, t: null };
   var GUARD_KEYS = { wish: "Wishlist", places: "Places", routines: "Routines", links: "Dev links" };   // v103: Vault / Chats are per-record rows — guarded in recSync (no batch deletes), so deleting the last record is allowed
@@ -4015,7 +4285,7 @@
     return out;
   }
   function cloudPushEntry(key, payload, previous, automatic) {
-    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || !cloudConfigured()) return;
+    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) || !cloudConfigured()) return;
     var taskIssue = taskWriteIssue(key, payload);
     if (taskIssue) { OB_ERR = taskIssue; return; }
     if (key === TL_ITEM || key === IB_ITEM) {   // v102: Timeline / Inbox — held until pulled, and never emptied by one save
@@ -4035,7 +4305,7 @@
     queue("entry:" + key, op);
   }
   function cloudDeleteEntry(key, previous) {
-    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || !cloudConfigured()) return;
+    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) || !cloudConfigured()) return;
     if (taskWriteIssue(key)) { OB_ERR = taskWriteIssue(key); return; }
     var op = { method: "delete", table: "weekly_focus_entries", match: { board_id: cloud.board, item_key: key } };
     if (rmItemKey(key)) taskQueueIntent(op,key,previous,false);
@@ -4047,7 +4317,7 @@
   var boardPulled = false, boardDirty = false;   // v105: board keys edited before the first pull live in HELD.dk (persisted), re-applied on top of the pull
   function cloudPushBoard(force) {
     // This legacy writer is also exercised independently by the cross-app tests.
-    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || typeof previewSync !== "undefined" && previewSync && previewSync.lifecycleEnabled)return;
+    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) || typeof previewSync !== "undefined" && previewSync && previewSync.lifecycleEnabled)return;
     if (!boardPulled) {
       boardDirty = true; var cm = CONF.meta || {};
       Object.keys(meta).forEach(function (k) { if (k !== "cvault" && k !== "cchats" && k !== "vord" && k !== "cord" && JSON.stringify(meta[k]) !== JSON.stringify(cm[k])) heldSet("dk", meta[k], cm[k], k); });
@@ -4143,7 +4413,7 @@
     if (migrate) { recMigrating = true; console.info("[wf] v103: moving Vault / Chats records off the board row into their own rows"); }
   }
   function cloudPushInv() {
-    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) || !cloudConfigured()) return;
+    if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) || !cloudConfigured()) return;
     if (!invPulled) { heldSet("inv", { apps: state.apps, study: state.study, office: state.office || [] }, CONF.inv); updateCloudStatus(); return; }   // v105: kept on this device, merged three-way on top of the first pull (was: lost + "please redo")
     if (STALE) { heldSet("inv", { apps: state.apps, study: state.study, office: state.office || [] }, CONF.inv); staleToast("Older build \u2014 the app list stays on this device until you update."); return; }
     if (SNAP.inv && !gAllow() && ((SNAP.inv.apps > 0 && !state.apps.length) || (SNAP.inv.study > 0 && !state.study.length))) { gBlocked("your app / study list"); cloudPullInventory(true); return; }
@@ -4154,13 +4424,22 @@
 
   async function flushOutbox() {
     if (!syncReady() || flushing) return;
+    var scoped=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true,permit=scoped?rmScope():null;
+    function active(){return !scoped||rmCurrent(permit);}
+    function pin(query){return scoped?rmQuery(permit,query):query;}
     try { taskRestoreConfirmed(); }
     catch (e) { OB_ERR = "Task confirmation recovery could not be read; queue retained."; updateCloudStatus(); return; }
     flushing = true;
     var uidv = session.user.id, keys = Object.keys(outbox), scope = boardScope;
     for (var i = 0; i < keys.length; i++) {
-      if (scope !== boardScope) return;
+      if (scope !== boardScope || !active()) return;
       var op = outbox[keys[i]];
+      if(scoped&&op){
+        var address=op.row||op.match;
+        if(!address||address.board_id!==permit.board||(address.user_id!=null&&address.user_id!==permit.owner)){
+          OB_ERR="Queued operation does not match the verified legacy board; retained.";continue;
+        }
+      }
       if (!op || (keys[i] === "entry:" + BOARD_ITEM && (!boardPulled || weekLegacyBlocked)) || (keys[i] === "inv" && !invPulled)) continue;   // v104 (R1): a whole-document write never goes up before its first pull
       if (STALE) continue;   // hold every queued write until this client updates
       if ((op.table === "weekly_focus_groups" || op.table === "weekly_focus_group_apps") &&
@@ -4185,7 +4464,7 @@
           if (!taskValidPair(taskQueuePair(outbox,taskKey),taskKey)) throw new Error("Task queue scope or format mismatch; kept unsent.");
           if (!saveOutbox()) throw new Error(OB_ERR || "Task queue could not be stored; kept unsent.");
           var confirmed = await taskLocalWrite(op,keys[i]);
-          if (scope !== boardScope) return;
+          if (scope !== boardScope || !active()) return;
           taskLocalConfirmed(taskKey,op,confirmed,keys[i]);
           r = {error:null};
         } else if (keys[i] === "entry:" + BOARD_ITEM) {
@@ -4201,19 +4480,19 @@
           rmAssertScope(ctx);
           if (r.error) throw r.error;
           boardConfirmWrite(op,submitted); // durable before any dequeue
-        } else if (op.method === "delete") r = await sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match));
-        else r = await sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), {
+        } else if (op.method === "delete") r = await pin(sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match)));
+        else r = await pin(sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), {
           onConflict: op.onConflict, ignoreDuplicates: op.method === "week-insert"
-        });
-        if (scope !== boardScope) return;
+        }));
+        if (scope !== boardScope || !active()) return;
         if (r.error) throw r.error;
         if (op.method === "week-insert") {
           // Insert-only: even a lost response followed by replay cannot replace
           // the first capture. Confirm the stored content before dequeuing.
-          var confirmation = await sb.from(op.table).select("payload").match({
+          var confirmation = await pin(sb.from(op.table).select("payload").match({
             user_id:uidv,board_id:op.row.board_id,item_key:op.row.item_key
-          }).maybeSingle();
-          if (scope !== boardScope) return;
+          }).maybeSingle());
+          if (scope !== boardScope || !active()) return;
           if (confirmation.error) throw confirmation.error;
           var stored = confirmation.data && confirmation.data.payload;
           if (!isWeekReview(op.row.item_key,stored) || weekReviewSignature(stored) !== weekReviewSignature(op.row.payload)) {
@@ -4231,7 +4510,7 @@
         else if (keys[i] === "entry:" + TL_ITEM || keys[i] === "entry:" + IB_ITEM) { var hs2 = keys[i] === "entry:" + TL_ITEM ? "tl" : "ib"; CONF[hs2] = deep(op.row.payload); if (!outbox[keys[i]]) heldClear(hs2); }
         if (!saveOutbox()) throw new Error(OB_ERR || "Local queue update could not be stored.");
         OB_ERR = null;
-      } catch (e) { if (scope !== boardScope) return; if (navigator.onLine) { OB_ERR = String((e && (e.message || e.code)) || "upload failed"); console.warn("[wf] upload failed (" + keys[i] + "): " + OB_ERR); } continue; }
+      } catch (e) { if (scope !== boardScope || !active()) return; if (navigator.onLine) { OB_ERR = String((e && (e.message || e.code)) || "upload failed"); console.warn("[wf] upload failed (" + keys[i] + "): " + OB_ERR); } continue; }
       finally {
         if (flight && boardWriteFlight===flight) {
           boardWriteFlight=null;
@@ -4264,10 +4543,11 @@
   async function cloudPullGroups() {
     if (!syncReady() || !FG_SCOPE || FG_SCOPE !== fgScopeKey()) return;
     var scope = boardScope, board = cloud.board, owner = fgOwner(), key = FG_SCOPE, client = sb;
+    var scoped=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true,permit=scoped?rmScope():null;
     var read = ++FG_READ, mutation = FG_MUTATION;
     function current() {
       return scope === boardScope && client === sb && signedIn() && key === FG_SCOPE && key === fgScopeKey() &&
-        read === FG_READ && mutation === FG_MUTATION;
+        read === FG_READ && mutation === FG_MUTATION && (!scoped||rmCurrent(permit));
     }
     // R2E: both tables have scoped primary keys. Use all remaining key
     // columns for deterministic ordering; an exact count avoids mistaking a
@@ -4277,7 +4557,8 @@
       while (current()) {
         var q = client.from(table).select(columns, { count: "exact" }).eq("user_id", owner).eq("board_id", board);
         keys.forEach(function (k) { q = q.order(k, { ascending: true }); });
-        var page = await q.range(rows.length, rows.length + PAGE - 1);
+        q=q.range(rows.length, rows.length + PAGE - 1);
+        var page = await (scoped?rmQuery(permit,q):q);
         if (!current()) return null;
         if (!page || page.error) throw (page && page.error) || new Error("Missing Focus group page");
         if (!Array.isArray(page.data) || !Number.isSafeInteger(page.count) || page.count < 0)
@@ -4505,9 +4786,12 @@
   async function cloudPullInventory(force) {
     if (!syncReady()) return false;
     var scope = boardScope, board = cloud.board;
+    var scoped=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true,permit=scoped?rmScope():null;
     try {
-      var r = await sb.from("weekly_focus_inventory").select("apps,study,office,updated_at").eq("board_id", board).limit(1);
-      if (scope !== boardScope) return false;
+      var query=sb.from("weekly_focus_inventory").select("apps,study,office,updated_at").eq("board_id", board);
+      if(scoped)query=rmQuery(permit,query.eq("user_id",permit.owner));
+      var r = await query.limit(1);
+      if (scope !== boardScope||scoped&&!rmCurrent(permit)) return false;
       if (r.error) throw r.error;
       if (!(r.data || []).length && boardKnown("inv")) { emptyWarn("app list"); return false; }
       if ((r.data || []).length && (((r.data[0].apps || []).length) || ((r.data[0].study || []).length))) SEEN.inv = true;   // v106   // v106: never merge unsent edits against an untrusted empty list
@@ -4534,7 +4818,9 @@
     } catch (e) { return false; }
   }
   function initialSync() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return mountRevisionBoard();
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true&&!legacyBoardRoute())return mountRevisionBoard();
+    var origin=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED?legacyRoute:null;
+    function stillHere(){return !origin||origin===legacyRoute&&legacyBoardRoute();}
     synced0 = true;
     loadOutbox();   // v104: unsent changes from before a reload go up after the first pull
     if (!localLoaded) {   // v105: show this device's copy right away (offline too); the pull below replaces it
@@ -4544,7 +4830,7 @@
     // CLOUD-FIRST: a fresh device adopts the cloud copy; a device with local
     // data keeps it and seeds the cloud only if the board is empty.
     var fresh = !state.apps.length && !state.study.length && !state.office.length;
-    return freshAuth().then(function () { return cloudPullInventory(fresh); }).then(cloudPullEntries).then(cloudPullGroups).then(flushOutbox);   // v106: fresh token before the first read
+    return freshAuth().then(function () { if(stillHere())return cloudPullInventory(fresh); }).then(function(){if(stillHere())return cloudPullEntries();}).then(function(){if(stillHere())return cloudPullGroups();}).then(function(){if(stillHere())return flushOutbox();});   // v106: fresh token before the first read
   }
   /* ---- Akatsuki R010 · v86: requests live on the Wishlist (Routines tab) ----------------------
      IN  (Cost -> WF): request.created/changed land as wish items, id 'cost_' + request id, shop = preferred_shop
@@ -4961,7 +5247,7 @@
     WISH_SEL=null; P_SELECT=null; P_DRAG=null; P_MOVE=null; WS_MOVE=null; WS_DET=null;
   }
   function akStart() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())return;
     var origin=rmScope();
     if (akStop || typeof window.Akatsuki !== "function" || !origin) return;
     var capture=function () { return rmCurrent(origin) ? rmScope() : null; };
@@ -5280,12 +5566,15 @@
   }
 
   function rmScope() {
-    return signedIn() && sb && session.access_token && cloud && cloud.board ?
-      {generation:boardScope,owner:session.user.id,board:cloud.board,client:sb,token:session.access_token} : null;
+    var scoped=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true;
+    return (!scoped||legacyNetworkReady()) && signedIn() && sb && session.access_token && cloud && cloud.board ?
+      {generation:boardScope,owner:session.user.id,board:cloud.board,client:sb,token:session.access_token,...(scoped?{permit:legacyRoute}: {})} : null;
   }
   function rmCurrent(ctx) {
     return !!(ctx && signedIn() && ctx.generation === boardScope && ctx.owner === session.user.id &&
-      ctx.board === cloud.board && ctx.client === sb);
+      ctx.board === cloud.board && ctx.client === sb&&
+      (!(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true)||
+       legacyNetworkReady()&&ctx.permit===legacyRoute&&ctx.token===session.access_token));
   }
   function rmAssertScope(ctx) {
     if (!rmCurrent(ctx)) throw new Error("Account or board changed");
@@ -5884,18 +6173,21 @@
       return rmDefer("Roadmap confirmation pending");
     }
   }
-  function pendingCount() { return (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true) ? (typeof revisionMount!=="undefined"&&revisionMount ? revisionMount.view.pendingCount() : 0) : Object.keys(outbox).length + heldPending(); }   // v105: held whole-document edits count too
+  function pendingCount() { return (typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute() && !legacyView) ? (typeof revisionMount!=="undefined"&&revisionMount ? revisionMount.view.pendingCount() : 0) : Object.keys(outbox).length + heldPending(); }   // v105: held whole-document edits count too
   function updateCloudStatus() {
     var el = $("cloudPill"); if (!el) return;
     var banner = $("signinBanner");
     if (banner) banner.style.display = (cloudConfigured() && !signedIn() && !offlineKnown()) ? "" : "none";
-    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&signedIn()){el.className="cloud-pill warn";el.textContent="Revision board";el.title="See the revision board status and review controls.";return;}
+    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())&&signedIn()){el.className="cloud-pill warn";el.textContent="Revision board";el.title="See the revision board status and review controls.";return;}
     if (!cloudConfigured()) { el.className = "cloud-pill off"; el.textContent = "\u2601 Cloud off"; return; }
     if (!signedIn()) {
       if (offlineKnown()) { var n0 = pendingCount(); el.className = "cloud-pill warn"; el.textContent = "\u2601 Offline" + (n0 ? " \u00b7 " + n0 : ""); el.title = "Offline \u2014 showing this device\u2019s copy. Sync resumes when you\u2019re back online."; return; }   // v105
       el.className = "cloud-pill auth"; el.textContent = "\u2601 Sign in"; return;
     }
     var n = pendingCount();
+    if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&legacyBoardRoute()&&navigator.onLine&&!legacyNetworkReady()){
+      el.className="cloud-pill warn";el.textContent="Verify board access";el.title="Local drafts retained; synchronization requires fresh board verification.";return;
+    }
     if (!navigator.onLine) { el.className = "cloud-pill warn"; el.textContent = "\u2601 Offline" + (n ? " \u00b7 " + n : ""); }
     else if (n && OB_ERR) { el.className = "cloud-pill warn"; el.textContent = "\u26a0 " + n + " not synced"; }   // v104
     else if (n) { el.className = "cloud-pill warn"; el.textContent = "\u2601 Syncing " + n + "\u2026"; }
@@ -5916,7 +6208,10 @@
     window.addEventListener("online", function () { checkBuild(false); });
     setInterval(function () { if (document.visibilityState === "visible" && navigator.onLine && syncReady()) syncNow(); }, 15000);
     window.addEventListener("online", function () { if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&signedIn())mountRevisionBoard();else if (syncReady()) syncNow(); else if (sb && storedUid()) { try { sb.auth.getSession(); } catch (e) {} } updateCloudStatus(); });   // v105: getSession() refreshes an expired token → TOKEN_REFRESHED → first sync
-    window.addEventListener("offline", updateCloudStatus);
+    window.addEventListener("offline", function(){
+      if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED&&legacyRoute){legacyRoute.online=false;flushing=false;boardWriteFlight=null;taskFencePulls();stopReminderAccount();akReset();}
+      updateCloudStatus();
+    });
     window.addEventListener("beforeunload", function (e) {   // v104: changes are kept on this device, but say so if they haven't reached the cloud
       if (!cloudConfigured() || !pendingCount()) return;
       flushOutbox(); e.preventDefault(); e.returnValue = "Changes not synced yet"; return e.returnValue;
@@ -5926,7 +6221,7 @@
   function cloudSetStatus(html, warn) { var el = $("cloudStatus"); if (!el) return; el.innerHTML = html; el.className = "dstatus" + (warn ? " warn" : ""); }
   function cloudSummary() {
     if (!cloudConfigured()) return "Cloud is off. Enter your project details above, then <b>Save connection</b>.";
-    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&signedIn())return "Revision-aware board. Use the board review controls; legacy writes are held.";
+    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute())&&signedIn())return "Revision-aware board. Use the board review controls; legacy writes are held.";
     if (!signedIn()) return "Connected to board <b>" + esc(cloud.board) + "</b> \u2014 not signed in on this device yet. Enter your email below, then type the <b>6-digit code</b> from the email.";
     var n = pendingCount();
     var empty = !state.apps.length && !state.study.length && !(state.office || []).length && !Object.keys(entries).length;
@@ -5968,15 +6263,16 @@
     if(client!==sb||generation!==boardScope||owner!==(session&&session.user?session.user.id:null)||
       reminderLogoutFence&&reminderLogoutFence.pending)return;
     var n=pendingCount();
-    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&n&&!confirm("Sign out? Pending revision edits and original legacy evidence stay on this device."))return;
+    if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED&&legacyBoardRoute()&&!retainLegacyScope()){cloudSetStatus("Could not retain pending work; sign-out held.",true);return;}
+    if((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&n&&!confirm("Sign out? Pending edits and original evidence stay on this device."))return;
     if(!(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)&&n&&!confirm(n+(n>1?" changes haven\u2019t":" change hasn\u2019t")+" reached the cloud yet"+(navigator.onLine?"":" (you\u2019re offline)")+".\n\nSigning out now discards "+(n>1?"them":"it")+" on this device. Sign out anyway?")){
       cloudSetStatus("Still signed in. "+n+" change"+(n>1?"s":"")+" waiting to upload \u2014 "+(navigator.onLine?"retrying now.":"they go up when you\u2019re back online."),true);
       flushOutbox();return;
     }
     var gone=(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)?[]:[obKey(),heldKey(),cacheKey(),fgScopeKey(),weekRowsKey(),weekDraftSelectionKey(),taskConfirmedKey(),boardConfirmedKey()];
     var closing={client:client,owner:owner,pending:true,confirmed:false,revision:++reminderAuthRevision,signedOutRevision:null};
-    reminderLogoutFence=closing;stopReminderAccount();
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)retireRevisionMount();
+    reminderLogoutFence=closing;stopReminderAccount();if(typeof tpClose==='function')tpClose();
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();paintScopeHold(true);}
     try {
       if(client){var result=await client.auth.signOut();if(result&&result.error)throw result.error;}
     }catch(e){
@@ -6277,8 +6573,8 @@
      boards AND on sign-out / account change — otherwise the old account's data (incl. meta.cvault)
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)retireRevisionMount();
-    boardScope++;closeReminderEditor();flushing = false; boardWriteFlight=null;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();legacyView=false;paintScopeHold(false);}
+    boardScope++;closeReminderEditor();if(typeof tpClose==='function')tpClose();resetReminderStatuses();flushing = false; boardWriteFlight=null;
     fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false; if (typeof weekResetSync === "function") weekResetSync();
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();
@@ -6289,6 +6585,7 @@
   function switchBoard(name) {
     if(lifecyclePreview()&&!(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)){closeBoardMenu();toast("This isolated preview is pinned to its reserved board.");return;}
     name = (name || "").trim(); if (!name || name === cloud.board) { closeBoardMenu(); return; }
+    if(typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&legacyBoardRoute()&&!retainLegacyScope()){toast("Could not retain this board's pending edits. Board switch held.");return;}
     cloud.board = name;
     try { localStorage.setItem("wf2_active_board", name); } catch (e) {}
     resetBoardState();
@@ -6298,6 +6595,66 @@
     else if (offlineKnown()) offlineLocalOpen(); // reopen only this owner/board's saved copy
   }
 
+  // Candidate ordinary lifecycle is intentionally separate from the
+  // deployed legacy create/delete behavior and revision-aware lifecycle.
+  var ordinaryLifecycleFlight=null;
+  async function ordinaryBoardAction(kind,name) {
+    var ctx=revisionContext();
+    if(!ctx||!ctx.current()||!legacyNetworkReady()||
+       ordinaryLifecycleFlight&&ordinaryLifecycleFlight.ctx.current()){
+      toast("Verify an ordinary board online first.");return;
+    }
+    if(name===(window.WF_CONFIG&&WF_CONFIG.board)||kind==="retire"&&name!==ctx.board){
+      toast("This board cannot be changed here.");return;
+    }
+    if(kind==="retire"){
+      if(!boardPulled||!invPulled||flushing||boardWriteFlight||pendingCount()||!retainLegacyScope()){
+        toast("Board retirement held. Sync and retain pending work first.");return;
+      }
+      if(!confirm("Remove empty board "+name+" from the board list? Only a new, unused board can be retired. Its identity and records stay protected."))return;
+      if(!ctx.current()||!legacyNetworkReady()||pendingCount()||flushing||boardWriteFlight)return;
+      // Stop the local writer before sending the retirement request.
+      suspendLegacyRoute();paintScopeHold(true);
+    }
+    closeBoardMenu();
+    var flight={ctx:ctx,kind:kind};ordinaryLifecycleFlight=flight;
+    var status="unconfirmed";
+    try {
+      var module=await import("./wf-revision-mount.mjs");
+      if(!ctx.current()||!navigator.onLine)return;
+      status=await module.changeOrdinaryBoard(Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)}),
+        {board:name,kind:kind,operation:crypto.randomUUID()});
+      if(!ctx.current())return;
+      if(kind==="create"&&(status==="created"||status==="replayed")){
+        toast("New board confirmed.");switchBoard(name);return;
+      }
+      if(kind==="retire"&&(status==="retired"||status==="replayed")){
+        var names=(await listBoards()).filter(function(b){return b!==name;});
+        if(!ctx.current())return;
+        toast("Empty board retired. Saved evidence retained.");
+        if(names.length){
+          var preferred=window.WF_CONFIG&&WF_CONFIG.board;
+          switchBoard(names.includes(preferred)?preferred:names[0]);return;
+        }
+        // No automatic creation of a replacement board.
+        var host=revisionHost();host.textContent="Board retired. Select another board when available.";
+        updateCloudStatus();return;
+      }
+      toast(status==="local-held"?"Board change held: local recovery evidence retained.":
+        status==="held"?"Board change held: existing, protected or nonempty scope.":
+        status==="exists"?"That board name already exists.":
+        "Board change not confirmed. Refresh the board list before trying again.");
+    }catch(e){if(ctx.current())toast("Board change not confirmed; retained work unchanged.");}
+    finally{
+      if(ordinaryLifecycleFlight===flight)ordinaryLifecycleFlight=null;
+      if(kind==="retire"&&ctx.current()&&status!=="retired"&&status!=="replayed"){
+        // A refusal or lost response must not resume the old permit.
+        // Fresh read_scope will either re-admit the ordinary board or hold it.
+        mountRevisionBoard();
+      }
+    }
+  }
+
   function createBoard() {
     if(lifecyclePreview()){
       closeBoardMenu();
@@ -6305,7 +6662,12 @@
       else toast("The reserved board cannot be created again.");
       return;
     }
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){toast("Only a verified reserved board can be created.");return;}
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){
+      if(!legacyNetworkReady()){toast("Verify an ordinary board online first.");return;}
+      var candidate=(prompt("New ordinary board name:")||"").trim();
+      if(candidate)ordinaryBoardAction("create",candidate);
+      return;
+    }
     var name = (prompt("New board name (e.g. Job hunt, App dev, Study):") || "").trim();
     if (!name) return;
     switchBoard(name);
@@ -6322,7 +6684,9 @@
       }
       return;
     }
-    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)return;
+    if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){
+      return ordinaryBoardAction("retire",name);
+    }
     if (!confirm("Delete board \u201c" + name + "\u201d and everything in it? This can\u2019t be undone.")) return;
     if (syncReady()) {
       try { await sb.from("weekly_focus_inventory").delete().match({ user_id: session.user.id, board_id: name }); } catch (e) {}
@@ -6336,7 +6700,19 @@
   async function listBoards() {
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){
       var ctx=revisionContext();if(!ctx||!navigator.onLine)return [cloud.board];
-      try{var module=await import("./wf-revision-mount.mjs");return await module.listRevisionBoards(Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)}));}catch(e){return [cloud.board];}
+      try{
+        var module=await import("./wf-revision-mount.mjs");
+        var names=await module.listRevisionBoards(Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)}));
+        if(!ctx.current())return [];
+        // The server filters logically retired ordinary boards. Never fall
+        // back to the raw inventory listing if the new endpoint is missing.
+        try {
+          var ordinary=await module.listInventoryBoards(Object.assign({},ctx,{client:module.hostedRevisionClient(ctx.client)}));
+          if(!ctx.current())return [];
+          names=names.concat(ordinary);
+        } catch(e){if(!ctx.current())return [];}
+        return Array.from(new Set(names)).sort();
+      }catch(e){return ctx.current()?[ctx.board]:[];}
     }
     if(lifecyclePreview())return [previewSync.board];
     var set = {}; set[cloud.board] = 1;
@@ -6357,12 +6733,12 @@
     boards.forEach(function (b) {
       var row = document.createElement("div"); row.className = "bm-item" + (b === cloud.board ? " on" : "");
       row.innerHTML = '<button class="bm-pick" data-board="' + esc(b) + '">' + (b === cloud.board ? "\u2713 " : "") + esc(b) + '</button>' +
-        '<button class="bm-del" data-delboard="' + esc(b) + '" title="Delete board">' + IC.trash + '</button>';
+        '<button class="bm-del" data-delboard="' + esc(b) + '" title="Delete board"' + (typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&(b!==cloud.board||(!lifecyclePreview()&&!legacyNetworkReady()))?" disabled":"") + '>' + IC.trash + '</button>';
       m.appendChild(row);
     });
     var add = document.createElement("button"); add.className = "bm-new"; add.id = "bmNew"; add.textContent = "+ New board";
     if(lifecyclePreview())add.disabled=!previewSync.canCreateBoard();
-    else if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)add.disabled=true;
+    else if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true)add.disabled=!legacyNetworkReady();
     m.appendChild(add);
   }
 
@@ -7226,15 +7602,19 @@
     var seen = {}, secs = [{ k: "app", label: "Apps", fs: [] }, { k: "study", label: "Study", fs: [] }, { k: "office", label: "Office", fs: [] }];
     secs.forEach(function (s) { (arrFor(s.k) || []).forEach(function (it) { var g = (it.group || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; s.fs.push(g); } }); });
     var extra = [];
-    chatCustomFolds().concat(chatsArr().map(function (c) { return c.fold || ""; })).forEach(function (g) { g = (g || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; extra.push(g); } });
+    sharedRecordFolds().forEach(function (g) { g = (g || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; extra.push(g); } });
     if (extra.length) secs.push({ k: "other", label: "My folders", fs: extra });
     return secs;
   }
   function chatCustomFolds() { if (!Array.isArray(meta.cfolders)) meta.cfolders = []; return meta.cfolders; }
+  function sharedRecordFolds() {
+    return chatCustomFolds().concat(chatsArr().map(function(c){return c.fold || "";}),
+      vaultArr().map(function(v){return vfoldOf(v);}));
+  }
   function chatFolderList() {
     var seen = {}, out = [];
     [state.apps, state.study, state.office || []].forEach(function (arr) { (arr || []).forEach(function (it) { var g = (it.group || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; out.push(g); } }); });
-    chatCustomFolds().concat(chatsArr().map(function (c) { return c.fold || ""; })).forEach(function (g) { g = (g || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; out.push(g); } });
+    sharedRecordFolds().forEach(function (g) { g = (g || "").trim(); if (g && !seen[g.toLowerCase()]) { seen[g.toLowerCase()] = 1; out.push(g); } });
     out.sort(function (a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()); });
     return out;
   }
@@ -7784,31 +8164,6 @@
   /* ---- v126: Import from Tapal (via Akatsuki). Tapal owns the addresses; the Vault keeps a copy tagged
      src {app:"tapal", kind, id, at}. Reading goes through Akatsuki's shared view, never Tapal's own tables.
      Re-running updates a copy only if it was not edited in WF since the last import. ---- */
-  var ADDR_VIEW = "akatsuki_addresses";
-  function jpAddrRow(a) {   // Tapal stores no country for addresses: JP if said so, if the pin looks like NNN-NNNN, or the state is a 都道府県
-    var pin = vNorm(null, String(a.pin || "")).trim();
-    var c = String(a.country || "").trim().toUpperCase();
-    if (c === "IN" || c === "INDIA" || c === "BHARAT") return false;
-    return c === "JP" || c === "JAPAN" || c === "\u65e5\u672c" || /^\u3012?\s*\d{3}-?\d{4}$/.test(pin) || /[\u90fd\u9053\u5e9c\u770c]$/.test(String(a.state || "").trim());   // a 7-digit postal code is Japanese (Indian PINs have 6)
-  }
-  function tapalToVault(a) {
-    function n(v) { return vNorm(null, v == null ? "" : String(v)).trim(); }
-    var f, t = n(a.label) || n(a.name) || "Tapal address";
-    if (jpAddrRow(a)) {
-      var nm = n(a.name).split(/\s+/).filter(Boolean), pc = n(a.pin).replace(/^\u3012\s*/, "").replace(/\s+/g, "");
-      if (/^\d{7}$/.test(pc)) pc = pc.slice(0, 3) + "-" + pc.slice(3);
-      f = { ctry: "JP", t: t, first: nm.length > 1 ? nm.slice(0, -1).join(" ") : "", last: nm.length > 1 ? nm[nm.length - 1] : n(a.name),   // can't split safely → all of it in 姓
-        postal_code: pc, prefecture: /[\u90fd\u9053\u5e9c\u770c]$/.test(n(a.state)) ? n(a.state) : "", city: [n(a.city), n(a.district)].filter(Boolean).join(""), ph: n(a.phone), note: n(a.notes) };
-      var pe = jpPeel(a.line), sp = jpSplitLine(pe.rest);   // v128: a line that starts with 都道府県 / 市区町村 fills those fields when Tapal's own are empty
-      if (pe.pref && !f.prefecture) f.prefecture = pe.pref;
-      if (pe.city && (!f.city || /^[\x00-\x7f]+$/.test(f.city) || f.city === pe.city)) f.city = pe.city;   // a romaji city ("Saitama") gives way to the Japanese one
-      f.street = sp.street; f.building = sp.building;
-    } else {
-      f = { ctry: "IN", t: t, name: n(a.name), house: n(a.line), city: n(a.city), district: n(a.district), state: n(a.state), pin: n(a.pin), ph: n(a.phone), note: n(a.notes) };
-    }
-    Object.keys(f).forEach(function (k) { if (f[k] === "") delete f[k]; });
-    return f;
-  }
   /* v127: a Japanese one-line address → 番地 and 建物名. Comma parts: the one with 丁目/番/1-1-22 is the street,
      the rest is the building. One part: the street runs up to the last word that looks like a street number. */
   /* v128: "埼玉県さいたま市南区文蔵2丁目11番15号 …" → prefecture 埼玉県, city さいたま市南区, rest 文蔵2丁目11番15号 … */
@@ -7834,95 +8189,154 @@
     if (last < 0) return /(\u53f7\u5ba4|\u5ba4$|\d+\u53f7$)/.test(L) ? { street: "", building: L } : { street: L, building: "" };   // only a building + room
     return { street: w.slice(0, last + 1).join(" "), building: w.slice(last + 1).join(" ") };
   }
-  /* ---- v127: Import from Tapal opens a review first. Nothing reaches the Vault until Save. ---- */
-  var TP = null;   // { rows: [{ a, kind, id, at, ex, status, on, ctry, f }] }
-  function tpStatus(r) {
-    if (!r.ex) return r.kind === "tapal_sender" ? ["new", "Your sender address", false] : ["new", "New", true];
-    if ((r.ex.u || 0) > (r.ex.src.imp || 0) + 1000) return ["edited", "You edited this copy in WF — tick to replace it", false];
-    if (r.ex.src.base) {   // v127: compare Tapal with what Tapal looked like at the last import, not with the copy (which may hold your fixes)
-      if (r.auto === r.ex.src.base) return ["same", "Already in the Vault", false];
-      var mine = JSON.stringify(Object.assign({}, r.ex.f, { x: undefined }));
-      return mine === r.ex.src.base ? ["upd", "Changed in Tapal \u2014 will update", true] : ["edited", "Changed in Tapal \u2014 tick to replace your fixed copy", false];
-    }
-    var cur = JSON.stringify(Object.assign({}, r.f, r.ex.f.x ? { x: r.ex.f.x } : {}));
-    return cur === JSON.stringify(r.ex.f) ? ["same", "Already in the Vault", false] : ["upd", "Will update the copy", true];
+  /* Review data stays in memory and is bound to the original account,
+     board and record snapshot. The legacy writer is otherwise unchanged. */
+  var TP = null, TP_LOAD = null;
+  function tpClose() {
+    TP = null; TP_LOAD = null;
+    var modal = $("tapalModal");
+    if (modal) { modal.classList.remove("open"); modal.replaceChildren(); modal.onclick = null; modal.onchange = null; }
   }
-  function vImportTapal(btn) {
-    if (!sb || !signedIn()) { toast("Sign in first — the Vault lives in the cloud."); return; }
-    if (btn) { btn.disabled = true; btn.textContent = "Loading…"; }
-    sb.from(ADDR_VIEW).select("*").then(function (r) {
-      if (r.error) throw r.error;
-      var rows = (r.data || []).filter(function (a) { return !a.archived && !a.retired && !a.retired_at; });
-      if (!rows.length) { toast("Tapal has no addresses to import."); return; }
-      var by = {}; vaultArr().forEach(function (x) { if (x && x.src && x.src.app === "tapal") by[x.src.kind + ":" + x.src.id] = x; });
-      rows.sort(function (x, y) { return (x.source === y.source ? 0 : x.source === "tapal_sender" ? 1 : -1) || String(x.label || x.name || "").localeCompare(String(y.label || y.name || "")); });
-      TP = { rows: rows.map(function (a) {
-        var kind = a.source || "tapal_address", id = String(a.source_id || a.id || (a.key || "").split(":")[1] || "");
-        var o = { a: a, kind: kind, id: id, at: a.updated_at ? Date.parse(a.updated_at) || 0 : 0, ex: by[kind + ":" + id] || null };
-        o.f = tapalToVault(a); o.ctry = o.f.ctry; o.auto = JSON.stringify(o.f); var st = tpStatus(o); o.status = st[0]; o.note = st[1]; o.on = st[2];
-        return o;
-      }).filter(function (o) { return o.id; }) };
+  function tpCloseIfStale(){if((TP&&!TP.ctx.current())||(TP_LOAD&&!TP_LOAD.current()))tpClose();}
+  function tpReady() {
+    return navigator.onLine && syncReady() && legacyNetworkReady() && boardPulled && !STALE && !recMigrating &&
+      !Object.keys(outbox).some(function(k){return k === "entry:" + BOARD_ITEM || k.indexOf("__v:") >= 0 || k.indexOf("__c:") >= 0;}) &&
+      !Object.keys(HELD.dk || {}).some(function(k){return ['cvault','vord','cchats','cord'].includes(k);}) &&
+      ['vord','cord'].every(function(k){var list=k==='vord'?vaultArr():chatsArr();return !Array.isArray(meta[k])||meta[k].every(function(id){return list.some(function(rec){return String(rec.id)===String(id);});});});
+  }
+  function tpMatches(module, source) {
+    return module.findTapalMatches(source, vaultArr(), Object.keys(TRASH).filter(function(k){return k.indexOf("__v:") === 0;})
+      .map(function(k){return TRASH[k].r;}));
+  }
+  function tpReview(module, item) {
+    var a = item.row, source = item.source, found = tpMatches(module, source);
+    var o = {a:a, source:source, kind:source.kind, id:source.id, ctry:source.base.ctry,
+      f:Object.assign({},source.base), ex:null, fingerprint:null, on:false, blocked:false};
+    function status(k,n,on,blocked){o.status=k;o.note=n;o.on=on;o.blocked=blocked;return o;}
+    if(found.ambiguous || found.matches.length>1)return status("edited","Ambiguous source reference — held",false,true);
+    if(!found.matches.length)return status("new",source.kind==="tapal_sender"?"Your sender address":"New",source.kind!=="tapal_sender",false);
+    var match=found.matches[0];o.ex=match.record;o.fingerprint=JSON.stringify(o.ex);
+    if(match.trashed)return status("edited","Already in Trash — restore the original record first",false,true);
+    // Do not display an unknown extension or custom secret in the review.
+    o.f=Object.assign({},o.ex.f || {});o.ctry=o.f.ctry==="JP"?"JP":"IN";
+    var merged=module.mergeTapal(o.ex,source);
+    if(!merged)return status("edited","Existing format or source baseline needs manual review",false,true);
+    o.f=merged.fields;
+    if(!merged.sourceChanged)return status("same","Already in the Vault — local edits retained",false,true);
+    if(!merged.changed)return status("edited","No safe source-field update — local values retained",false,true);
+    return status("upd",merged.conflict?"Some fields changed locally — tick to update unchanged fields only":"Changed in Tapal — update unchanged fields",!merged.conflict,false);
+  }
+  async function vImportTapal(btn) {
+    var ctx=revisionContext();
+    if(!ctx || !ctx.current() || !tpReady()) { toast("Connect and finish pending Vault changes before importing from Tapal."); return; }
+    if(TP_LOAD)return;
+    tpClose();TP_LOAD=ctx;
+    if(btn){btn.disabled=true;btn.textContent="Loading…";}
+    try {
+      var module=await import("./wf-tapal-address.mjs");
+      if(TP_LOAD!==ctx||!ctx.current()||!tpReady())return;
+      var rows=await module.readTapalRows(ctx.client,ctx);
+      if(TP_LOAD!==ctx||!ctx.current()||!tpReady())return;
+      if(!rows.length){toast("Tapal has no addresses to import.");return;}
+      rows.sort(function(x,y){return (x.source.kind===y.source.kind?0:x.source.kind==="tapal_sender"?1:-1) ||
+        String(x.row.label||x.row.name||"").localeCompare(String(y.row.label||y.row.name||""));});
+      TP={ctx:ctx,module:module,rows:rows.map(function(item){return tpReview(module,item);})};
       tpOpen();
-    }).catch(function (e) {
-      var m = String((e && e.message) || e || "");
-      toast(/does not exist|could not find|PGRST205|42P01/i.test(m + " " + ((e && e.code) || "")) ? "Akatsuki hasn’t opened the shared address list yet." : "Couldn’t load Tapal’s addresses: " + m);
-    }).then(function () { if (btn && document.contains(btn)) { btn.disabled = false; btn.textContent = "Import from Tapal"; } });
+    } catch(e) {
+      if(TP_LOAD===ctx&&ctx.current())toast("Could not verify Tapal addresses. Nothing was imported.");
+    } finally {
+      if(TP_LOAD===ctx)TP_LOAD=null;
+      if(btn&&document.contains(btn)){btn.disabled=false;btn.textContent="Import from Tapal";}
+    }
   }
   function tpFields(ctry) { return (ctry === "JP" ? V_ADDR_JP : V_ADDR_IN).filter(function (fd) { return !fd.lg && fd.k !== "romaji" && fd.k !== "note"; }); }
   function tpCard(o, i) {
     var a = o.a, raw = [["Label", a.label], ["Name", a.name], ["Address line", a.line], ["City", a.city], ["District", a.district], ["State", a.state], ["PIN", a.pin], ["Phone", a.phone], ["Country", a.country]]
       .filter(function (x) { return String(x[1] || "").trim(); }).map(function (x) { return '<div><span>' + esc(x[0]) + '</span>' + esc(x[1]) + '</div>'; }).join("");
     var fields = tpFields(o.ctry).map(function (fd) {
-      return '<label class="tp-f"><span>' + esc(fd.l) + '</span><input type="text" data-tpk="' + fd.k + '" value="' + esc(o.f[fd.k] || "") + '" autocomplete="off"></label>';
+      return '<label class="tp-f"><span>' + esc(fd.l) + '</span><input type="text" data-tpk="' + fd.k + '" value="' + esc(o.blocked ? "" : (o.f[fd.k] || "")) + '" autocomplete="off"' + (o.blocked ? " disabled" : "") + '></label>';
     }).join("");
     return '<div class="tp-card' + (o.on ? " on" : "") + '" data-tpi="' + i + '">' +
-      '<div class="tp-top"><label class="tp-pick"><input type="checkbox" data-tpon="' + i + '"' + (o.on ? " checked" : "") + '> <b>' + esc(a.label || a.name || "Address") + '</b></label>' +
+      '<div class="tp-top"><label class="tp-pick"><input type="checkbox" data-tpon="' + i + '"' + (o.on ? " checked" : "") + (o.blocked ? " disabled" : "") + '> <b>' + esc(a.label || a.name || "Address") + '</b></label>' +
         '<span class="tp-st tp-' + o.status + '">' + esc(o.note) + '</span>' +
-        '<span class="tp-seg">' + ["IN", "JP"].map(function (c) { return '<button type="button" data-tpc="' + c + '" class="' + (o.ctry === c ? "on" : "") + '">' + (c === "JP" ? "Japan" : "India") + '</button>'; }).join("") + '</span></div>' +
+        '<span class="tp-seg">' + ["IN", "JP"].map(function (c) { return '<button type="button" data-tpc="' + c + '" class="' + (o.ctry === c ? "on" : "") + '"' + (o.ex || o.blocked ? " disabled" : "") + '>' + (c === "JP" ? "Japan" : "India") + '</button>'; }).join("") + '</span></div>' +
       '<div class="tp-cols"><div class="tp-raw"><h5>In Tapal (as typed)</h5>' + raw + '</div><div class="tp-new"><h5>Saved in the Vault as</h5>' + fields + '</div></div></div>';
   }
   function tpCount() { var n = TP.rows.filter(function (o) { return o.on; }).length, b = $("tpSave"); if (b) { b.textContent = n ? "Save " + n + " to the Vault" : "Nothing ticked"; b.disabled = !n; } }
-  function tpRead(i) {   // the card's inputs → o.f (normalised the same way the Vault's own form does)
-    var o = TP.rows[i], card = document.querySelector('.tp-card[data-tpi="' + i + '"]'); if (!card) return;
-    var f = { ctry: o.ctry, t: o.f.t };
-    tpFields(o.ctry).forEach(function (fd) { var el = card.querySelector('[data-tpk="' + fd.k + '"]'); var v = el ? vNorm(fd, el.value).trim() : ""; if (v) f[fd.k] = v; });
-    if (!f.t) f.t = String(o.a.label || o.a.name || "Tapal address");
-    o.f = f;
+  function tpRead(i) {
+    var o = TP.rows[i], card = document.querySelector('.tp-card[data-tpi="' + i + '"]');
+    if (!card || o.blocked) return null;
+    var f = Object.assign({},o.f), valid=true;
+    tpFields(o.ctry).forEach(function(fd){
+      var el=card.querySelector('[data-tpk="'+fd.k+'"]');
+      if(!el){valid=false;return;}
+      var original=String(o.f[fd.k] == null ? "" : o.f[fd.k]);
+      if(o.ex && el.value===original && String(o.ex.f[fd.k] == null ? '' : o.ex.f[fd.k])===original)return; // preserve unchanged older values
+      var v=vNorm(fd,el.value).trim();
+      if((fd.k==="pin"&&v&&!/^\d{6}$/.test(v))||(fd.k==="postal_code"&&v&&!/^\d{3}-\d{4}$/.test(v)))valid=false;
+      if(v || o.ex) f[fd.k]=v;
+      else delete f[fd.k];
+    });
+    if(!String(f.t||"").trim())valid=false;
+    return valid?f:null;
   }
   function tpOpen() {
     var m = $("tapalModal");
     if (!m) { m = document.createElement("div"); m.className = "modal-bg"; m.id = "tapalModal"; document.body.appendChild(m); }
     m.innerHTML = '<div class="modal tp-modal" role="dialog" aria-modal="true" aria-labelledby="tpT"><div class="modal-head"><h3 id="tpT">Import from Tapal — review</h3>' +
-      '<p>Left: the address as it is in Tapal. Right: what the Vault will keep. Fix any field, switch India / Japan, untick what you don’t want. Nothing is saved until you press Save.</p></div>' +
+      '<p>Left: the address as it is in Tapal. Right: what the Vault will keep. Review any changes, switch India / Japan for new copies only, and untick what you don’t want. Existing local edits and custom fields are kept. Nothing is saved until you press Save.</p></div>' +
       '<div class="modal-body tp-body">' + TP.rows.map(tpCard).join("") + '</div>' +
       '<div class="modal-foot"><button type="button" class="tbtn" id="tpCancel">Cancel</button><button type="button" class="tbtn primary" id="tpSave"></button></div></div>';
     m.classList.add("open"); tpCount();
     m.onclick = function (e) {
-      if (e.target.id === "tpCancel" || e.target === m) { m.classList.remove("open"); TP = null; return; }
+      if (e.target.id === "tpCancel" || e.target === m) { tpClose(); return; }
+      if (!TP || !TP.ctx.current()) { tpClose(); return; }
       var cb = e.target.closest("[data-tpc]");
       if (cb) {
-        var card = cb.closest(".tp-card"), i = +card.getAttribute("data-tpi"), o = TP.rows[i], c = cb.getAttribute("data-tpc"); if (o.ctry === c) return;
-        o.ctry = c; o.f = tapalToVault(Object.assign({}, o.a, { country: c === "JP" ? "JP" : "IN" }));
+        var card = cb.closest(".tp-card"), i = +card.getAttribute("data-tpi"), o = TP.rows[i], c = cb.getAttribute("data-tpc"); if (o.ctry === c || o.ex || o.blocked) return;
+        if(!confirm("Change the new copy's address format? Unsubmitted review edits in this card will be reset."))return;
+        o.source = TP.module.sourceFromRow(o.a,c); o.ctry=c; o.f=Object.assign({},o.source.base);
         card.outerHTML = tpCard(o, i); return;
       }
       if (e.target.id === "tpSave") tpSave();
     };
-    m.onchange = function (e) { var t = e.target; if (t.hasAttribute("data-tpon")) { var i = +t.getAttribute("data-tpon"); TP.rows[i].on = t.checked; t.closest(".tp-card").classList.toggle("on", t.checked); tpCount(); } };
+    m.onchange = function (e) { var t = e.target; if (t.hasAttribute("data-tpon")) { var i = +t.getAttribute("data-tpon"); if (!TP || TP.rows[i].blocked) return; TP.rows[i].on = t.checked; t.closest(".tp-card").classList.toggle("on", t.checked); tpCount(); } };
   }
   function tpSave() {
-    var now = Date.now(), added = 0, updated = 0;
-    TP.rows.forEach(function (o, i) {
-      if (!o.on) return; tpRead(i);
-      var src = { app: "tapal", kind: o.kind, id: o.id, at: o.at, imp: now, base: o.auto };   // base: Tapal's data as mapped at this import
-      if (!o.ex) { vaultArr().push({ id: uid(), cat: "addr", f: o.f, fold: null, u: now, src: src }); added++; return; }
-      if (o.ex.f) Object.keys(o.ex.f).forEach(function (k) {   // v130: what the review doesn't show (notes, romaji, extra fields, old text) stays on the copy
-        if (o.f[k] === undefined && (k === "x" || k === "note" || k === "romaji" || k === "old" || k === "name_kana" || k === "last_kana" || k === "first_kana")) o.f[k] = o.ex.f[k];
-      });
-      o.ex.f = o.f; o.ex.u = now; o.ex.src = src; updated++;
+    if(!TP || !TP.ctx.current()){tpClose();return;}
+    if(!tpReady()){toast("Pending Vault changes or connection interrupted. Review held; nothing imported.");return;}
+    var plan=[],now=Date.now(),reserved=new Set(vaultArr().map(function(r){return String(r.id);}));
+    (Array.isArray(meta.vord)?meta.vord:[]).forEach(function(id){reserved.add(String(id));});
+    Object.keys(TRASH).filter(function(k){return k.indexOf("__v:")===0;}).forEach(function(k){reserved.add(k.slice(4));});
+    for(var i=0;i<TP.rows.length;i++){
+      var o=TP.rows[i];if(!o.on)continue;
+      var fields=tpRead(i),found=tpMatches(TP.module,o.source);
+      if(!fields || o.blocked){toast("Check the selected address fields and postal codes. Nothing imported.");return;}
+      if(found.ambiguous||found.matches.length!==(o.ex?1:0)||
+        (o.ex&&(found.matches[0].trashed||JSON.stringify(found.matches[0].record)!==o.fingerprint))){
+        toast("The Vault changed during review. Reopen import; nothing imported.");return;
+      }
+      var record=o.ex?found.matches[0].record:null,id=record?record.id:null;
+      if(!record){
+        for(var j=0;j<20;j++){id=uid();if(!reserved.has(id))break;id=null;}
+        if(!id){toast("Could not reserve a new record identity. Nothing imported.");return;}
+        reserved.add(id);
+      }
+      var stamp=Math.max(now,record&&Number.isSafeInteger(record.u)?record.u+1:now);
+      if(!Number.isSafeInteger(stamp)){toast("Record clock needs review. Nothing imported.");return;}
+      var src=Object.assign({},record?record.src:{app:"tapal",kind:o.source.kind,id:o.source.id},
+        {at:o.source.at,imp:stamp,base:JSON.stringify(o.source.base)});
+      plan.push({record:record,id:id,fields:fields,stamp:stamp,src:src});
+    }
+    if(!TP.ctx.current()||!tpReady()){toast("Vault changed; import held.");return;}
+    var added=0,updated=0;
+    plan.forEach(function(p){
+      if(p.record){p.record.f=p.fields;p.record.u=p.stamp;p.record.src=p.src;updated++;}
+      else{vaultArr().push({id:p.id,cat:"addr",f:p.fields,fold:null,u:p.stamp,src:p.src});added++;}
     });
-    $("tapalModal").classList.remove("open"); TP = null;
-    if (added || updated) { saveChats(); renderChats(); }
-    toast([added && added + " added", updated && updated + " updated"].filter(Boolean).join(" · ") || "Nothing saved.");
+    tpClose();
+    if(added||updated){saveChats();renderChats();}
+    toast([added&&added+" added",updated&&updated+" updated"].filter(Boolean).join(" · ")||"Nothing saved.");
   }
   function vRowHtml(c, it) {
     var f = it.f || {};
@@ -8107,13 +8521,14 @@
     }
     var unsorted = chatsIn("");
     /* card: colored by folder, active folders first (most recent chat wins), empty ones quiet + dashed */
-    function fcard(label, key, nIn) {
-      var h = foldHue(label), on = nIn > 0;
+    function fcard(label, key, nIn, nVault) {
+      var h = foldHue(label), on = nIn > 0 || nVault > 0;
+      var countLabel = [nIn ? nIn + (nIn === 1 ? " chat" : " chats") : "", nVault ? nVault + " Vault" : ""].filter(Boolean).join(" · ") || "empty";
       var cardSt = on ? ' style="background:oklch(0.975 0.02 ' + h + ');border-color:oklch(0.88 0.06 ' + h + ')"' : '';
       var icSt = on ? ' style="color:oklch(0.55 0.16 ' + h + ')"' : '';
       var cntSt = on ? ' style="background:oklch(0.55 0.16 ' + h + ');color:#fff"' : '';
       var em = foldEmo(label);
-      return '<button type="button" class="chat-fcard' + (on ? "" : " empty") + '" data-cfold="' + esc(key) + '"' + cardSt + '>' + (em ? '<span class="cf-emo">' + em + '</span>' : '<span class="cf-ic"' + icSt + '>' + FOLD_IC + '</span>') + '<span class="cf-name">' + esc(label) + '</span><span class="cf-count"' + cntSt + '>' + (on ? nIn + (nIn === 1 ? " chat" : " chats") : "empty") + '</span></button>';
+      return '<button type="button" class="chat-fcard' + (on ? "" : " empty") + '" data-cfold="' + esc(key) + '"' + cardSt + '>' + (em ? '<span class="cf-emo">' + em + '</span>' : '<span class="cf-ic"' + icSt + '>' + FOLD_IC + '</span>') + '<span class="cf-name">' + esc(label) + '</span><span class="cf-count"' + cntSt + '>' + esc(countLabel) + '</span></button>';
     }
     function lastU(f) { var m = 0; chatsIn(f).forEach(function (c) { if ((c.u || 0) > m) m = c.u; }); return m; }
     var html = "";
@@ -8127,9 +8542,10 @@
         var d = lastU(b) - lastU(a); if (d) return d;
         return a.toLowerCase().localeCompare(b.toLowerCase());
       });
-      html += '<li class="chat-cat">' + esc(s.label) + '</li><li class="chat-grid">' + fs.map(function (f) { return fcard(f, f, chatsIn(f).length); }).join("") + '</li>';
+      html += '<li class="chat-cat">' + esc(s.label) + '</li><li class="chat-grid">' + fs.map(function (f) { return fcard(f, f, chatsIn(f).length, vaultInFold(f).length); }).join("") + '</li>';
     });
-    if (unsorted.length) html += '<li class="chat-cat">Not filed yet</li><li class="chat-grid">' + fcard("Unsorted", "@un", unsorted.length) + '</li>';
+    var unVault = vaultInFold("").length;
+    if (unsorted.length || unVault) html += '<li class="chat-cat">Not filed yet</li><li class="chat-grid">' + fcard("Unsorted", "@un", unsorted.length, unVault) + '</li>';
     host.innerHTML = html + (arr.length ? "" : '<li class="chat-empty">No discussions saved yet. Add a topic and paste the claude.ai chat link above \u2014 it lands in the folder you pick.</li>');
   }
   function wireChats() {
@@ -8610,6 +9026,7 @@
      ============================================================ */
   function init() {
     wireTaskDiagram();
+    wireReminderStatuses();
     document.addEventListener("click", function (event) {
       var button = event.target.closest("[data-archive-id]");
       if (button && !button.disabled && previewSync && previewSync.archive) {
