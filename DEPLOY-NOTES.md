@@ -1,3 +1,17 @@
+# v211 — Code tab: select several files and delete them together · built on v210
+
+Upload `js/wf-code.js`, `js/weekly-focus-app.js` (build number), `index.html` and `sw.js` (cache → `weekly-focus-v211`, `?v=211`). **No SQL ships with this build.**
+
+- A **Select** button sits on the ALL CODE row (on a phone, in the folder heading). Tap it, then tap files to tick them. On a computer, Ctrl/⌘-click or Shift-click a file also starts selecting (Shift picks a range).
+- A bar at the top shows how many are ticked, with **Select all shown** (works with search, e.g. search "delete conflict" then Select all shown), **Clear**, **Delete N** and **Done**. Esc leaves selecting.
+- **Delete N** asks once (lists the first five names), then shows **Undo** for 7 seconds. Undo brings the files back with their text; a file whose folder is gone comes back in All code.
+- Checked on live data (read only, 2026-12-12 15:30 UTC): since v210 went live, 29 deletes went through cleanly, including 5 "delete conflict" copies, and no new conflict copies were made. 15 leftovers still sit in All code (5 conflict copies, 10 older originals); they delete normally.
+- Tests: `node --test tests/code-folder-delete.cjs`.
+
+Check: footer reads **build v211**; tick two test files, Delete, then Undo.
+
+---
+
 # v210 — Code tab: deleting a folder asks what to do with its files, with Undo · built on v209
 
 Upload `js/wf-code.js`, `js/wf-revision-mount.mjs`, `js/weekly-focus-app.js` (build number), `index.html` and `sw.js` (cache → `weekly-focus-v210`, `?v=210`). **No SQL ships with this build.**

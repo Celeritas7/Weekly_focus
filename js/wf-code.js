@@ -1,4 +1,4 @@
-/* Weekly Focus — v98.6 Code tab (v210: folder delete asks keep/delete files, with Undo). Read-only code library with folders.
+/* Weekly Focus — v98.6 Code tab (v210: folder delete asks keep/delete files, with Undo; v211: select several files and delete them). Read-only code library with folders.
    Drop files or whole folders (names kept), paste as a fallback. Colours for files up to 3,000 lines.
    Storage: IndexedDB on this device first, then the cloud — one row per file/folder in weekly_focus_entries,
    board_id "wf-code", item_key "code:<id>" (files, same as v98.5) or "fold:<id>" (folders).
@@ -13,6 +13,7 @@
   var items = {}, db = null, pulling = false, syncErr = "", NC = {};
   var sel = { folder: "", file: "" }, q = "", openF = {}, ver = -1, findQ = "", hits = [], hitI = -1, src = [], pend = [], rendered = 0, renderTok = 0;
   var showFind = false, showHist = false, showMore = false, qT = null;
+  var selMode = false, picked = new Set();   // v211: select several files and delete them together
   // Legacy snips have no trustworthy owner. Keep them untouched; new records
   // use [owner, id]. In-memory drafts also stay with their original owner.
   var owners = new Map(), currentScope = null, ownerReady = false, ownerEpoch = 0;
@@ -481,7 +482,7 @@
     clearTimeout(wakeTimer); wakeTimer = null; clearTimeout(qT); clearTimeout(treeT); clearTimeout(toastT);
     pulling = false; lastRefresh = 0; refreshMessage = ""; retryAt = 0; retryId = ""; failures = 0; activeId = "";
     sel = { folder: "", file: "" }; openF = {}; NC = {}; q = ""; ver = -1; src = []; pend = []; rendered = 0; renderTok++;
-    showFind = showHist = showMore = false; SHARES = {}; SHARES_ST = "unknown"; clearFind(); closePop();
+    showFind = showHist = showMore = false; selMode = false; picked.clear(); SHARES = {}; SHARES_ST = "unknown"; clearFind(); closePop();
     ["wfcAddMenu", "wfcUploads"].forEach(function (id) { var el = $(id); if (el && el.open) el.close(); });
     ["wfcUploadBody", "wfcModal", "wfcToast"].forEach(function (id) { var el = $(id); if (el) { el.innerHTML = ""; el.classList.remove("on"); el.onclick = el.onchange = null; } });
     var input = $("wfcQ"); if (input) input.value = "";
@@ -789,7 +790,7 @@
     ".wfc-modal{position:fixed;inset:0;background:rgba(20,20,40,.25);display:none;align-items:center;justify-content:center;z-index:300;padding:16px}.wfc-modal.on{display:flex}" +
     ".wfc-mbox{background:#fff;border-radius:var(--r-lg);padding:18px;max-width:400px;width:100%;box-shadow:var(--shadow-pop);font-size:13.5px;display:flex;flex-direction:column;gap:12px;overflow-wrap:anywhere}.wfc-mbtns{display:flex;gap:6px;flex-wrap:wrap}.wfc-all{font-size:12.5px;color:var(--mid);display:flex;gap:6px;align-items:center}.wfc-mnote{margin:0;font-size:11.5px;color:var(--faint)}" +
     ".wfc-pop{position:fixed;z-index:290;background:#fff;border:1px solid var(--hair);border-radius:10px;box-shadow:var(--shadow-pop);padding:4px;display:flex;flex-direction:column;min-width:170px}.wfc-pop button{border:0;background:none;text-align:left;padding:9px 12px;border-radius:7px;font:inherit;font-size:13px;cursor:pointer;color:var(--ink)}.wfc-pop button:hover{background:var(--card-2,#fafaf7)}.wfc-pop button.danger{color:var(--pri-h)}" +
-    ".wfc-toast{position:fixed;left:50%;bottom:92px;transform:translateX(-50%) translateY(10px);background:#1b1b1f;color:#fff;padding:9px 14px;border-radius:10px;font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:310;max-width:calc(100vw - 32px)}.wfc-toast.on{opacity:1;transform:translateX(-50%)}.wfc-toast.act{pointer-events:auto;display:flex;align-items:center;gap:12px}.wfc-undo{background:none;border:0;color:#9ec5ff;font:inherit;font-weight:700;cursor:pointer;padding:2px 4px}.wfc-fdel{flex-direction:column;align-items:stretch}.wfc-fdel .tbtn{justify-content:center;text-align:center}.tbtn.wfc-danger{color:#fff;background:#c0392b;border-color:#c0392b}" +
+    ".wfc-toast{position:fixed;left:50%;bottom:92px;transform:translateX(-50%) translateY(10px);background:#1b1b1f;color:#fff;padding:9px 14px;border-radius:10px;font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:310;max-width:calc(100vw - 32px)}.wfc-toast.on{opacity:1;transform:translateX(-50%)}.wfc-toast.act{pointer-events:auto;display:flex;align-items:center;gap:12px}.wfc-undo{background:none;border:0;color:#9ec5ff;font:inherit;font-weight:700;cursor:pointer;padding:2px 4px}.wfc-fdel{flex-direction:column;align-items:stretch}.wfc-fdel .tbtn{justify-content:center;text-align:center}.tbtn.wfc-danger{color:#fff;background:#c0392b;border-color:#c0392b}.tbtn.wfc-danger:disabled{opacity:.45}.wfc-selbtn{margin-left:auto;border:1px solid var(--line,#ddd);background:none;border-radius:6px;font:inherit;font-size:11px;font-weight:700;padding:2px 8px;cursor:pointer;color:inherit}.wfc-selbtn.on{background:var(--brand-soft,#eef);border-color:var(--brand-line,#99c)}.wfc-selbar{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px;margin-bottom:4px;background:var(--brand-soft,#eef);border-radius:8px;font-size:12.5px;font-weight:700}.wfc-selbar span{margin-right:auto}.wfc-chk{flex:none;width:16px;height:16px;border:1.5px solid var(--faint,#999);border-radius:4px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;line-height:1}.wfc-file.picked{background:var(--brand-soft,#eef)}.wfc-file.picked .wfc-chk{background:#c0392b;border-color:#c0392b;color:#fff}.wfc-dlist{margin:0;padding-left:18px;font-size:12.5px;max-height:140px;overflow:auto}" +
     "@media(max-width:760px){.wfc{padding:10px 10px 90px}.wfc-grid{grid-template-columns:minmax(0,1fr)}.wfc-side{position:static;max-height:none}.wfc-tree{overflow:visible}" +
     "#scrCode.wfc-viewing .wfc-side,#scrCode.wfc-viewing .wfc-head{display:none}#scrCode:not(.wfc-viewing) .wfc-ed{display:none}" +
     ".wfc-back{display:inline-flex}.wfc-view{height:calc(100vh - 215px);height:calc(100dvh - 215px);font-size:12px}.wfc-row{min-height:44px;font-size:14px}.wfc-hide-m{display:none!important}.wfc-tools{margin-left:0;width:100%}.wfc-search{width:auto}.wfc-acts .tbtn{padding:6px 10px}.wfc-drop{padding:10px}}";
@@ -826,13 +827,18 @@
     var ql = q.trim().toLowerCase(), h = "";
     var match = ql ? function (f) { return f.name.toLowerCase().indexOf(ql) >= 0 || f.code.toLowerCase().indexOf(ql) >= 0; } : null;
     function has(fid) { return filesIn(fid).some(match) || kids(fid).some(function (k) { return has(k.id); }); }
-    h += '<div class="wfc-row wfc-root' + (sel.folder === "" ? " tgt" : "") + '" data-fid="" style="--d:0"><span class="nm">ALL CODE</span>' + (isShared("") ? '<span class="wfc-pub" title="Shared by link">\ud83d\udd17</span>' : '') + '<em>' + all("file").length + '</em><button type="button" class="wfc-dots" data-rmenu="1" aria-label="All code actions">\u22ef</button></div>';
+    h += '<div class="wfc-row wfc-root' + (sel.folder === "" ? " tgt" : "") + '" data-fid="" style="--d:0"><span class="nm">ALL CODE</span>' + (isShared("") ? '<span class="wfc-pub" title="Shared by link">\ud83d\udd17</span>' : '') + '<em>' + all("file").length + '</em>' + SELBTN() + '<button type="button" class="wfc-dots" data-rmenu="1" aria-label="All code actions">\u22ef</button></div>';
     var browse = mobile() && !ql;
     if (!folderOk(sel.folder)) sel.folder = "";
     if (browse) {
       h = '<div class="wfc-folder-heading">' + (sel.folder ? '<button class="tbtn" data-parent>‹ Back</button> ' + esc(pathLabel(sel.folder)) : 'Folders') +
-        '<button class="wfc-dots" ' + (sel.folder ? 'data-fmenu="' + esc(sel.folder) + '"' : 'data-rmenu="1"') + ' aria-label="Folder actions">⋯</button></div>';
+        SELBTN() + '<button class="wfc-dots" ' + (sel.folder ? 'data-fmenu="' + esc(sel.folder) + '"' : 'data-rmenu="1"') + ' aria-label="Folder actions">⋯</button></div>';
     }
+    // Drop picks that are gone (deleted, or synced away from another device).
+    picked.forEach(function (id) { var r = items[id]; if (!r || r.del || r.kind !== "file") picked.delete(id); });
+    if (selMode) h += '<div class="wfc-selbar" role="toolbar" aria-label="Selected files"><span>' + picked.size + ' selected</span><button type="button" class="tbtn" data-sel="all">Select all shown</button>' +
+      (picked.size ? '<button type="button" class="tbtn" data-sel="none">Clear</button>' : '') +
+      '<button type="button" class="tbtn wfc-danger" data-sel="del"' + (picked.size ? '' : ' disabled') + '>Delete' + (picked.size ? ' ' + picked.size : '') + '</button><button type="button" class="tbtn" data-sel="done">Done</button></div>';
     var shown = 0;
     (function walk(fid, d) {
       kids(fid).forEach(function (f) {
@@ -843,12 +849,13 @@
       });
       filesIn(fid).forEach(function (r) {
         if (match && !match(r)) return; shown++;
-        h += '<div class="wfc-row wfc-file' + (sel.file === r.id ? " on" : "") + '" data-id="' + r.id + '" draggable="true" style="--d:' + (d - 1) + '"><span class="wfc-ext" data-l="' + esc(r.lang) + '">' + esc((/\.(\w{1,4})$/.exec(r.name) || [, EXT[r.lang] || "txt"])[1]) + '</span><span class="nm">' + esc(r.name) + '</span>' + (r.synced ? "" : '<span class="wfc-ns" title="Not synced yet"></span>') + '<em>' + nLines(r).toLocaleString() + '</em></div>';
+        var pk = picked.has(r.id);
+        h += '<div class="wfc-row wfc-file' + (sel.file === r.id && !selMode ? " on" : "") + (pk ? " picked" : "") + '" data-id="' + r.id + '" draggable="' + !selMode + '" style="--d:' + (d - 1) + '"' + (selMode ? ' role="checkbox" aria-checked="' + pk + '"' : '') + '>' + (selMode ? '<span class="wfc-chk" aria-hidden="true">' + (pk ? '\u2713' : '') + '</span>' : '') + '<span class="wfc-ext" data-l="' + esc(r.lang) + '">' + esc((/\.(\w{1,4})$/.exec(r.name) || [, EXT[r.lang] || "txt"])[1]) + '</span><span class="nm">' + esc(r.name) + '</span>' + (r.synced ? "" : '<span class="wfc-ns" title="Not synced yet"></span>') + '<em>' + nLines(r).toLocaleString() + '</em></div>';
       });
     })(browse ? sel.folder : "", 1);
     if (match && !shown) h += '<div class="wfc-hint">No file matches “' + esc(q.trim()) + '”.</div>';
     else if (!all("file").length && !all("folder").length) h += '<div class="wfc-hint">No files yet. Use + Add to get started.</div>';
-    box.classList.toggle("wfc-browse", browse); box.innerHTML = h; paintDrop(); paintUploads();
+    box.classList.toggle("wfc-browse", browse); box.classList.toggle("wfc-selecting", selMode); box.innerHTML = h; paintDrop(); paintUploads();
   }
 
   function paintViewer() {
@@ -980,6 +987,68 @@
     function done() { if (!isCurrent(ctx)) return; if (btn) { btn.textContent = "Copied ✓"; setTimeout(function () { btn.textContent = "Copy"; }, 1400); } toast("Copied " + lines(t).toLocaleString() + " lines"); }
     function fallback() { if (!isCurrent(ctx)) return; var ta = document.createElement("textarea"); ta.value = t; ta.style.cssText = "position:fixed;top:-1000px;opacity:0"; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); done(); } catch (e) { toast("Couldn't copy. Select the text and copy instead."); } ta.remove(); }
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(done, fallback); else fallback();
+  }
+  /* ---- v211: select several files (Select button, or Ctrl/⌘/Shift-click a file) and delete them together ---- */
+  function SELBTN() { return '<button type="button" class="wfc-selbtn' + (selMode ? ' on' : '') + '" data-sel="toggle" aria-pressed="' + selMode + '">' + (selMode ? 'Done' : 'Select') + '</button>'; }
+  function shownFileIds() { return Array.prototype.map.call(document.querySelectorAll("#wfcTree .wfc-file"), function (el) { return el.getAttribute("data-id"); }); }
+  var lastPick = "";
+  function pickFile(id, range) {
+    if (range && lastPick) {
+      var ids = shownFileIds(), a = ids.indexOf(lastPick), b = ids.indexOf(id);
+      if (a >= 0 && b >= 0) { ids.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(function (x) { picked.add(x); }); paintTree(); return; }
+    }
+    if (picked.has(id)) picked.delete(id); else picked.add(id);
+    lastPick = id; paintTree();
+  }
+  function selAction(k) {
+    if (k === "toggle") { selMode = !selMode; if (!selMode) picked.clear(); lastPick = ""; paintTree(); }
+    else if (k === "done") { selMode = false; picked.clear(); lastPick = ""; paintTree(); }
+    else if (k === "all") { shownFileIds().forEach(function (id) { picked.add(id); }); paintTree(); }
+    else if (k === "none") { picked.clear(); paintTree(); }
+    else if (k === "del") delPicked();
+  }
+  function delPicked() {
+    var files = Array.from(picked).map(function (id) { return items[id]; }).filter(function (r) { return r && !r.del && r.kind === "file"; });
+    if (!files.length) return;
+    var n = files.length, nFiles = n + " file" + (n === 1 ? "" : "s"), m = $("wfcModal");
+    var names = files.slice(0, 5).map(function (r) { return '<li>' + esc(r.name) + '</li>'; }).join("") + (n > 5 ? '<li>and ' + (n - 5) + ' more</li>' : '');
+    m.innerHTML = '<div class="wfc-mbox" role="dialog" aria-modal="true" aria-label="Delete files"><div>Delete <b>' + nFiles + '</b>?</div><ul class="wfc-dlist">' + names + '</ul>' +
+      '<div class="wfc-mbtns"><button class="tbtn wfc-danger" type="button" data-fdel="all">Delete ' + nFiles + '</button><button class="tbtn" type="button" data-fdel="cancel">Cancel</button></div>' +
+      '<p class="wfc-mnote">This changes every device. You can undo it for a few seconds.</p></div>';
+    m.classList.add("on");
+    function finish() { m.classList.remove("on"); m.innerHTML = ""; m.onclick = null; document.removeEventListener("keydown", onKey, true); }
+    function onKey(e) { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(); } }
+    document.addEventListener("keydown", onKey, true);
+    m.onclick = function (e) {
+      if (e.target === m) { finish(); return; }
+      var b = e.target.closest("[data-fdel]"); if (!b) return;
+      var a = b.getAttribute("data-fdel"); finish();
+      if (a === "all") applyFilesDelete(files.map(function (r) { return r.id; }));
+    };
+    var first = m.querySelector("[data-fdel=cancel]"); if (first) first.focus();
+  }
+  function applyFilesDelete(ids) {
+    var state = ownerReady && currentScope; if (!state) return;
+    var recs = state.items, files = ids.map(function (id) { return recs[id]; }).filter(function (r) { return r && !r.del && r.kind === "file"; });
+    if (!files.length) return;
+    var snap = files.map(function (r) { return { id: r.id, folder: r.folder, name: r.name, code: r.code, vers: jsonCopy(r.vers || []), lang: r.lang }; });
+    files.forEach(function (r) { r.del = true; save(r, state); picked.delete(r.id); });
+    selMode = false; picked.clear(); lastPick = "";
+    if (!cur()) sel.file = "";
+    saveSel(); paintTree(); paintViewer();
+    var n = files.length;
+    undoToast("Deleted " + (n === 1 ? "“" + files[0].name + "”" : n + " files") + ".", function () {
+      if (!stateVisible(state)) return;
+      snap.forEach(function (s) {
+        var r = recs[s.id]; if (!r || !r.del) return;
+        // A synced delete clears the text on this device, so put back what was there.
+        r.del = false; r.code = s.code; r.vers = s.vers; r.lang = s.lang;
+        var fid = folderOk(s.folder, state) ? s.folder : "";
+        r.folder = fid; r.name = uniqueName(s.name, fid, r.id, state); save(r, state);
+      });
+      saveSel(); paintTree(); paintViewer();
+      toast("Restored " + (n === 1 ? "“" + snap[0].name + "”" : n + " files") + ".");
+    });
   }
   /* ---- v210: deleting a folder asks what to do with its files (delete them too, or keep them in All code),
      then offers Undo for a few seconds. Folders and files are tombstones, so Undo writes them back. ---- */
@@ -1164,8 +1233,14 @@
       var car = e.target.closest("[data-car]"); if (car) { var cf = car.getAttribute("data-car"); openF[cf] = !openF[cf]; saveSel(); paintTree(); return; }
       var fm = e.target.closest("[data-fmenu]"); if (fm) { folderMenu(fm, fm.getAttribute("data-fmenu")); return; }
       var rm = e.target.closest("[data-rmenu]"); if (rm) { rootMenu(rm); return; }
+      var sb0 = e.target.closest("[data-sel]"); if (sb0) { selAction(sb0.getAttribute("data-sel")); return; }
       var fr = e.target.closest(".wfc-fold,.wfc-root"); if (fr) { var fid = fr.getAttribute("data-fid") || ""; if (fid && sel.folder === fid) openF[fid] = !openF[fid]; else if (fid) openF[fid] = 1; sel.folder = fid; if (mobile()) { q = ""; $("wfcQ").value = ""; } saveSel(); paintTree(); return; }
-      var fi = e.target.closest(".wfc-file"); if (fi) { open(fi.getAttribute("data-id")); return; }
+      var fi = e.target.closest(".wfc-file");
+      if (fi) {
+        var fidv = fi.getAttribute("data-id");
+        if (selMode || e.ctrlKey || e.metaKey || e.shiftKey) { if (!selMode) { selMode = true; picked.clear(); if (sel.file && e.shiftKey) { picked.add(sel.file); lastPick = sel.file; } } pickFile(fidv, e.shiftKey); return; }
+        open(fidv); return;
+      }
       var vr = e.target.closest("[data-ver]"); if (vr) { ver = +vr.getAttribute("data-ver"); var keep = showHist; paintViewer(); showHist = keep; paintTop(); return; }
       var a = e.target.closest("[data-wfa]"); if (!a) return; var k = a.getAttribute("data-wfa"), r = cur();
       if (k === "back") {
@@ -1223,6 +1298,7 @@
     document.addEventListener("keydown", function (e) {
       if (!root.classList.contains("on")) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && cur()) { e.preventDefault(); showFind = true; paintTop(); var fq = $("wfcFindQ"); if (fq) { fq.focus(); fq.select(); } }
+      else if (e.key === "Escape" && selMode && !$("wfcModal").classList.contains("on")) { selMode = false; picked.clear(); paintTree(); }
       else if (e.key === "Escape") { closePop(); if (showFind) { showFind = false; clearFind(); paintHits(); paintTop(); } }
     });
     /* selecting part of the code: copy exactly those characters (line numbers never come along) */
