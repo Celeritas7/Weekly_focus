@@ -263,16 +263,19 @@ export function openScopedCodeTransport({client,owner,token,current,signal},onli
       return send(t=>t.upsert({...v,user_id:owner,board_id:board,item_key:key},
         {onConflict:"user_id,board_id,item_key",ignoreDuplicates:true}).select("payload,updated_at").maybeSingle());
     },
-    async replace(key,values,{stamp,revision,legacyPayload}={}){
+    async replace(key,values,{stamp,revision,legacyPayload,legacyU}={}){
       const v=rowValues(key,values);
       if(typeof stamp!=="string"||!Number.isFinite(Date.parse(stamp)))throw Error("Missing Code base timestamp");
       if(revision!==null&&!/^[a-f0-9]{32}$/.test(revision||""))throw Error("Invalid Code base revision");
-      if(revision===null&&(typeof legacyPayload!=="string"||new TextEncoder().encode(legacyPayload).length>2048||
+      // A large legacy row is guarded by its own change stamp (u) instead of its exact payload.
+      const byU=revision===null&&legacyPayload==null&&typeof legacyU==="string"&&/^\d{1,16}$/.test(legacyU);
+      if(revision===null&&!byU&&(typeof legacyPayload!=="string"||new TextEncoder().encode(legacyPayload).length>2048||
          !object(JSON.parse(legacyPayload))||JSON.parse(legacyPayload).codeRevision!=null))
         throw Error("Missing exact legacy Code base");
       return send(t=>{
         let q=address(t.update(v),key).eq("updated_at",stamp);
         q=revision!==null?q.eq("payload->>codeRevision",revision):
+          byU?q.is("payload->>codeRevision",null).eq("payload->>u",legacyU):
           q.is("payload->>codeRevision",null).eq("payload",legacyPayload);
         return q.select("payload,updated_at").maybeSingle();
       });

@@ -1,4 +1,4 @@
-/* Weekly Focus — v98.6 Code tab. Read-only code library with folders.
+/* Weekly Focus — v98.6 Code tab (v210: folder delete asks keep/delete files, with Undo). Read-only code library with folders.
    Drop files or whole folders (names kept), paste as a fallback. Colours for files up to 3,000 lines.
    Storage: IndexedDB on this device first, then the cloud — one row per file/folder in weekly_focus_entries,
    board_id "wf-code", item_key "code:<id>" (files, same as v98.5) or "fold:<id>" (folders).
@@ -253,17 +253,24 @@
     } else {
       if (!(await matchesBase(snapshot.syncBase,remote))) return {conflict:true,row:remote};
       if (!isCurrent(ctx)) throw new Error("Account changed");
-      var raw=null;
+      var raw=null, legacyU=null;
       if(!snapshot.syncBase.token){
-        // Never weaken the legacy predicate for a large payload.
         raw=JSON.stringify(remote.payload);
-        if(bytes(raw)>2048)return {conflict:true,row:remote};
+        if(bytes(raw)>2048){
+          // v210: a large legacy row is too big to send as an exact-payload filter, and treating it as a
+          // conflict meant it could never be edited or deleted (deletes came back in All code). Its hash was
+          // just matched above; guard the write on its timestamp, its missing revision and the legacy
+          // writer's own change stamp (u), which every legacy save advances.
+          if(!Number.isSafeInteger(remote.payload.u))return {conflict:true,row:remote};
+          legacyU=String(remote.payload.u); raw=null;
+        }
       }
       if(request.transport)res=await request.transport.replace(key,values,{stamp:remote.updated_at,
-        revision:snapshot.syncBase.token||null,legacyPayload:raw});
+        revision:snapshot.syncBase.token||null,legacyPayload:raw,legacyU:legacyU});
       else{
         query = addressed(ctx.client.from("weekly_focus_entries").update(values),ctx.state.owner,key).eq("updated_at",remote.updated_at);
         if (snapshot.syncBase.token) query = query.eq("payload->>codeRevision",snapshot.syncBase.token);
+        else if (legacyU !== null) query = query.is("payload->>codeRevision",null).eq("payload->>u",legacyU);
         else query = query.is("payload->>codeRevision",null).eq("payload",raw);
       }
     }
@@ -782,7 +789,7 @@
     ".wfc-modal{position:fixed;inset:0;background:rgba(20,20,40,.25);display:none;align-items:center;justify-content:center;z-index:300;padding:16px}.wfc-modal.on{display:flex}" +
     ".wfc-mbox{background:#fff;border-radius:var(--r-lg);padding:18px;max-width:400px;width:100%;box-shadow:var(--shadow-pop);font-size:13.5px;display:flex;flex-direction:column;gap:12px;overflow-wrap:anywhere}.wfc-mbtns{display:flex;gap:6px;flex-wrap:wrap}.wfc-all{font-size:12.5px;color:var(--mid);display:flex;gap:6px;align-items:center}.wfc-mnote{margin:0;font-size:11.5px;color:var(--faint)}" +
     ".wfc-pop{position:fixed;z-index:290;background:#fff;border:1px solid var(--hair);border-radius:10px;box-shadow:var(--shadow-pop);padding:4px;display:flex;flex-direction:column;min-width:170px}.wfc-pop button{border:0;background:none;text-align:left;padding:9px 12px;border-radius:7px;font:inherit;font-size:13px;cursor:pointer;color:var(--ink)}.wfc-pop button:hover{background:var(--card-2,#fafaf7)}.wfc-pop button.danger{color:var(--pri-h)}" +
-    ".wfc-toast{position:fixed;left:50%;bottom:92px;transform:translateX(-50%) translateY(10px);background:#1b1b1f;color:#fff;padding:9px 14px;border-radius:10px;font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:310;max-width:calc(100vw - 32px)}.wfc-toast.on{opacity:1;transform:translateX(-50%)}" +
+    ".wfc-toast{position:fixed;left:50%;bottom:92px;transform:translateX(-50%) translateY(10px);background:#1b1b1f;color:#fff;padding:9px 14px;border-radius:10px;font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:310;max-width:calc(100vw - 32px)}.wfc-toast.on{opacity:1;transform:translateX(-50%)}.wfc-toast.act{pointer-events:auto;display:flex;align-items:center;gap:12px}.wfc-undo{background:none;border:0;color:#9ec5ff;font:inherit;font-weight:700;cursor:pointer;padding:2px 4px}.wfc-fdel{flex-direction:column;align-items:stretch}.wfc-fdel .tbtn{justify-content:center;text-align:center}.tbtn.wfc-danger{color:#fff;background:#c0392b;border-color:#c0392b}" +
     "@media(max-width:760px){.wfc{padding:10px 10px 90px}.wfc-grid{grid-template-columns:minmax(0,1fr)}.wfc-side{position:static;max-height:none}.wfc-tree{overflow:visible}" +
     "#scrCode.wfc-viewing .wfc-side,#scrCode.wfc-viewing .wfc-head{display:none}#scrCode:not(.wfc-viewing) .wfc-ed{display:none}" +
     ".wfc-back{display:inline-flex}.wfc-view{height:calc(100vh - 215px);height:calc(100dvh - 215px);font-size:12px}.wfc-row{min-height:44px;font-size:14px}.wfc-hide-m{display:none!important}.wfc-tools{margin-left:0;width:100%}.wfc-search{width:auto}.wfc-acts .tbtn{padding:6px 10px}.wfc-drop{padding:10px}}";
@@ -807,7 +814,7 @@
     wire(); return true;
   }
   var toastT = null;
-  function toast(t) { var el = $("wfcToast"); if (!el) return; el.textContent = t; el.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(function () { el.classList.remove("on"); }, 2600); }
+  function toast(t) { var el = $("wfcToast"); if (!el) return; clearTimeout(undoT); el.classList.remove("act"); el.textContent = t; el.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(function () { el.classList.remove("on"); }, 2600); }
   var DROP_PH = "";
   function paintDrop() { var d = $("wfcDrop"); if (!d || document.activeElement === d) return; d.innerHTML = (mobile() ? "Tap <b>Add files</b>, or tap here and paste code" : "Drop files or folders here, or click and paste (Ctrl+V)") + "<br>Saves to <b>" + esc(pathLabel(sel.folder)) + "</b>"; DROP_PH = d.innerHTML; }
 
@@ -974,14 +981,66 @@
     function fallback() { if (!isCurrent(ctx)) return; var ta = document.createElement("textarea"); ta.value = t; ta.style.cssText = "position:fixed;top:-1000px;opacity:0"; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); done(); } catch (e) { toast("Couldn't copy. Select the text and copy instead."); } ta.remove(); }
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(done, fallback); else fallback();
   }
+  /* ---- v210: deleting a folder asks what to do with its files (delete them too, or keep them in All code),
+     then offers Undo for a few seconds. Folders and files are tombstones, so Undo writes them back. ---- */
+  var undoT = null;
   function delFolder(fid) {
-    var f = items[fid]; if (!f) return; var ids = [fid].concat(descFolders(fid)), n = 0;
-    all("file").forEach(function (r) { if (ids.indexOf(r.folder) >= 0) n++; });
-    if (!confirm("Delete folder “" + f.name + "”" + (n ? " and the " + n + " file" + (n > 1 ? "s" : "") + " in it" : "") + "? This removes it from every device.")) return;
-    all("file").forEach(function (r) { if (ids.indexOf(r.folder) >= 0) { r.del = true; save(r); } });
-    ids.forEach(function (id) { items[id].del = true; save(items[id]); });
+    var f = items[fid]; if (!f || f.del || f.kind !== "folder") return;
+    var ids = [fid].concat(descFolders(fid)), files = all("file").filter(function (r) { return ids.indexOf(r.folder) >= 0; }), n = files.length, subs = ids.length - 1;
+    var nFiles = n + " file" + (n === 1 ? "" : "s"), m = $("wfcModal");
+    m.innerHTML = '<div class="wfc-mbox" role="dialog" aria-modal="true" aria-label="Delete folder"><div>Delete folder <b>' + esc(f.name) + '</b>?</div>' +
+      (n ? '<div>It has ' + nFiles + (subs ? ' in it and its ' + subs + ' subfolder' + (subs === 1 ? "" : "s") : '') + '. What should happen to ' + (n === 1 ? 'it' : 'them') + '?</div>' : '') +
+      '<div class="wfc-mbtns wfc-fdel">' + (n ? '<button class="tbtn wfc-danger" type="button" data-fdel="all">Delete folder and ' + nFiles + '</button><button class="tbtn" type="button" data-fdel="keep">Keep ' + (n === 1 ? 'the file' : 'the files') + ', move to All code</button>' :
+        '<button class="tbtn wfc-danger" type="button" data-fdel="all">Delete folder</button>') + '<button class="tbtn" type="button" data-fdel="cancel">Cancel</button></div>' +
+      '<p class="wfc-mnote">This changes every device. You can undo it for a few seconds.</p></div>';
+    m.classList.add("on");
+    function finish() { m.classList.remove("on"); m.innerHTML = ""; m.onclick = null; document.removeEventListener("keydown", onKey, true); }
+    function onKey(e) { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(); } }
+    document.addEventListener("keydown", onKey, true);
+    m.onclick = function (e) {
+      if (e.target === m) { finish(); return; }
+      var b = e.target.closest("[data-fdel]"); if (!b) return;
+      var a = b.getAttribute("data-fdel"); finish();
+      if (a === "all" || a === "keep") applyFolderDelete(fid, a);
+    };
+    var first = m.querySelector("[data-fdel=cancel]"); if (first) first.focus();
+  }
+  function applyFolderDelete(fid, mode) {
+    var state = ownerReady && currentScope; if (!state) return;
+    var recs = state.items, f = recs[fid]; if (!f || f.del) return;
+    // Work out the folder set again: something may have synced while the dialog was open.
+    var ids = [fid].concat(descFolders(fid)), files = all("file").filter(function (r) { return ids.indexOf(r.folder) >= 0; });
+    var fileSnap = files.map(function (r) { return { id: r.id, folder: r.folder, name: r.name, code: r.code, vers: jsonCopy(r.vers || []), lang: r.lang }; });
+    var label = f.name;
+    if (mode === "keep") files.forEach(function (r) { r.name = uniqueName(r.name, "", r.id); r.folder = ""; save(r, state); });   // move first, so names are checked against All code
+    else files.forEach(function (r) { r.del = true; save(r, state); });
+    ids.forEach(function (id) { recs[id].del = true; save(recs[id], state); });
     if (ids.indexOf(sel.folder) >= 0) sel.folder = ""; if (!cur()) sel.file = "";
-    saveSel(); paintTree(); paintViewer();
+    saveSel(); paintTree(); paintViewer(); paintTop();
+    var n = files.length, msg = mode === "keep" ? "Deleted “" + label + "”. " + n + " file" + (n === 1 ? "" : "s") + " moved to All code." :
+      "Deleted “" + label + "”" + (n ? " and " + n + " file" + (n === 1 ? "" : "s") : "") + ".";
+    undoToast(msg, function () {
+      if (!stateVisible(state)) return;
+      ids.forEach(function (id) { var x = recs[id]; if (x && x.del) { x.del = false; save(x, state); } });
+      fileSnap.forEach(function (s) {
+        var r = recs[s.id]; if (!r) return;
+        // A synced delete clears the text on this device, so put back what was there.
+        if (r.del) { r.del = false; r.code = s.code; r.vers = s.vers; r.lang = s.lang; }
+        r.folder = s.folder; r.name = uniqueName(s.name, s.folder, r.id, state); save(r, state);
+      });
+      if (fid) { var p = fid; while (p) { openF[p] = 1; p = recs[p] && folderOk(recs[p].parent) ? recs[p].parent : ""; } }
+      saveSel(); paintTree(); paintViewer(); paintTop();
+      toast("Restored “" + label + "”.");
+    });
+  }
+  function undoToast(t, undo) {
+    var el = $("wfcToast"); if (!el) return;
+    clearTimeout(toastT); clearTimeout(undoT);
+    el.innerHTML = '<span>' + esc(t) + '</span><button type="button" class="wfc-undo">Undo</button>';
+    el.classList.add("on", "act");
+    var used = false;
+    el.querySelector(".wfc-undo").onclick = function () { if (used) return; used = true; clearTimeout(undoT); el.classList.remove("on", "act"); undo(); };
+    undoT = setTimeout(function () { el.classList.remove("on", "act"); el.innerHTML = ""; }, 7000);
   }
   /* ---- v120: download a folder as one .zip (stored, no compression; built in the browser, works offline) ---- */
   function zipBlob(entries) { return window.WFZip.blob(entries); }   // v121: the writer lives in wf-zip.js (the share page uses it too)
