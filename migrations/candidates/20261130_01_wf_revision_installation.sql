@@ -458,6 +458,9 @@ BEGIN
        ELSIF wf_revision_private.extra_change_ok(OLD.payload,NEW.payload) THEN
          -- Exact board definition operation; no routine/place state mutation.
          NULL;
+       ELSIF wf_revision_private.wish_change_ok(OLD.payload,NEW.payload) THEN
+         -- Exact board-owned Wishlist operation; Cost-forwarded actions are held.
+         NULL;
        ELSIF wf_revision_private.goal_aux_change_ok(OLD.payload,NEW.payload)
           OR wf_revision_private.goal_chat_attachment_ok(OLD.user_id,OLD.board_id,OLD.payload,NEW.payload) THEN
          -- Exact one-link or one-lead transition; no unrelated field change.
@@ -3470,6 +3473,178 @@ REVOKE ALL ON FUNCTION public.wf_rev_read_board_extras(text) FROM PUBLIC,anon,au
 ALTER FUNCTION public.wf_rev_read_board_extras(text) OWNER TO wf_revision_writer;
 GRANT EXECUTE ON FUNCTION public.wf_rev_read_board_extras(text) TO authenticated;
 
+-- Wishlist ownership. meta.wish keeps the original item format. Only what the
+-- original app keeps on this board is writable. Anything it forwards to Cost
+-- (request replies, purchase publication/withdrawal, Cost shop plans) is held:
+--   wf     no Cost link, or a withdrawn/unsent WF purchase request
+--   cost   requested by Cost (ak.dir 'in'): shop, needed-by and notes only
+--   sent   WF purchase request published to Cost: done, details and removal
+--   review malformed item or link; nothing is writable
+-- meta.wishFlow, purchase-board rows and app:cost-requests are untouched.
+CREATE FUNCTION wf_revision_private.wish_text_ok(v jsonb,n int,empty_ok boolean)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT coalesce(jsonb_typeof(v)='string' AND length(v#>>'{}')<=n AND (empty_ok OR length(v#>>'{}')>0)
+   AND translate(v#>>'{}',E'\n\r\t','') !~ '[[:cntrl:]]' AND v#>>'{}' !~ '^[[:space:]]|[[:space:]]$',false)
+$$;
+CREATE FUNCTION wf_revision_private.wish_need_ok(v jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+ IF v='""'::jsonb THEN RETURN true; END IF;
+ IF jsonb_typeof(v) IS DISTINCT FROM 'string' OR v#>>'{}' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN RETURN false; END IF;
+ RETURN to_char(to_date(v#>>'{}','YYYY-MM-DD'),'YYYY-MM-DD')=v#>>'{}';
+EXCEPTION WHEN OTHERS THEN RETURN false;
+END $$;
+CREATE FUNCTION wf_revision_private.wish_owner(x jsonb)
+RETURNS text LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE a jsonb:=x->'ak';
+BEGIN
+ IF jsonb_typeof(x) IS DISTINCT FROM 'object' OR NOT wf_revision_private.extra_id_ok(x->'id')
+    OR jsonb_typeof(x->'t') IS DISTINCT FROM 'string' OR length(x->>'t')>4096
+    OR coalesce(jsonb_typeof(x->'shop'),'string') NOT IN ('string','null') OR length(coalesce(x->>'shop',''))>4096
+    OR coalesce(jsonb_typeof(x->'done'),'boolean')<>'boolean'
+    OR coalesce(jsonb_typeof(x->'doneAt'),'null') NOT IN ('number','null')
+    OR coalesce(jsonb_typeof(x->'at'),'number')<>'number'
+    OR coalesce(jsonb_typeof(x->'need'),'string')<>'string' OR coalesce(jsonb_typeof(x->'notes'),'string')<>'string' THEN
+   RETURN 'review';
+ END IF;
+ IF a IS NULL THEN RETURN 'wf'; END IF;
+ IF jsonb_typeof(a) IS DISTINCT FROM 'object' THEN RETURN 'review'; END IF;
+ IF a->'dir'='"in"'::jsonb THEN RETURN 'cost'; END IF;
+ IF a->'dir'='"out"'::jsonb AND coalesce(jsonb_typeof(a->'on'),'boolean')='boolean'
+    AND coalesce(jsonb_typeof(a->'pub'),'boolean')='boolean' THEN
+   RETURN CASE WHEN coalesce((a->>'on')::boolean,false) OR coalesce((a->>'pub')::boolean,false) THEN 'sent' ELSE 'wf' END;
+ END IF;
+ RETURN 'review';
+END $$;
+CREATE FUNCTION wf_revision_private.wish_rows(p_board jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE result jsonb;
+BEGIN
+ IF jsonb_typeof(p_board->'meta') IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ result:=coalesce(p_board#>'{meta,wish}','[]'::jsonb);
+ IF jsonb_typeof(result) IS DISTINCT FROM 'array'
+    OR EXISTS(SELECT FROM jsonb_array_elements(result) a WHERE jsonb_typeof(a) IS DISTINCT FROM 'object'
+      OR NOT wf_revision_private.extra_id_ok(a->'id'))
+    OR (SELECT count(DISTINCT a->>'id') FROM jsonb_array_elements(result) a)<>jsonb_array_length(result) THEN RETURN NULL; END IF;
+ RETURN result;
+END $$;
+CREATE FUNCTION wf_revision_private.wish_intent_ok(c jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE k text:=c->>'kind';
+BEGIN
+ IF jsonb_typeof(c) IS DISTINCT FROM 'object' OR NOT wf_revision_private.extra_id_ok(c->'id') OR k IS NULL THEN RETURN false; END IF;
+ RETURN CASE k
+   WHEN 'create_wish' THEN c-ARRAY['kind','id','t','shop']='{}'::jsonb AND wf_revision_private.extra_uuid(c->'id')
+     AND wf_revision_private.extra_string_ok(c->'t',500,false) AND wf_revision_private.extra_string_ok(c->'shop',80,true)
+   WHEN 'set_wish_shop' THEN c-ARRAY['kind','id','shop']='{}'::jsonb AND wf_revision_private.extra_string_ok(c->'shop',80,true)
+   WHEN 'edit_wish_detail' THEN c-ARRAY['kind','id','need','notes']='{}'::jsonb AND wf_revision_private.wish_need_ok(c->'need')
+     AND wf_revision_private.wish_text_ok(c->'notes',4000,true)
+   WHEN 'set_wish_done' THEN c-ARRAY['kind','id','on']='{}'::jsonb AND jsonb_typeof(c->'on')='boolean'
+   WHEN 'remove_wish' THEN c-ARRAY['kind','id']='{}'::jsonb
+   ELSE false END;
+END $$;
+-- p_clock is the statement's own millisecond clock; the fence recomputes it.
+CREATE FUNCTION wf_revision_private.wish_apply(p_board jsonb,c jsonb,p_clock bigint)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE k text:=c->>'kind'; a jsonb; pos int; x jsonb; y jsonb; who text;
+BEGIN
+ IF NOT coalesce(wf_revision_private.wish_intent_ok(c),false) OR p_clock IS NULL
+    OR p_clock NOT BETWEEN 1 AND 9007199254740991 THEN RETURN NULL; END IF;
+ a:=wf_revision_private.wish_rows(p_board);
+ IF a IS NULL THEN RETURN NULL; END IF;
+ SELECT (ord-1)::int,q INTO pos,x FROM jsonb_array_elements(a) WITH ORDINALITY z(q,ord) WHERE q->>'id'=c->>'id';
+ IF k='create_wish' THEN
+   IF FOUND THEN RETURN NULL; END IF;
+   a:=a||jsonb_build_array(jsonb_build_object('id',c->'id','shop',c->'shop','t',c->'t','at',p_clock,'done',false));
+ ELSE
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   who:=wf_revision_private.wish_owner(x);
+   IF k='set_wish_shop' THEN
+     IF who NOT IN ('wf','cost') OR coalesce(x->>'shop','')=c->>'shop' THEN RETURN NULL; END IF;
+     y:=jsonb_set(x,'{shop}',c->'shop',true);
+   ELSIF k='edit_wish_detail' THEN
+     IF who NOT IN ('wf','cost','sent') THEN RETURN NULL; END IF;
+     y:=x||jsonb_build_object('need',c->'need','notes',c->'notes');
+     IF coalesce(x->>'need','')=c->>'need' AND coalesce(x->>'notes','')=c->>'notes' THEN RETURN NULL; END IF;
+   ELSIF k='set_wish_done' THEN
+     IF who NOT IN ('wf','sent') OR coalesce((x->>'done')::boolean,false)=(c->>'on')::boolean THEN RETURN NULL; END IF;
+     y:=x||jsonb_build_object('done',c->'on','doneAt',CASE WHEN (c->>'on')::boolean THEN to_jsonb(p_clock) ELSE 'null'::jsonb END);
+   ELSE
+     IF who NOT IN ('wf','sent') THEN RETURN NULL; END IF;
+     RETURN jsonb_set(p_board,'{meta,wish}',a-pos,true);
+   END IF;
+   a:=jsonb_set(a,ARRAY[pos::text],y,false);
+ END IF;
+ RETURN jsonb_set(p_board,'{meta,wish}',a,true);
+END $$;
+-- Reconstruct exactly one typed transition from the row diff, at this
+-- statement's clock. No sibling, wishFlow or other metadata change passes.
+CREATE FUNCTION wf_revision_private.wish_change_ok(p_old jsonb,p_new jsonb)
+RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE a jsonb; z jsonb; n int; m int; pos int; cnt int; x jsonb; y jsonb; c jsonb;
+ clock bigint:=floor(extract(epoch FROM statement_timestamp())*1000)::bigint;
+BEGIN
+ IF p_old#-'{meta,wish}' IS DISTINCT FROM p_new#-'{meta,wish}' THEN RETURN false; END IF;
+ a:=wf_revision_private.wish_rows(p_old);z:=wf_revision_private.wish_rows(p_new);
+ IF a IS NULL OR z IS NULL OR a=z THEN RETURN false; END IF;
+ n:=jsonb_array_length(a);m:=jsonb_array_length(z);
+ IF m=n+1 THEN
+   y:=z->n;
+   RETURN coalesce(wf_revision_private.wish_apply(p_old,jsonb_build_object('kind','create_wish','id',y->'id','t',y->'t','shop',y->'shop'),clock)=p_new,false);
+ ELSIF m=n-1 THEN
+   FOR pos IN 0..n-1 LOOP
+     IF wf_revision_private.wish_apply(p_old,jsonb_build_object('kind','remove_wish','id',(a->pos)->'id'),clock)=p_new THEN RETURN true; END IF;
+   END LOOP;
+ ELSIF m=n THEN
+   SELECT count(*),min((l.ord-1)::int) INTO cnt,pos
+    FROM jsonb_array_elements(a) WITH ORDINALITY l(q,ord) JOIN jsonb_array_elements(z) WITH ORDINALITY r(q,ord) USING(ord)
+    WHERE l.q IS DISTINCT FROM r.q;
+   IF cnt<>1 THEN RETURN false; END IF;
+   x:=a->pos;y:=z->pos;
+   IF x->'id' IS DISTINCT FROM y->'id' THEN RETURN false; END IF;
+   FOREACH c IN ARRAY ARRAY[
+     jsonb_build_object('kind','set_wish_shop','id',y->'id','shop',y->'shop'),
+     jsonb_build_object('kind','edit_wish_detail','id',y->'id','need',y->'need','notes',y->'notes'),
+     jsonb_build_object('kind','set_wish_done','id',y->'id','on',y->'done')] LOOP
+     IF wf_revision_private.wish_apply(p_old,c,clock)=p_new THEN RETURN true; END IF;
+   END LOOP;
+ END IF;
+ RETURN false;
+END $$;
+CREATE FUNCTION wf_revision_private.wish_projection(p_board jsonb)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE a jsonb:=wf_revision_private.wish_rows(p_board); result jsonb;
+BEGIN
+ IF a IS NULL THEN RETURN NULL; END IF;
+ SELECT coalesce(jsonb_agg(CASE WHEN wf_revision_private.wish_owner(x)='review'
+     THEN jsonb_build_object('id',x->'id','owner','review')
+     ELSE jsonb_build_object('id',x->'id','owner',wf_revision_private.wish_owner(x),'t',x->'t',
+       'shop',coalesce(x->>'shop',''),'done',coalesce((x->>'done')::boolean,false),
+       'need',coalesce(x->'need','""'::jsonb),'notes',coalesce(x->'notes','""'::jsonb)) END ORDER BY ord),'[]'::jsonb)
+   INTO result FROM jsonb_array_elements(a) WITH ORDINALITY q(x,ord);
+ RETURN result;
+END $$;
+REVOKE ALL ON FUNCTION wf_revision_private.wish_text_ok(jsonb,int,boolean),wf_revision_private.wish_need_ok(jsonb),
+ wf_revision_private.wish_owner(jsonb),wf_revision_private.wish_rows(jsonb),wf_revision_private.wish_intent_ok(jsonb),
+ wf_revision_private.wish_apply(jsonb,jsonb,bigint),wf_revision_private.wish_change_ok(jsonb,jsonb),
+ wf_revision_private.wish_projection(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION wf_revision_private.wish_text_ok(jsonb,int,boolean),wf_revision_private.wish_need_ok(jsonb),
+ wf_revision_private.wish_owner(jsonb),wf_revision_private.wish_rows(jsonb),wf_revision_private.wish_intent_ok(jsonb),
+ wf_revision_private.wish_apply(jsonb,jsonb,bigint),wf_revision_private.wish_change_ok(jsonb,jsonb),
+ wf_revision_private.wish_projection(jsonb) TO wf_revision_writer;
+CREATE FUNCTION public.wf_rev_read_wishlist(p_board text)
+RETURNS TABLE(owner_id uuid,board_id text,epoch uuid,revision bigint,payload jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ SELECT s.owner_id,s.board_id,s.epoch,i.revision,jsonb_build_object('items',wf_revision_private.wish_projection(b.payload))
+ FROM wf_revision_private.read_scope(p_board) s
+ JOIN wf_revision_private.inventory i ON (i.user_id,i.board_id)=(s.owner_id,s.board_id)
+ LEFT JOIN public.weekly_focus_entries b ON b.user_id=s.owner_id AND b.board_id=s.board_id AND b.item_key='__board' AND NOT b.removed
+ WHERE s.mode='mixed'
+$$;
+REVOKE ALL ON FUNCTION public.wf_rev_read_wishlist(text) FROM PUBLIC,anon,authenticated,service_role;
+ALTER FUNCTION public.wf_rev_read_wishlist(text) OWNER TO wf_revision_writer;
+GRANT EXECUTE ON FUNCTION public.wf_rev_read_wishlist(text) TO authenticated;
+
 -- Routine and place state is separate from definitions. Require exact
 -- reviewed board AND row revisions and today's server-local date. The
 -- caller cannot replace whole state, alter streaks, or submit backdating.
@@ -4171,13 +4346,14 @@ BEGIN
  IF actor IS NULL OR nullif(p_board,'') IS NULL OR p_epoch IS NULL OR p_operation IS NULL
     OR p_base IS NULL OR p_base NOT BETWEEN 1 AND 9007199254740990
     OR jsonb_typeof(p_change) IS DISTINCT FROM 'object'
-    OR kind IS NULL OR kind NOT IN ('move_flow','rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','attach_goal_chat','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','create_schedule','set_schedule_done','remove_schedule','sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','create_chat','create_vault','import_tapal','refresh_tapal','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline')
+    OR kind IS NULL OR kind NOT IN ('move_flow','rename_goal','rename_group','create_goal','create_group','set_goal','set_group','set_lead','add_goal_link','attach_goal_chat','set_link_off','edit_goal_link','remove_goal_link','create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item','set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin','create_schedule','set_schedule_done','remove_schedule','sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank','set_group_archived','restore_record','trash_record','set_chat_star','edit_record','create_record_folder','set_record_folder_hue','rename_record_folder','remove_record_folder','swap_records','create_chat','create_vault','import_tapal','refresh_tapal','append_timeline','append_inbox','append_inbox_batch','set_timeline_done','set_timeline_loc','edit_timeline_text','edit_inbox_text','delete_timeline','delete_inbox','set_inbox_day','set_inbox_loc','move_inbox_to_timeline','create_wish','set_wish_shop','edit_wish_detail','set_wish_done','remove_wish')
     OR (kind<>'move_flow' AND (jsonb_typeof(p_change->'id') IS DISTINCT FROM 'string' OR nullif(btrim(target_id),'') IS NULL))
     OR (kind='move_flow' AND jsonb_typeof(p_change->'rows') IS DISTINCT FROM 'array')
     OR (kind IN ('create_schedule','set_schedule_done','remove_schedule') AND NOT coalesce(wf_revision_private.schedule_intent_ok(p_change),false))
     OR (kind IN ('sphere_add','sphere_place','sphere_orbit','sphere_remove','set_sphere_nomination','set_target_done','set_app_rank') AND NOT coalesce(wf_revision_private.sphere_intent_ok(p_change),false))
     OR (kind IN ('set_routine_done','set_place_check','set_place_plan','reset_place_checks','answer_place_checkin') AND NOT coalesce(wf_revision_private.activity_intent_ok(p_change),false))
     OR (kind IN ('create_board_extra','edit_board_extra','remove_board_link','append_routine_link','edit_routine_link','remove_routine_link','append_place_item','edit_place_item') AND NOT coalesce(wf_revision_private.extra_intent_ok(p_change),false))
+    OR (kind IN ('create_wish','set_wish_shop','edit_wish_detail','set_wish_done','remove_wish') AND NOT coalesce(wf_revision_private.wish_intent_ok(p_change),false))
     OR (kind IN ('rename_goal','rename_group','create_goal','create_group') AND
       ((p_change-ARRAY['kind','id','name'])<>'{}'::jsonb
        OR jsonb_typeof(p_change->'name') IS DISTINCT FROM 'string' OR new_name<>btrim(new_name)
@@ -4488,6 +4664,21 @@ BEGIN
    UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
       WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
    IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Board definition change not confirmed'; END IF;
+ ELSIF kind IN ('create_wish','set_wish_shop','edit_wish_detail','set_wish_done','remove_wish') THEN
+   SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
+     AND x.item_key='__board' AND NOT x.removed FOR UPDATE;
+   IF NOT FOUND OR e.revision>=9007199254740991 THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   changed:=wf_revision_private.wish_apply(e.payload,p_change,floor(extract(epoch FROM statement_timestamp())*1000)::bigint);
+   IF changed IS NULL OR NOT wf_revision_private.wish_change_ok(e.payload,changed)
+      THEN RETURN QUERY SELECT 'blocked'::text,b.revision; RETURN; END IF;
+   SELECT x,(ord-1)::int INTO retained,pos FROM jsonb_array_elements(wf_revision_private.wish_rows(e.payload)) WITH ORDINALITY q(x,ord) WHERE x->>'id'=target_id;
+   -- The exact prior item, including its Cost link, stays in the private
+   -- receipt; no other wish, wishFlow or board metadata is copied.
+   retained:=jsonb_build_object('section','wish','id',target_id,'previous',retained,'previousPresent',(retained IS NOT NULL),
+      'position',pos,'sectionPresent',(e.payload#>'{meta,wish}' IS NOT NULL));
+   UPDATE public.weekly_focus_entries x SET payload=changed,updated_at=statement_timestamp()
+      WHERE x.user_id=actor AND x.board_id=p_board AND x.item_key='__board' RETURNING x.payload,x.revision INTO actual,next_version;
+   IF actual IS DISTINCT FROM changed OR next_version IS DISTINCT FROM e.revision+1 THEN RAISE EXCEPTION 'Wishlist change not confirmed'; END IF;
  ELSIF kind IN ('rename_record_folder','remove_record_folder') THEN
    SELECT * INTO e FROM public.weekly_focus_entries x WHERE x.user_id=actor AND x.board_id=p_board
      AND x.item_key='__board' AND NOT x.removed FOR UPDATE;

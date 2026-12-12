@@ -40,16 +40,16 @@ test("CC rereads the desired flag after a conflict and sends only the owned fiel
   assert.equal(reads,2);
 });
 
-test("hosted revision transport uses only the twenty-seven namespaced endpoint contracts",async()=>{
+test("hosted revision transport uses only the twenty-eight namespaced endpoint contracts",async()=>{
   const {hostedRevisionClient}=await import("../js/wf-revision-mount.mjs");
   const calls=[],native={rpc(name,args){calls.push({name,args});return {setHeader(k,v){return {k,v};}};}};
   const client=hostedRevisionClient(native),names=["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity","read_schedule","read_sphere","read_flow"];
+    "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_wishlist","read_board_activity","read_schedule","read_sphere","read_flow"];
   for(const name of names)assert.deepEqual(client.rpc(name,{p_board:"b"}).setHeader("Authorization","Bearer pinned"),{k:"Authorization",v:"Bearer pinned"});
   assert.deepEqual(calls.map(x=>x.name),names.map(n=>"wf_rev_"+n));
   for(const name of ["reflect_cc","read_cc","akatsuki_consume","enroll","wf_rev_complete","from"])
     assert.throws(()=>client.rpc(name,{}),/Unsupported hosted revision endpoint/);
-  assert.equal(calls.length,27);assert.equal(client.from,undefined);
+  assert.equal(calls.length,28);assert.equal(client.from,undefined);
 });
 
 
@@ -1185,3 +1185,39 @@ test("Calendar projection is scope/day-bound and supports only the observed occu
 require("./task-sphere.cjs");
 
 require("./task-flow.cjs");
+
+test("Wishlist ownership: board-owned fields only, Cost-forwarded actions held, strict projection",async()=>{
+  const {validWishChange,wishActionAllowed,validAncillaryChange,eligibleAncillaryChange,validateWishlist}=await import("../js/wf-revision-mount.mjs");
+  const scope={owner:OWNER,board:"weekly",epoch:EPOCH},observed={revision:7,payload:{}};
+  const item=(id,owner,extra={})=>({id,owner,t:"Item "+id,shop:"",done:false,need:"",notes:"",...extra});
+  const payload={items:[item("own","wf",{shop:"Daiso"}),item("cost_9","cost",{need:"2026-12-20",notes:"From Cost"}),
+    item("sent","sent",{done:true}),{id:"broken",owner:"review"}]};
+  const row={owner_id:OWNER,board_id:scope.board,epoch:EPOCH,revision:7,payload};
+  assert.deepEqual(validateWishlist([row],scope,observed),payload);
+  assert.deepEqual(validateWishlist([{...row,payload:{items:null}}],scope,observed),{items:null});
+  const good=[{kind:"create_wish",id:EPOCH,t:"Batteries",shop:""},{kind:"create_wish",id:EPOCH,t:"Tape",shop:"Daiso"},
+    {kind:"set_wish_shop",id:"own",shop:""},{kind:"set_wish_shop",id:"own",shop:"Muji"},
+    {kind:"edit_wish_detail",id:"own",need:"2026-12-31",notes:"Two\nlines"},{kind:"edit_wish_detail",id:"own",need:"",notes:""},
+    {kind:"set_wish_done",id:"own",on:true},{kind:"remove_wish",id:"own"}];
+  for(const c of good){assert(validWishChange(c),JSON.stringify(c));assert(validAncillaryChange(c));assert(eligibleAncillaryChange(observed,c));}
+  for(const c of [{kind:"create_wish",id:"not-a-uuid",t:"x",shop:""},{kind:"create_wish",id:EPOCH,t:"",shop:""},
+    {kind:"create_wish",id:EPOCH,t:" padded",shop:""},{kind:"create_wish",id:EPOCH,t:"x".repeat(501),shop:""},
+    {kind:"create_wish",id:EPOCH,t:"x",shop:"s".repeat(81)},{kind:"create_wish",id:EPOCH,t:"x"},
+    {kind:"create_wish",id:EPOCH,t:"x",shop:"",done:true},{kind:"set_wish_shop",id:"own",shop:"a\nb"},
+    {kind:"edit_wish_detail",id:"own",need:"2026-02-30",notes:""},{kind:"edit_wish_detail",id:"own",need:"tomorrow",notes:""},
+    {kind:"edit_wish_detail",id:"own",need:"",notes:"bad\u0000"},{kind:"edit_wish_detail",id:"own",need:""},
+    {kind:"set_wish_done",id:"own",on:"true"},{kind:"remove_wish",id:"own",ak:{}},{kind:"remove_wish",id:""},
+    {kind:"set_wish_plan",id:"own",shop:"x"}])
+    assert(!validAncillaryChange(c),JSON.stringify(c));
+  assert.deepEqual(["set_wish_shop","edit_wish_detail","set_wish_done","remove_wish"].map(k=>wishActionAllowed("wf",k)),[true,true,true,true]);
+  assert.deepEqual(["set_wish_shop","edit_wish_detail","set_wish_done","remove_wish"].map(k=>wishActionAllowed("cost",k)),[true,true,false,false]);
+  assert.deepEqual(["set_wish_shop","edit_wish_detail","set_wish_done","remove_wish"].map(k=>wishActionAllowed("sent",k)),[false,true,true,true]);
+  assert.deepEqual(["set_wish_shop","edit_wish_detail","set_wish_done","remove_wish"].map(k=>wishActionAllowed("review",k)),[false,false,false,false]);
+  assert.equal(wishActionAllowed("__proto__","set_wish_shop"),false);
+  for(const bad of [{...row,owner_id:OTHER},{...row,epoch:OTHER},{...row,revision:8},{...row,payload:{items:[],extra:true}},
+    {...row,payload:{items:[item("a","wf"),item("a","wf")]}},{...row,payload:{items:[{...item("a","wf"),ak:{dir:"in"}}]}},
+    {...row,payload:{items:[item("a","owner")]}},{...row,payload:{items:[{id:"a",owner:"review",t:"leak"}]}},
+    {...row,payload:{items:[item("a","wf",{done:"no"})]}},{...row,payload:{items:{}}}])
+    assert.throws(()=>validateWishlist([bad],scope,observed),/Wishlist needs review/);
+  assert.throws(()=>validateWishlist([row,row],scope,observed),/Wishlist needs review/);
+});
