@@ -99,6 +99,10 @@ def check_mounted_revision(connect,browser):
     board_extras={"links":[{"id":"old-personal","t":"SYNTHETIC Personal link","url":"C:\\Synthetic\\Project"}],
         "routines":[{"id":"old-routine","name":"SYNTHETIC Routine","cat":"","mode":"personal","days":[1,3],"links":[{"label":"Original","url":"https://example.invalid/routine"}]}],
         "places":[{"id":"old-place","name":"SYNTHETIC Place","coords":[10,20],"ask":None,"items":[{"id":"old-item","t":"Original item"}]}]}
+    wishlist=[{"id":"own","owner":"wf","t":"SYNTHETIC Batteries","shop":"Daiso","done":False,"need":"","notes":""},
+        {"id":"cost_9","owner":"cost","t":"SYNTHETIC Cost milk","shop":"","done":False,"need":"","notes":""},
+        {"id":"sent","owner":"sent","t":"SYNTHETIC Sent pens","shop":"Muji","done":False,"need":"","notes":""},
+        {"id":"broken","owner":"review"}]
     activity_day="2026-12-08"
     activity_state={"old-routine":{"revision":1,"done":False,"streak":2,"recent":["2026-12-07"]},
         "old-place":{"revision":1,"plan":None,"askedDate":None,"done":{"old-item":True,"retired-item":True}}}
@@ -618,7 +622,7 @@ def check_mounted_revision(connect,browser):
                         first_drop_after.remove(dropped)
                         return {"data":None,"error":{"message":"Synthetic first-use acknowledgment lost"}}
                     return {"data":[dict(status="applied",version=current+1)],"error":None}
-                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_board_extras","read_board_activity"):
+                if name in ("read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_board_extras","read_wishlist","read_board_activity"):
                     assert owner==FIRST and board==MIXED and (owner,board) not in held_scopes
                     e,v,_=db.execute("select * from wf_activation.read_lifecycle(%s)",(board,)).fetchone()
                     current=v+len(ancillary_receipts)+sum(1 for x in private_receipts.values() if x["applied"])
@@ -709,6 +713,8 @@ def check_mounted_revision(connect,browser):
                                 canUnplan=a["plan"]==activity_day,canReset=any(i["done"] for i in items),canYes=due,canNo=due)))
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,
                             payload=dict(day=activity_day,routines=routines,places=places))],"error":None}
+                    if name=="read_wishlist":
+                        return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload={"items":json.loads(json.dumps(wishlist))})],"error":None}
                     if name=="read_board_extras":
                         return {"data":[dict(owner_id=owner,board_id=board,epoch=str(e),revision=current,payload=json.loads(json.dumps(board_extras)))],"error":None}
                     if name=="read_special_details":
@@ -788,6 +794,19 @@ def check_mounted_revision(connect,browser):
                                 a["askedDate"]=activity_day
                                 if c["on"]: a["plan"]=activity_day
                         a["revision"]+=1
+                    elif c["kind"] in ("create_wish","set_wish_shop","edit_wish_detail","set_wish_done","remove_wish"):
+                        if c["kind"]=="create_wish":
+                            assert not any(x["id"]==c["id"] for x in wishlist)
+                            wishlist.append(dict(id=c["id"],owner="wf",t=c["t"],shop=c["shop"],done=False,need="",notes=""))
+                        else:
+                            item=next(x for x in wishlist if x["id"]==c["id"])
+                            allowed={"wf":{"set_wish_shop","edit_wish_detail","set_wish_done","remove_wish"},
+                                     "cost":{"set_wish_shop","edit_wish_detail"},"sent":{"edit_wish_detail","set_wish_done","remove_wish"}}
+                            assert c["kind"] in allowed.get(item["owner"],set()),c
+                            if c["kind"]=="set_wish_shop": item["shop"]=c["shop"]
+                            elif c["kind"]=="edit_wish_detail": item.update(need=c["need"],notes=c["notes"])
+                            elif c["kind"]=="set_wish_done": item["done"]=c["on"]
+                            else: wishlist.remove(item)
                     elif c["kind"] in ("create_board_extra","edit_board_extra","remove_board_link","append_routine_link","edit_routine_link","remove_routine_link","append_place_item","edit_place_item"):
                         section=c["section"]
                         a=board_extras[section]
@@ -2239,6 +2258,52 @@ def check_mounted_revision(connect,browser):
         status(pc,"Mixed checklist ready · other records retained")
         assert json.loads(read_key(pc,mixed_key))["operations"]==[]
         assert "Revised existing item" not in pc.evaluate("JSON.stringify(localStorage)")
+        # Wishlist: on demand; Cost-forwarded actions have no control at all.
+        assert not any(c[1]=="read_wishlist" for c in calls)
+        def load_wishlist():
+            click(pc,"Load Wishlist")
+            status(pc,"Mixed checklist ready · other records retained")
+        load_wishlist()
+        assert "SYNTHETIC Batteries" not in pc.evaluate("JSON.stringify(localStorage)")
+        for label in ("Mark bought: SYNTHETIC Cost milk","Remove: SYNTHETIC Cost milk","Save shop: SYNTHETIC Sent pens",
+                      "Mark bought: broken","Remove: broken","Save details: broken"):
+            expect(pc.get_by_role("button",name=label,exact=True)).to_have_count(0)
+        expect(pc.get_by_role("button",name="Save shop: SYNTHETIC Cost milk",exact=True)).to_have_count(1)
+        pc.get_by_label("New Wishlist item",exact=True).fill("Browser tape")
+        pc.get_by_label("Shop (blank for Unsorted)",exact=True).fill("Daiso")
+        ancillary_drop_reply.add("create_wish")
+        click(pc,"Add Wishlist item")
+        expect(pc.locator("#revision-mount-status")).to_contain_text("Mixed checklist held")
+        original_wish=[c for c in calls if c[1]=="change_ancillary"][-1]
+        assert json.loads(read_key(pc,mixed_key))["operations"][0]["intent"]["change"]["kind"]=="create_wish"
+        click(pc,"Sync checklists")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [c for c in calls if c[1]=="change_ancillary"][-1]==original_wish
+        assert [x.get("t") for x in wishlist][-1]=="Browser tape" and wishlist[-1]["shop"]=="Daiso"
+        load_wishlist()
+        click(pc,"Mark bought: SYNTHETIC Sent pens")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert next(x for x in wishlist if x["id"]=="sent")["done"] is True
+        load_wishlist()
+        pc.get_by_label("Shop: SYNTHETIC Cost milk",exact=True).fill("Supermarket")
+        click(pc,"Save shop: SYNTHETIC Cost milk")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_wishlist()
+        pc.get_by_label("Needed by (YYYY-MM-DD): SYNTHETIC Batteries",exact=True).fill("2026-02-30")
+        click(pc,"Save details: SYNTHETIC Batteries")
+        expect(pc.get_by_text("Invalid input; the Wishlist has not changed.")).to_have_count(1)
+        pc.get_by_label("Needed by (YYYY-MM-DD): SYNTHETIC Batteries",exact=True).fill("2026-12-31")
+        pc.get_by_label("Notes: SYNTHETIC Batteries",exact=True).fill("AA size")
+        click(pc,"Save details: SYNTHETIC Batteries")
+        status(pc,"Mixed checklist ready · other records retained")
+        load_wishlist()
+        pc.once("dialog",lambda d:d.accept())
+        click(pc,"Remove: SYNTHETIC Batteries")
+        status(pc,"Mixed checklist ready · other records retained")
+        assert [x["id"] for x in wishlist][:3]==["cost_9","sent","broken"]
+        assert next(x for x in wishlist if x["id"]=="cost_9")=={"id":"cost_9","owner":"cost","t":"SYNTHETIC Cost milk","shop":"Supermarket","done":False,"need":"","notes":""}
+        assert json.loads(read_key(pc,mixed_key))["operations"]==[]
+        print("PASS mounted Wishlist ownership: on-demand load, no controls for Cost replies/plans or review items, lost-acknowledgment replay, done/shop/details/remove")
         # State details are explicitly loaded; replay the original intent
         # after a lost acknowledgement, and never duplicate today's mark.
         assert not any(c[1]=="read_board_activity" for c in calls)

@@ -25,7 +25,7 @@ const validBinding=(x,owner,board)=>object(x)&&x.owner_id===owner&&x.board_id===
 // Public Data API endpoints have an application-owned namespace; internal
 // fixture names and the shared hub are never passed through this adapter.
 const HOSTED_RPC=new Set(["read_scope","read_mount","list_mount_boards","read_lifecycle","read_entry",
-  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_board_activity","read_schedule","read_sphere","read_flow"]);
+  "complete","edit_task","edit_advanced","change_lifecycle","apply_roadmap","ordinary_lifecycle","list_inventory_boards","read_mixed","read_ancillary","change_ancillary","read_record_labels","read_special_details","read_record_editor","read_record_layout","read_private_fields","private_record","read_tapal_refs","read_board_extras","read_wishlist","read_board_activity","read_schedule","read_sphere","read_flow"]);
 export function hostedRevisionClient(client) {
   if(!client||typeof client.rpc!=="function")throw Error("Verified revision RPC client required");
   return Object.freeze({readTapal(context){return readTapalRows(client,context);},rpc(name,args){
@@ -551,6 +551,41 @@ export function validateBoardExtras(rows,{owner,board,epoch},observed){
   }
   return copy(p);
 }
+// Wishlist ownership. Only fields the original app keeps on this board are
+// writable; anything it forwards to Cost stays held (see the installer).
+const wishKinds=["create_wish","set_wish_shop","edit_wish_detail","set_wish_done","remove_wish"];
+const WISH_ALLOWED=Object.freeze({wf:["set_wish_shop","edit_wish_detail","set_wish_done","remove_wish"],
+  cost:["set_wish_shop","edit_wish_detail"],sent:["edit_wish_detail","set_wish_done","remove_wish"],review:[]});
+export function wishActionAllowed(owner,kind){return Object.prototype.hasOwnProperty.call(WISH_ALLOWED,owner)&&WISH_ALLOWED[owner].includes(kind);}
+const wishNotes=v=>typeof v==="string"&&v===v.trim()&&Array.from(v).length<=4000&&!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(v);
+const wishNeed=v=>v===""||typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&!Number.isNaN(Date.parse(v+"T00:00:00Z"))&&
+  new Date(v+"T00:00:00Z").toISOString().slice(0,10)===v;
+export function validWishChange(c){
+  if(!object(c)||!wishKinds.includes(c.kind)||!extraId(c.id))return false;
+  const keys=Object.keys(c).sort().join(",");
+  switch(c.kind){
+    case "create_wish":return keys==="id,kind,shop,t"&&uuid(c.id)&&extraString(c.t,500)&&extraString(c.shop,80,true);
+    case "set_wish_shop":return keys==="id,kind,shop"&&extraString(c.shop,80,true);
+    case "edit_wish_detail":return keys==="id,kind,need,notes"&&wishNeed(c.need)&&wishNotes(c.notes);
+    case "set_wish_done":return keys==="id,kind,on"&&typeof c.on==="boolean";
+    default:return keys==="id,kind";
+  }
+}
+export function validateWishlist(rows,{owner,board,epoch},observed){
+  const row=Array.isArray(rows)&&rows.length===1?rows[0]:null,p=row?.payload;
+  const fail=()=>{throw Error("Wishlist needs review");};
+  if(!object(row)||row.owner_id!==owner||row.board_id!==board||row.epoch!==epoch||row.revision!==observed?.revision||
+    !object(p)||Object.keys(p).join(",")!=="items")fail();
+  const a=p.items;if(a===null)return copy(p);
+  if(!Array.isArray(a)||a.some(x=>!object(x)||!extraId(x.id))||new Set(a.map(x=>x.id)).size!==a.length)fail();
+  for(const x of a){
+    const keys=Object.keys(x).sort().join(",");
+    if(x.owner==="review"){if(keys!=="id,owner")fail();continue;}
+    if(!["wf","cost","sent"].includes(x.owner)||keys!=="done,id,need,notes,owner,shop,t"||typeof x.done!=="boolean"||
+      [x.t,x.shop,x.need,x.notes].some(v=>typeof v!=="string"))fail();
+  }
+  return copy(p);
+}
 const activityKinds=["set_routine_done","set_place_check","set_place_plan","reset_place_checks","answer_place_checkin"];
 export function validBoardActivityChange(c){
   if(!object(c)||!activityKinds.includes(c.kind)||!extraId(c.id)||!c.day||!validDay(c.day)||!version(c.base)||c.base>=Number.MAX_SAFE_INTEGER)return false;
@@ -638,6 +673,7 @@ export function validAncillaryChange(change){
   if(scheduleKinds.includes(change.kind))return validScheduleChange(change);
   if(activityKinds.includes(change.kind))return validBoardActivityChange(change);
   if(extraKinds.includes(change.kind))return validBoardExtraChange(change);
+  if(wishKinds.includes(change.kind))return validWishChange(change);
   if(specialKinds.includes(change.kind)){
     if(!specialId(change.id))return false;
     switch(change.kind){
@@ -871,7 +907,7 @@ export function eligibleAncillaryChange(row,change){
   const p=row.payload;
   // Definition details are deliberately not durable. The typed writer
   // rechecks exact section/identity/field under the original revision.
-  if(change.kind==="move_flow"||activityKinds.includes(change.kind)||extraKinds.includes(change.kind)||scheduleKinds.includes(change.kind)||SPHERE_KINDS.includes(change.kind))return object(p);
+  if(change.kind==="move_flow"||activityKinds.includes(change.kind)||extraKinds.includes(change.kind)||wishKinds.includes(change.kind)||scheduleKinds.includes(change.kind)||SPHERE_KINDS.includes(change.kind))return object(p);
   if(specialKinds.includes(change.kind)){
     const list=p?.specialState?.[timelineKind(change.kind)?"timeline":"inbox"];
     if(!list||list.revision>=Number.MAX_SAFE_INTEGER)return false;
@@ -954,7 +990,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     throw Error("Verified mixed-board scope required");
   const openedAt=new Date();
   let calendarDay=[String(openedAt.getFullYear()).padStart(4,"0"),String(openedAt.getMonth()+1).padStart(2,"0"),String(openedAt.getDate()).padStart(2,"0")].join("-");
-  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,boardActivity=null,calendarSchedule=null,sphereDetails=null,flowDetails=null,goalChatPicker=null,operations=[],handoffState={clear:false};
+  let disposed=false,busy=false,error="",rows=[],ancillary=null,recordLabels=null,recordEditor=null,recordLayout=null,privateEditor=null,specialDetails=null,boardExtras=null,wishlist=null,boardActivity=null,calendarSchedule=null,sphereDetails=null,flowDetails=null,goalChatPicker=null,operations=[],handoffState={clear:false};
   const inScope=()=>!disposed&&current();
   const guard=()=>{if(!inScope()||!online())throw Error("Connect with the verified mixed-board account");};
   const scope={client,owner,board,epoch,token,current:inScope};
@@ -985,7 +1021,8 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(recordLayout&&recordLayout.revision!==observed.revision)recordLayout=null;
     if(privateEditor&&privateEditor.revision!==observed.revision)privateEditor=null;
     if(specialDetails&&specialDetails.revision!==observed.revision)specialDetails=null;
-    if(boardExtras&&boardExtras.revision!==observed.revision)boardExtras=null;
+    if(boardExtras&&boardExtras.revision!==observed.revision)boardExtras=null;wishlist=null;
+    if(wishlist&&wishlist.revision!==observed.revision)wishlist=null;
     if(boardActivity&&boardActivity.revision!==observed.revision)boardActivity=null;
     if(calendarSchedule&&calendarSchedule.revision!==observed.revision)calendarSchedule=null;
     if(sphereDetails&&sphereDetails.revision!==observed.revision)sphereDetails=null;
@@ -1079,7 +1116,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   }
   async function run(action){
     if(!inScope()||busy)return false;
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;wishlist=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;paint();
     try{
       guard();handoffState=await handoff.capture();guard();
       await refreshRows();
@@ -1118,6 +1155,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
   const recordsPanel=add("div","","mixed-records");
   const specialPanel=add("div","","mixed-special");
   const extraPanel=add("div","","mixed-board-extras");
+  const wishPanel=add("div","","mixed-wishlist");
   const activityPanel=add("div","","mixed-board-activity");
   const calendarPanel=add("div","","mixed-calendar");
   const spherePanel=add("div","","mixed-sphere");
@@ -1421,6 +1459,62 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       }
     }
   }
+  function paintWishlist(){
+    const title=document.createElement("strong");title.textContent="Wishlist";wishPanel.append(title);
+    taskControl(wishPanel,"Load Wishlist",ready(),revealWishlist);
+    if(!wishlist||wishlist.revision!==ancillary.revision)return;
+    const observed=ancillary,items=wishlist.details.items;
+    const note=document.createElement("p");
+    note.textContent="Board items only. Cost requests are answered in Cost; a request sent to Cost keeps its shop plan there. Shop runs are unchanged.";
+    wishPanel.append(note);
+    taskControl(wishPanel,"Hide Wishlist",ready(),()=>{wishlist=null;paint();});
+    if(items===null){const held=document.createElement("p");held.textContent="The original Wishlist is malformed; held without repair.";wishPanel.append(held);return;}
+    function field(box,label,value){
+      const l=document.createElement("label"),i=document.createElement("input");
+      l.textContent=label+" ";i.setAttribute("aria-label",label);i.setAttribute("autocomplete","off");i.value=value;l.append(i);box.append(l);return i;
+    }
+    function form(parent,label,build,make){
+      const box=document.createElement("div");parent.append(box);
+      const args=build(box),message=document.createElement("p");message.setAttribute("role","status");box.append(message);
+      taskControl(box,label,ready(),()=>{
+        const change=make(args);
+        if(!validAncillaryChange(change)){message.textContent="Invalid input; the Wishlist has not changed.";return;}
+        retainNewRecord(observed,change,message);
+      });
+    }
+    form(wishPanel,"Add Wishlist item",box=>[field(box,"New Wishlist item",""),field(box,"Shop (blank for Unsorted)","")],
+      ([t,shop])=>({kind:"create_wish",id:crypto.randomUUID(),t:t.value.trim(),shop:shop.value.trim()}));
+    const owners={wf:"Weekly Focus",cost:"Requested by Cost · Cost answers ticks and removal",
+      sent:"Sent to Cost · shop plan belongs to Cost",review:"Needs review · held"};
+    if(!items.length){const empty=document.createElement("p");empty.textContent="No Wishlist items yet.";wishPanel.append(empty);}
+    for(const x of items){
+      const line=document.createElement("section"),heading=document.createElement("strong"),who=document.createElement("p");
+      const name=x.owner==="review"?x.id:x.t||"(untitled)";
+      heading.textContent=name+(x.done?" · bought":"")+(x.shop?" · "+x.shop:"");who.textContent=owners[x.owner];
+      line.append(heading,who);wishPanel.append(line);
+      const can=k=>wishActionAllowed(x.owner,k);
+      if(can("set_wish_done"))
+        taskControl(line,(x.done?"Reopen: ":"Mark bought: ")+name,ready(),()=>submitAncillary(observed,{kind:"set_wish_done",id:x.id,on:!x.done}));
+      if(can("set_wish_shop"))
+        form(line,"Save shop: "+name,box=>field(box,"Shop: "+name,x.shop),i=>({kind:"set_wish_shop",id:x.id,shop:i.value.trim()}));
+      if(can("edit_wish_detail"))
+        form(line,"Save details: "+name,box=>[field(box,"Needed by (YYYY-MM-DD): "+name,x.need),field(box,"Notes: "+name,x.notes)],
+          ([need,notes])=>({kind:"edit_wish_detail",id:x.id,need:need.value.trim(),notes:notes.value.trim()}));
+      if(can("remove_wish"))
+        taskControl(line,"Remove: "+name,ready(),()=>{
+          if(confirm("Remove this Wishlist item? The original is retained in the private operation receipt."))submitAncillary(observed,{kind:"remove_wish",id:x.id});
+        });
+    }
+  }
+  function revealWishlist(){
+    if(!ready())return;
+    run(async()=>{
+      if(!handoffState.clear||operations.length||!ancillary)throw Error("Wishlist held");
+      await admitMixed();
+      const details=validateWishlist(await scopedRead(scope,"read_wishlist",{p_board:board}),scope,ancillary);
+      guard();wishlist={revision:ancillary.revision,details};
+    });
+  }
   function revealExtras(){
     if(!ready())return;
     run(async()=>{
@@ -1507,7 +1601,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     if(privateCreateSlots.includes(slot)&&(!observed.payload.recordCreate.vault||
       observed.payload.recordState.records.some(r=>r.id===id)))return;
     const operation=crypto.randomUUID();
-    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;paint();
+    busy=true;error="";recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;wishlist=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;paint();
     status.textContent="Submitting private replacement online…";
     let failed=false;
     try{
@@ -1582,7 +1676,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     // Keep the form attached until the write is confirmed so a storage
     // refusal cannot erase the user's input.
     status.textContent=SPHERE_KINDS.includes(change.kind)?"Retaining Sphere change…":scheduleKinds.includes(change.kind)?"Retaining calendar change…":newRecordKinds.includes(change.kind)?"Retaining new record draft…":
-      ["edit_record","refresh_tapal"].includes(change.kind)?"Retaining record edit draft…":specialKinds.includes(change.kind)?"Retaining Timeline/Inbox draft…":extraKinds.includes(change.kind)?"Retaining board definition draft…":"Retaining record layout draft…";
+      ["edit_record","refresh_tapal"].includes(change.kind)?"Retaining record edit draft…":specialKinds.includes(change.kind)?"Retaining Timeline/Inbox draft…":extraKinds.includes(change.kind)?"Retaining board definition draft…":wishKinds.includes(change.kind)?"Retaining Wishlist change…":"Retaining record layout draft…";
     sync.disabled=true;
     const controls=Array.from(message.parentElement.querySelectorAll("input,select,textarea,button")).filter(el=>!el.disabled);
     for(const el of controls)el.disabled=true;
@@ -1770,10 +1864,10 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     keep.disabled=busy||!online()||!!error||!handoffState.clear;
     evidence.hidden=!handoffState.captures;
     raw.value=JSON.stringify(handoffState.history||handoffState.rows||[],null,2);
-    list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();extraPanel.replaceChildren();activityPanel.replaceChildren();
-    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;}
+    list.replaceChildren();metadata.replaceChildren();recordsPanel.replaceChildren();specialPanel.replaceChildren();extraPanel.replaceChildren();wishPanel.replaceChildren();activityPanel.replaceChildren();
+    if(!online()||busy||error){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;wishlist=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;}
     flowPanel.replaceChildren();
-    if(ancillary){paintFlow();paintBoardExtras();paintBoardActivity();paintCalendar();paintSphere();}
+    if(ancillary){paintFlow();paintBoardExtras();paintWishlist();paintBoardActivity();paintCalendar();paintSphere();}
     if(ancillary){
       const heading=document.createElement("strong");heading.textContent="Timeline and Inbox";specialPanel.append(heading);
       const state=ancillary.payload.specialState;
@@ -2340,7 +2434,7 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
     else if(!handoffState.clear)status.textContent="Review retained legacy evidence before editing.";
     else if(operations.length)status.textContent=isPrivateOp(op)?
       (op.status==="review"?"Private replacement not saved · acknowledge and re-enter if needed":"Private replacement receipt pending · sync to resolve"):
-      (op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record","refresh_tapal",...newRecordKinds,...recordLayoutKinds,...specialKinds,...goalLinkKinds,...extraKinds,...activityKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
+      (op.status==="review"?"Review needed: ":"Pending: ")+(["edit_record","refresh_tapal",...newRecordKinds,...recordLayoutKinds,...specialKinds,...goalLinkKinds,...extraKinds,...wishKinds,...activityKinds].includes(op?.intent?.change?.kind)?"Private record draft retained; sync or review before continuing.":JSON.stringify(op));
     else status.textContent="Mixed checklist ready · other records retained";
   }
   sync.onclick=()=>run();
@@ -2360,11 +2454,11 @@ export function createMixedCompletionView({client,owner,board,epoch,token,curren
       else await tasks.review(id,row.revision,false);
     });
   }};
-  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;if(online())run();else paint();}};
+  const wake=()=>{if(inScope()){recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;wishlist=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;if(online())run();else paint();}};
   window.addEventListener("online",wake);window.addEventListener("offline",wake);
   run();
   return Object.freeze({refresh:()=>run(),pendingCount:()=>operations.length+(handoffState.clear?0:1),
-    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
+    dispose(){disposed=true;recordLabels=null;recordEditor=null;recordLayout=null;privateEditor=null;specialDetails=null;boardExtras=null;wishlist=null;boardActivity=null;calendarSchedule=null;sphereDetails=null;flowDetails=null;goalChatPicker=null;window.removeEventListener("online",wake);window.removeEventListener("offline",wake);host.replaceChildren();}});
 }
 
 export function createMountedRevisionView({client,owner,board,epoch,token,current,host,engine,

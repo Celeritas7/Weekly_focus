@@ -315,7 +315,7 @@ def check_hosted_candidate(admin,connect,pwd):
       has_function_privilege('anon',p.oid,'EXECUTE'),has_function_privilege('service_role',p.oid,'EXECUTE')
       from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where n.nspname='public' and left(p.proname,7)='wf_rev_' order by p.proname""").fetchall()
-    assert len(endpoints)==27
+    assert len(endpoints)==28
     assert all(row[1:]==("wf_revision_writer",True,["search_path=pg_catalog"],True,False,False) for row in endpoints),endpoints
     assert not admin.execute("""select has_table_privilege('authenticated','wf_revision_private.receipts','SELECT'),
           has_table_privilege('authenticated','wf_revision_private.enrollment','INSERT'),
@@ -1892,6 +1892,7 @@ def check_hosted_candidate(admin,connect,pwd):
     print("PASS A2C authoritative scope disposition: owner-isolated legacy/revision/held, incomplete enrollment and retained private evidence holds")
     check_ordinary_lifecycle(admin,connect)
     check_goal_chat_attachments(admin,connect)
+    check_wishlist_ownership(admin,connect)
     check_special_first_use(admin,connect)
     check_calendar_schedule(admin,connect)
     check_sphere_order(admin,connect)
@@ -3085,3 +3086,158 @@ def check_ordinary_lifecycle(admin,connect):
                 assert "ordinary-"+label in names(db)
     assert admin.execute("select count(*) from wf_revision_private.ordinary_boards where retire_operation is not null").fetchone()==(1,)
     print("PASS A2C ordinary lifecycle: explicit owner-scoped creation, atomic busy refusal, empty new-board retirement, no physical deletion, retained evidence, stale-writer fence and cross-owner isolation")
+
+
+def check_wishlist_ownership(admin,connect):
+    """Wishlist ownership on the original meta.wish; disposable synthetic data."""
+    import time
+    board="mixed-wishlist"
+    card={"id":ITEM,"name":"Wishlist fixture"}
+    cost_link={"dir":"in","id":"9","addr":None,"t0":"Milk x2","s0":"","v":"c1",
+               "meta":{"source":"cost","budget_cap":300,"currency":"JPY","expense_id":None}}
+    sent_link={"dir":"out","on":True,"pub":True,"st":"sent","owner":FIRST,"board":board}
+    wishes=[
+        {"id":"own","shop":"Daiso","t":"Batteries","at":5,"done":False,"extension":{"retain":True}},
+        {"id":"cost_9","shop":"","t":"Milk x2","at":6,"done":False,"need":"","notes":"From Cost","ak":cost_link},
+        {"id":"sent","shop":"Muji","t":"Pens","at":7,"done":False,"ak":sent_link},
+        {"id":"withdrawn","shop":"","t":"Glue","at":8,"done":False,"ak":{"dir":"out","on":False,"pub":False,"st":"rejected"}},
+        {"id":"migrated","t":"Old Life request","done":True,"doneAt":4,"need":"2026-11-01","notes":""},
+        {"id":"broken","t":{"not":"text"}},
+        {"id":"odd-link","shop":"","t":"Odd","at":9,"done":False,"ak":"in"},
+    ]
+    original={"meta":{"goals":[],"wish":wishes,"wishFlow":{"name":"Next run","stops":["Daiso"]},
+                      "places":[{"id":"p1","name":"Daiso"}],"retain":{"unknown":True}},"targetOrder":[ITEM],"u":5}
+    def seed(owner,name,document):
+        admin.execute("insert into public.weekly_focus_inventory(user_id,board_id,apps) values(%s,%s,%s::jsonb)",
+                      (owner,name,json.dumps([card])))
+        for key,payload in [(ITEM,{"subtasks":[],"notes":"Keep project"}),("__board",document)]:
+            admin.execute("insert into public.weekly_focus_entries(user_id,board_id,item_key,payload) values(%s,%s,%s,%s::jsonb)",
+                          (owner,name,key,json.dumps(payload)))
+        admin.execute("insert into wf_revision_private.enrollment values(%s,%s,%s)",(owner,name,EPOCH))
+        admin.execute("insert into wf_revision_private.inventory(user_id,board_id,revision,created,projects) values(%s,%s,1,true,%s::jsonb)",
+                      (owner,name,json.dumps({ITEM:card})))
+    with admin.transaction():
+        seed(FIRST,board,original)
+        seed(SECOND,board,{"meta":{"wish":[{"id":"foreign","shop":"","t":"Foreign","at":1,"done":False}]}})
+        seed(FIRST,board+"-dup",{"meta":{"wish":[wishes[0],wishes[0]]}})
+        seed(FIRST,board+"-absent",{"meta":{"goals":[],"links":[]},"u":2})
+        seed(FIRST,board+"-scalar",{"meta":{"wish":{"id":"own"}}})
+    def saved(db,name=board,owner=FIRST):
+        return db.execute("select revision,payload from public.weekly_focus_entries where user_id=%s and board_id=%s and item_key='__board'",(owner,name)).fetchone()
+    def apply(db,n,base,change,name=board,epoch=EPOCH):
+        return db.execute("select * from public.wf_rev_change_ancillary(%s,%s,%s,%s,%s::jsonb)",
+                          (name,epoch,UUID(int=n),base,json.dumps(change))).fetchone()
+    def read(db,name=board):
+        return db.execute("select * from public.wf_rev_read_wishlist(%s)",(name,)).fetchone()
+    with connect("authenticator") as db:
+        with auth_request(db):
+            assert db.execute("select mode from public.wf_rev_read_scope(%s)",(board,)).fetchone()==("mixed",)
+            denied(db,"select wf_revision_private.wish_owner('{}')")
+            denied(db,"select wf_revision_private.wish_apply('{}','{}',1)")
+            row=read(db)
+            assert row[:4]==(UUID(FIRST),board,EPOCH,1)
+            view=lambda id,owner,t,shop="",done=False,need="",notes="":dict(id=id,owner=owner,t=t,shop=shop,done=done,need=need,notes=notes)
+            assert row[4]=={"items":[view("own","wf","Batteries","Daiso"),view("cost_9","cost","Milk x2",notes="From Cost"),
+                view("sent","sent","Pens","Muji"),view("withdrawn","wf","Glue"),
+                view("migrated","wf","Old Life request",done=True,need="2026-11-01"),
+                {"id":"broken","owner":"review"},{"id":"odd-link","owner":"review"}]},row[4]
+            text=json.dumps(row[4])
+            assert "retain" not in text and "budget_cap" not in text and "Next run" not in text and "not" not in text.replace("notes","")
+            assert read(db,board+"-dup")[4]=={"items":None}
+            assert read(db,board+"-scalar")[4]=={"items":None}
+            assert read(db,board+"-absent")[4]=={"items":[]}
+            assert read(db,"legacy") is None
+            new_id=str(UUID(int=7001))
+            for n,bad in enumerate((
+                {"kind":"create_wish","id":"own-2","t":"x","shop":""},
+                {"kind":"create_wish","id":new_id,"t":"","shop":""},
+                {"kind":"create_wish","id":new_id,"t":" padded","shop":""},
+                {"kind":"create_wish","id":new_id,"t":"x"*501,"shop":""},
+                {"kind":"create_wish","id":new_id,"t":"x","shop":"s"*81},
+                {"kind":"create_wish","id":new_id,"t":"x","shop":"","at":1},
+                {"kind":"create_wish","id":new_id,"t":"x","shop":"","ak":{"dir":"out","on":True}},
+                {"kind":"set_wish_shop","id":"own","shop":"a\nb"},
+                {"kind":"set_wish_shop","id":"own","shop":None},
+                {"kind":"edit_wish_detail","id":"own","need":"2026-02-30","notes":""},
+                {"kind":"edit_wish_detail","id":"own","need":"soon","notes":""},
+                {"kind":"edit_wish_detail","id":"own","need":"","notes":"bad\u0001"},
+                {"kind":"edit_wish_detail","id":"own","need":""},
+                {"kind":"set_wish_done","id":"own","on":"true"},
+                {"kind":"set_wish_done","id":"own","on":True,"doneAt":1},
+                {"kind":"remove_wish","id":"own","hide":True},
+                {"kind":"set_wish_plan","id":"sent","shop":"Daiso"},
+            ),7100):
+                assert apply(db,n,1,bad)==("refused",None),bad
+            for n,(id,change) in enumerate((
+                ("cost_9",{"kind":"set_wish_done","on":True}),          # replies to Cost
+                ("cost_9",{"kind":"remove_wish"}),                       # cancels at Cost
+                ("sent",{"kind":"set_wish_shop","shop":"Daiso"}),        # Cost plan owns the shop
+                ("broken",{"kind":"edit_wish_detail","need":"","notes":"x"}),
+                ("odd-link",{"kind":"remove_wish"}),
+                ("own",{"kind":"set_wish_shop","shop":"Daiso"}),         # no-op
+                ("own",{"kind":"set_wish_done","on":False}),             # no-op
+                ("migrated",{"kind":"edit_wish_detail","need":"2026-11-01","notes":""}),  # no-op
+                ("missing",{"kind":"remove_wish"}),
+            ),7130):
+                assert apply(db,n,1,{**change,"id":id})==("blocked",1),(id,change)
+            assert apply(db,7140,1,{"kind":"create_wish","id":new_id,"t":"x","shop":""},name=board+"-dup")==("blocked",1)
+            assert apply(db,7141,1,{"kind":"remove_wish","id":"own"},name=board+"-scalar")==("blocked",1)
+            assert apply(db,7142,1,{"kind":"remove_wish","id":"foreign"})==("blocked",1)
+            assert apply(db,7143,1,{"kind":"remove_wish","id":"own"},epoch=UUID(int=1))==("refused",None)
+            assert apply(db,7144,0,{"kind":"remove_wish","id":"own"})==("refused",None)
+            assert saved(db)==(1,original)
+            for key in ("own","cost_9"):
+                denied(db,"""update public.weekly_focus_entries set payload=jsonb_set(payload,'{meta,wish,1,done}','true')
+                  where user_id=%s and board_id=%s and item_key='__board'""",(FIRST,board))
+            expected=json.loads(json.dumps(original))
+            w={x["id"]:x for x in expected["meta"]["wish"]}
+            before_ms=int(time.time()*1000)-5000
+            commands=[
+              ({"kind":"create_wish","id":new_id,"t":"Tape","shop":"Daiso"},None),
+              ({"kind":"set_wish_shop","id":"own","shop":""},lambda: w["own"].update(shop="")),
+              ({"kind":"edit_wish_detail","id":"own","need":"2026-12-31","notes":"Two\nlines"},lambda: w["own"].update(need="2026-12-31",notes="Two\nlines")),
+              ({"kind":"set_wish_shop","id":"cost_9","shop":"Supermarket"},lambda: w["cost_9"].update(shop="Supermarket")),
+              ({"kind":"edit_wish_detail","id":"cost_9","need":"2026-12-20","notes":""},lambda: w["cost_9"].update(need="2026-12-20",notes="")),
+              ({"kind":"edit_wish_detail","id":"sent","need":"","notes":"Blue ink"},lambda: w["sent"].update(need="",notes="Blue ink")),
+              ({"kind":"set_wish_done","id":"sent","on":True},"sent-done"),
+              ({"kind":"set_wish_done","id":"withdrawn","on":True},"withdrawn-done"),
+              ({"kind":"set_wish_done","id":"withdrawn","on":False},lambda: w["withdrawn"].update(done=False,doneAt=None)),
+              ({"kind":"set_wish_done","id":"migrated","on":False},lambda: w["migrated"].update(done=False,doneAt=None)),
+              ({"kind":"set_wish_shop","id":"withdrawn","shop":"Daiso"},lambda: w["withdrawn"].update(shop="Daiso")),
+              ({"kind":"remove_wish","id":"own"},"own-removed"),
+            ]
+            for i,(change,_) in enumerate(commands):
+                assert apply(db,7200+i,1+i,change)==("applied",2+i),change
+            after_ms=int(time.time()*1000)+5000
+            base=1+len(commands)
+            assert apply(db,7200,1,commands[0][0])==("replayed",2)
+            assert apply(db,7200,1,{**commands[0][0],"t":"Other"})==("id-reused",base)
+            rev,actual=saved(db)
+            assert rev==1+len(commands)
+            got={x["id"]:x for x in actual["meta"]["wish"]}
+            created=got[new_id]
+            assert set(created)=={"id","shop","t","at","done"} and created["t"]=="Tape" and created["shop"]=="Daiso" and created["done"] is False
+            assert before_ms<=created["at"]<=after_ms
+            for _,effect in commands[1:]:
+                if callable(effect): effect()
+            assert got["sent"]["done"] is True and before_ms<=got["sent"]["doneAt"]<=after_ms
+            w["sent"].update(done=True,doneAt=got["sent"]["doneAt"])
+            removed=w.pop("own")
+            expected["meta"]["wish"]=[w[x["id"]] for x in wishes if x["id"] in w]+[created]
+            assert actual==expected,(actual,expected)
+            assert got["cost_9"]["ak"]==cost_link and got["sent"]["ak"]==sent_link
+            assert actual["meta"]["wishFlow"]==original["meta"]["wishFlow"] and actual["meta"]["retain"]=={"unknown":True}
+            assert apply(db,7298,base-1,{"kind":"remove_wish","id":"sent"})==("conflict",base)
+            assert apply(db,7299,base,{"kind":"create_wish","id":new_id,"t":"Again","shop":""})==("blocked",base)
+            # A Cost request stays held for ticks/removal even after local edits.
+            assert apply(db,7300,base,{"kind":"set_wish_done","id":"cost_9","on":True})==("blocked",base)
+            assert apply(db,7301,1,{"kind":"create_wish","id":str(UUID(int=7002)),"t":"First","shop":""},name=board+"-absent")==("applied",2)
+            absent=saved(db,board+"-absent")
+            assert absent[1]["meta"]["links"]==[] and [x["t"] for x in absent[1]["meta"]["wish"]]==["First"]
+            assert saved(db,owner=SECOND) is None
+    assert saved(admin,owner=SECOND)[0]==1
+    receipt=admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=7200+len(commands)-1),)).fetchone()[0]
+    assert receipt=={"section":"wish","id":"own","previous":{**removed},"previousPresent":True,"position":0,"sectionPresent":True},receipt
+    created_receipt=admin.execute("select retained from wf_revision_private.receipts where operation=%s",(UUID(int=7301),)).fetchone()[0]
+    assert created_receipt["previousPresent"] is False and created_receipt["sectionPresent"] is False
+    print("PASS A2C Wishlist ownership: board-owned add/shop/details/done/remove, Cost replies and Cost shop plans held, links and shop runs retained, exact clock fence, receipts and replay")
