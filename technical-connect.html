@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Connect Japanese study</title></head>
+<body>
+  <main style="max-width:34rem;margin:3rem auto;padding:1rem;font:1rem/1.6 system-ui">
+    <h1>Connect Japanese study</h1>
+    <p>Use your approved study account to connect Japanese vocabulary. Your Weekly Focus account stays separate.</p>
+    <label for="key">Study connection public key</label><br>
+    <input id="key" autocomplete="off" spellcheck="false" style="width:100%">
+    <p><button id="connect">Connect with Google</button> <button id="check">Check connection</button></p>
+    <p id="status" role="status">Your notes and pending changes stay on this device.</p>
+    <a href="index.html">Back to Weekly Focus</a>
+  </main>
+  <script src="js/vendor/supabase-2.119.0.js"></script>
+  <script type="module" src="js/ol3c/connect.mjs"></script>
+</body>
+</html>

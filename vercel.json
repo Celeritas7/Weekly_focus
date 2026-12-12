@@ -1,5 +1,13 @@
 {
   "rewrites": [
-    { "source": "/code", "destination": "/share.html" }
-  ]
+    {
+      "source": "/code",
+      "destination": "/share.html"
+    }
+  ],
+  "git": {
+    "deploymentEnabled": {
+      "ol3c-technical-compatibility": false
+    }
+  }
 }
