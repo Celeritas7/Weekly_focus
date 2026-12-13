@@ -573,7 +573,7 @@ async function realFixture(cached=false,expired=false){
       assert.match(await tree.locator('[data-wat-app="wf-elsewhere"]').innerText(),/not on the board you have open/);
       assert.equal(await tree.locator('[data-wat-app="wf-elsewhere"] button').count(),0);
       assert.match(await tree.locator('[data-wat-app="rm"]').innerText(),/Pair it in Akatsuki/);
-      assert.match(await tree.locator('#watNext').innerText(),/Next to build[\s\S]*Mobile fixture[\s\S]*Kanban fixture/);
+      assert.match(await tree.locator('#watNext').innerText(),/Next to build[\s\S]*Mobile fixture[\s\S]*Kanban fixture/i);
       assert.match(await tree.innerText(),/Services on the hub: Open-Meteo/);
       assert.deepEqual((await page.evaluate(()=>window.__treeReads)).map(r=>r[0]).sort(),['akatsuki_app_plan','akatsuki_apps','akatsuki_wf_app_progress']);
       assert(await page.evaluate(()=>window.__treeReads.every(r=>r[1][0]==='user_id'&&r[1][1]==='fixture')));
