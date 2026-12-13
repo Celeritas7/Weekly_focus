@@ -1,0 +1,97 @@
+/* ============================================================
+   Weekly Focus v213 — App tree (Sphere → App tree)
+   Akatsuki at the root, one branch per status, apps as leaves.
+   Phone: one column, branches hang down a rail from the root.
+   Desktop: branches side by side under the root, like an org chart.
+   ============================================================ */
+#sphereAppTree[hidden] { display: none; }
+.wat { background: var(--canvas); color: var(--ink); font-family: var(--font); padding: 22px 0 36px; }
+.wat *, .wat *::before, .wat *::after { box-sizing: border-box; }
+.wat :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.wat-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+.wat-top { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px 24px; margin-bottom: 14px; }
+.wat-eyebrow { font-size: 11px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; color: var(--brand); }
+.wat-top h2 { margin: 4px 0 0; font-size: clamp(26px, 4vw, 34px); font-weight: 800; letter-spacing: -.02em; }
+.wat-sub { margin: 6px 0 0; color: var(--mid); font-size: 14px; max-width: 60ch; line-height: 1.45; }
+.wat-sub a { color: var(--brand); font-weight: 700; }
+.wat-right { display: flex; flex-wrap: wrap; gap: 8px; }
+.wat-tally { padding: 6px 10px; border: 1px solid var(--hair); border-radius: 999px; background: var(--card); font-size: 13px; color: var(--mid); }
+.wat-tally b { color: var(--ink); }
+
+.wat-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.wat-status { flex: 1 1 220px; margin: 0; font-size: 14px; color: var(--mid); min-height: 1.4em; }
+.wat-status.is-warn { color: var(--pri-h); font-weight: 600; }
+
+.wat-next { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 16px; padding: 10px 14px; border-radius: 12px; background: var(--brand-soft); }
+.wat-next[hidden] { display: none; }
+.wat-next-k { font-size: 12px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--brand); }
+.wat-next ol { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding-left: 18px; font-weight: 700; font-size: 14px; }
+
+/* ---------------- the tree ---------------- */
+.wat-tree[hidden] { display: none; }
+.wat-tree { --rail: var(--brand-line, var(--hair-2, #c9c9d6)); }
+.wat-root { position: relative; display: inline-flex; align-items: center; gap: 10px; padding: 10px 16px 10px 12px; border-radius: 14px;
+  background: var(--ink); color: var(--canvas); box-shadow: var(--shadow-card); z-index: 1; }
+.wat-root-mark { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: var(--brand); color: #fff; font-size: 18px; }
+.wat-root b { display: block; font-size: 17px; }
+.wat-root small { display: block; font-size: 12px; opacity: .75; }
+
+.wat-branches, .wat-leaves { list-style: none; margin: 0; padding: 0; }
+.wat-branches { position: relative; margin: 0 0 0 28px; padding-top: 6px; border-left: 2px solid var(--rail); }
+.wat-branch { position: relative; padding: 14px 0 6px 22px; }
+.wat-branch::before { content: ""; position: absolute; left: 0; top: 30px; width: 18px; border-top: 2px solid var(--rail); }
+/* the rail stops at the last branch's elbow */
+.wat-branch:last-child::after { content: ""; position: absolute; left: -2px; top: 32px; bottom: 0; border-left: 2px solid var(--canvas); }
+.wat-branch-head { display: inline-flex; align-items: center; gap: 8px; margin: 0 0 8px; padding: 5px 12px; border-radius: 999px; font-size: 14px; font-weight: 800;
+  background: var(--card); border: 1px solid var(--hair); }
+.wat-branch-head b { min-width: 22px; padding: 1px 7px; border-radius: 999px; background: var(--fill, var(--hair)); font-size: 12px; text-align: center; }
+.wat-branch[data-wat-status="ongoing"] .wat-branch-head { background: var(--brand-soft); border-color: var(--brand); color: var(--brand); }
+.wat-branch[data-wat-status="paused"] .wat-branch-head { color: var(--mid); }
+.wat-branch[data-wat-status="done"] .wat-branch-head { color: var(--mid); }
+.wat-branch[data-wat-status="unset"] .wat-branch-head { border-style: dashed; color: var(--mid); }
+
+.wat-leaves { display: flex; flex-direction: column; gap: 8px; margin-left: 10px; padding-left: 14px; border-left: 2px solid var(--rail); }
+.wat-leaf { position: relative; display: flex; align-items: stretch; gap: 0; background: var(--card); border: 1px solid var(--hair); border-radius: 12px; box-shadow: 0 1px 3px rgba(20,20,40,.06); }
+.wat-leaf::before { content: ""; position: absolute; left: -16px; top: 22px; width: 14px; border-top: 2px solid var(--rail); }
+.wat-leaf.is-pending { border-style: dashed; }
+.wat-open { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border: 0; background: transparent; text-align: left; font: inherit; color: inherit; border-radius: 12px; }
+button.wat-open { cursor: pointer; }
+button.wat-open:hover { background: var(--brand-soft); }
+.wat-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.wat-pos { flex: none; display: grid; place-items: center; min-width: 24px; height: 24px; padding: 0 6px; border-radius: 999px; background: var(--ink); color: var(--canvas); font-size: 12px; font-weight: 800; }
+.wat-pos-done { background: var(--fill, var(--hair)); color: var(--mid); }
+.wat-name { font-size: 16px; font-weight: 800; overflow-wrap: anywhere; }
+.wat-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.wat-tag { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; background: var(--fill, var(--hair)); color: var(--ink); }
+.wat-pri-high { background: color-mix(in oklab, var(--pri-h) 18%, transparent); color: var(--pri-h); }
+.wat-pri-medium { background: color-mix(in oklab, var(--pri-m) 20%, transparent); color: var(--ink); }
+.wat-pri-low { background: color-mix(in oklab, var(--pri-l) 20%, transparent); color: var(--ink); }
+.wat-five { background: oklch(0.93 0.07 85); color: oklch(0.45 0.11 70); }
+.wat-pending { background: transparent; border: 1px dashed var(--pri-h); color: var(--pri-h); }
+.wat-meta { font-size: 13px; color: var(--mid); }
+.wat-views { flex: none; display: flex; flex-direction: column; border-left: 1px solid var(--hair); }
+.wat-view { flex: 1 1 0; min-height: 44px; min-width: 74px; padding: 0 12px; border: 0; background: transparent; font: inherit; font-size: 13px; font-weight: 700; color: var(--brand); cursor: pointer; }
+.wat-view + .wat-view { border-top: 1px solid var(--hair); }
+.wat-view:hover { background: var(--brand-soft); }
+.wat-view:first-child { border-top-right-radius: 12px; }
+.wat-view:last-child { border-bottom-right-radius: 12px; }
+.wat-services { margin: 14px 0 0; font-size: 13px; color: var(--mid); }
+
+/* ---------------- desktop: branches side by side under the root ---------------- */
+@media (min-width: 900px) {
+  .wat-tree { display: flex; flex-direction: column; align-items: center; }
+  .wat-branches { display: flex; align-items: flex-start; gap: 0; width: 100%; margin: 0; padding-top: 22px; border-left: 0; overflow-x: auto; }
+  .wat-branches::before { content: ""; position: absolute; left: 50%; top: 0; height: 22px; border-left: 2px solid var(--rail); }
+  .wat-branch { flex: 1 1 0; min-width: 230px; padding: 22px 8px 6px; }
+  /* the horizontal bar joins the branches; first and last stop at their centre */
+  .wat-branch::before { left: 0; right: 0; top: 0; width: auto; }
+  .wat-branch:first-child::before { left: 50%; }
+  .wat-branch:last-child::before { right: 50%; left: 0; }
+  .wat-branch:only-child::before { display: none; }
+  .wat-branch::after, .wat-branch:last-child::after { content: ""; position: absolute; left: 50%; top: 0; bottom: auto; height: 22px; border-left: 2px solid var(--rail); }
+  .wat-branch-head { display: flex; justify-content: center; width: max-content; margin: 0 auto 10px; }
+}
+
+@media (prefers-reduced-motion: reduce) { .wat * { transition: none !important; } }
+@media print { #sphereAppTree { display: none !important; } }

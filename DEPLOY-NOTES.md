@@ -1,3 +1,17 @@
+# v213 — App tree in the Sphere tab · built on v212
+
+Upload `index.html`, `js/wf-app-tree.js` (new), `css/wf-app-tree.css` (new), `js/weekly-focus-app.js` and `sw.js` (cache → `weekly-focus-v213`, `?v=213`). **No SQL ships with this build.** It reads what Akatsuki's R075 already created (`akatsuki_app_plan`, `akatsuki_wf_app_progress`) plus the Hub cards (`akatsuki_apps`).
+
+- Sphere has a third button, **App tree**, beside Sphere view and Week board. Akatsuki is the root; every app hangs off it under its status branch (Ongoing, Paused, Idea, Done, Status not set). Phone: one column down a rail. Desktop: branches side by side.
+- Each app shows its build order number, priority, Five place, "Contract pending" when it has no Hub card, and its Weekly Focus open/done tasks. "Next to build" lists the first three.
+- **Read only.** Status, priority, build order and name pairing are set in Akatsuki's Hub; Weekly Focus never writes them.
+- Tap an app (or its **Tree** / **Kanban** button) to open that project's own Tree and Kanban window.
+- Details: `docs/app-tree.md`. Tests: `node --test tests/app-tree.cjs`, `node tests/startup-browser.cjs`.
+
+Check: footer reads **build v213**; Sphere → App tree shows your apps; tap one and the Tree/Kanban window opens.
+
+---
+
 # v212 — Tree and Kanban views of one project · built on v211
 
 Upload `index.html`, `js/weekly-focus-app.js`, `js/wf-task-engine.js`, `css/weekly-focus.css` and `sw.js` (cache → `weekly-focus-v212`, `?v=212`). **No SQL ships with this build.**
