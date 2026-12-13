@@ -82,10 +82,10 @@
 <link rel="icon" href="icons/icon-192.png">
 <link rel="stylesheet" href="css/weekly-focus.css">
 <link rel="stylesheet" href="css/home-screens.css?v=153">
-<link rel="stylesheet" href="css/wf-code-browser.css?v=211">
-<link rel="stylesheet" href="css/wf-login.css?v=211">
-<link rel="stylesheet" href="css/wf-sphere-draft.css?v=211">
-<link rel="stylesheet" href="css/wf-detail-ui.css?v=211">
+<link rel="stylesheet" href="css/wf-code-browser.css?v=212">
+<link rel="stylesheet" href="css/wf-login.css?v=212">
+<link rel="stylesheet" href="css/wf-sphere-draft.css?v=212">
+<link rel="stylesheet" href="css/wf-detail-ui.css?v=212">
 <script defer src="js/vendor/supabase-2.119.0.js"></script>
 </head>
 <body data-mode="personal">
@@ -774,8 +774,15 @@
 
 <dialog id="taskDiagramDialog" class="wf-diagram-dialog" aria-labelledby="taskDiagramTitle">
   <div class="wf-diagram-head">
-    <div><div class="wf-diagram-kicker">Task tree diagram</div><h2 id="taskDiagramTitle"></h2></div>
+    <div><div class="wf-diagram-kicker" id="taskDiagramKicker">Task tree diagram</div><h2 id="taskDiagramTitle"></h2></div>
     <button type="button" class="tbtn" id="taskDiagramClose" autofocus>Close</button>
+  </div>
+  <div class="wf-view-bar">
+    <div class="wf-view-tabs" role="tablist" aria-label="Project view">
+      <button type="button" role="tab" id="taskViewTree" data-project-view="tree" aria-controls="taskDiagramViewport" aria-selected="true">Tree</button>
+      <button type="button" role="tab" id="taskViewKanban" data-project-view="kanban" aria-controls="taskKanban" aria-selected="false" tabindex="-1">Kanban</button>
+    </div>
+    <label class="wf-view-filter">Branch <select id="taskViewBranch" aria-label="Show branch"></select></label>
   </div>
   <div class="wf-diagram-summary"><strong id="taskDiagramSummary"></strong><span id="taskDiagramStatus" role="status"></span></div>
   <div class="wf-diagram-tools" role="toolbar" aria-label="Tree diagram controls">
@@ -790,27 +797,31 @@
   <div id="taskDiagramViewport" class="wf-diagram-viewport" tabindex="0" role="region" aria-label="Scrollable connected task diagram">
     <div id="taskDiagramStage"><div id="taskDiagramCanvas"></div></div>
   </div>
-  <div class="wf-diagram-foot"><span>◆ Checkpoint · ■ Branch · ○ Task</span><span>Scroll or swipe to explore. Close to use the existing checklist and task outline.</span></div>
+  <div id="taskKanban" class="wf-kanban" role="tabpanel" aria-labelledby="taskViewKanban" hidden>
+    <p id="taskKanbanAvail" class="wf-kanban-avail" role="status"></p>
+    <div id="taskKanbanBoard" class="wf-kanban-board" tabindex="-1"></div>
+  </div>
+  <div class="wf-diagram-foot" id="taskDiagramFoot"><span>◆ Checkpoint · ■ Branch · ○ Task</span><span>Scroll or swipe to explore. Close to use the existing checklist and task outline.</span></div>
 </dialog>
 
 <script defer src="js/config.js"></script>
 <script defer src="js/info-feeds.js"></script>
-<script defer src="js/akatsuki-client.js?v=211"></script>
-<script defer src="js/akatsuki-banner.js?v=211"></script>
-<script defer src="js/wf-purchase-adapter.js?v=211"></script>
+<script defer src="js/akatsuki-client.js?v=212"></script>
+<script defer src="js/akatsuki-banner.js?v=212"></script>
+<script defer src="js/wf-purchase-adapter.js?v=212"></script>
 <script async src="https://celeritas7.github.io/Akatsuki/js/akatsuki-broadcast.js?v=R085-SEC1"></script>
 <script async src="https://celeritas7.github.io/Akatsuki/js/akatsuki-broadcast-panel.js?v=a13dcb7-WF-UX"></script>
 <script defer src="js/wf-detail-ui.js?v=156"></script>
-<script defer src="js/wf-task-data.js?v=211"></script>
-<script defer src="js/wf-task-engine.js?v=211"></script>
-<script defer src="js/weekly-focus-app.js?v=211"></script>
+<script defer src="js/wf-task-data.js?v=212"></script>
+<script defer src="js/wf-task-engine.js?v=212"></script>
+<script defer src="js/weekly-focus-app.js?v=212"></script>
 <script defer src="js/wf-logos.js"></script>
-<script defer src="js/wf-sphere-draft.js?v=211"></script>
-<script defer src="js/wf-cc-bridge-v2.js?v=211"></script>
-<script defer src="js/wf-login.js?v=211"></script>
+<script defer src="js/wf-sphere-draft.js?v=212"></script>
+<script defer src="js/wf-cc-bridge-v2.js?v=212"></script>
+<script defer src="js/wf-login.js?v=212"></script>
 <script defer src="js/wf-code-hl.js"></script>
 <script defer src="js/wf-zip.js"></script>
-<script defer src="js/wf-code.js?v=211"></script>
+<script defer src="js/wf-code.js?v=212"></script>
 <script>
   // inject toolbar icons + labels (kept out of markup for clarity)
   (function () {

@@ -1,3 +1,16 @@
+# v212 — Tree and Kanban views of one project · built on v211
+
+Upload `index.html`, `js/weekly-focus-app.js`, `js/wf-task-engine.js`, `css/weekly-focus.css` and `sw.js` (cache → `weekly-focus-v212`, `?v=212`). **No SQL ships with this build.**
+
+- A full project card has **Tree diagram** and **Kanban** next to the Task tree outline. Both open one window with **Tree** and **Kanban** tabs and a shared **Branch** filter.
+- Kanban columns: **Open**, **Parked**, **Done** (Weekly Focus stores no "in progress"). One card per active task, with its parent path, due date and branch progress. Tap a title for the usual task details.
+- Moves use the existing actions: Mark done / Reopen, Park / Bring back, by button, keyboard or drag. Nested checklists stay read-only in production, as in the checklist.
+- Details: `docs/tree-and-kanban.md`. Tests: `node --test tests/task-engine.cjs`, `node tests/startup-browser.cjs`.
+
+Check: footer reads **build v212**; open a project card, switch Tree ↔ Kanban, mark a test task done and reopen it.
+
+---
+
 # v211 — Code tab: select several files and delete them together · built on v210
 
 Upload `js/wf-code.js`, `js/weekly-focus-app.js` (build number), `index.html` and `sw.js` (cache → `weekly-focus-v211`, `?v=211`). **No SQL ships with this build.**
