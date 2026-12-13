@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v213", BUILD_N = 213;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v214", BUILD_N = 214;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -9006,6 +9006,14 @@
       return revisionContext();
     },
     hasProject: function (id) { return !!itemById(id) && !!entries[id]; },
+    // v214: the tree's categories are the Week board's app groups (read only).
+    categories: function () {
+      return {
+        list: fgLive().map(function (g) { return { id: g.id, name: g.name, hue: fgHue(g), focus: !!g.focus }; }),
+        of: function (id) { return fgLiveOf(id).map(function (g) { return g.id; }); },
+        archived: function (id) { return fgArchived(id); }
+      };
+    },
     open: function (id, source, view) { openTaskDiagram(id, source, view === "kanban" ? "kanban" : "tree"); }
   };
   function showScreen(id, view) {
@@ -9390,6 +9398,7 @@
         var SD = window.__WF_SEED;
         state.apps = SD.apps || []; state.study = SD.study || []; state.office = SD.office || [];
         rebuildIndex(); entries = SD.entries || {}; targetOrder = SD.targets || []; meta = SD.meta || {};
+        if (SD.fg) { FG.groups = SD.fg.groups || []; FG.map = fgNormMap(SD.fg.map); FG_READY = true; }
         ENTER = true; refreshGroupLists(); renderAll();
         if (SD.previewSync) {
           previewSync = SD.previewSync;

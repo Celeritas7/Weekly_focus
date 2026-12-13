@@ -1,6 +1,9 @@
 /* ============================================================
    Weekly Focus v213 — App tree (Sphere → App tree)
    Akatsuki is the base and every app hangs off it as a branch.
+   v214: branches are the categories (Weekly Focus app groups) by
+   default, with each app's Hub status on its card; "Status" brings
+   back the v213 status branches. Vertical or horizontal layout.
    This is the same tree as Akatsuki's Hub (R075): the status,
    priority and build order Aniket sets there, apps without a Hub
    card marked "Contract pending", Weekly Focus task counts.
@@ -146,6 +149,33 @@
     };
   }
 
+  // v214: Akatsuki > category > app. cats = { list: [{id,name,hue,focus}] in the
+  // Week board's group order, of(itemId) -> live group ids, archived(itemId) }.
+  // An app in two groups shows under both, as on the Week board. Apps with no
+  // Weekly Focus app or no live group sit under "No category"; apps whose only
+  // groups are archived get their own branch so nothing drops out of the tree.
+  function byCategory(model, cats) {
+    cats = cats || {};
+    var list = Array.isArray(cats.list) ? cats.list : [], known = new Set(list.map(function (c) { return c.id; }));
+    var of = typeof cats.of === "function" ? cats.of : function () { return []; };
+    var archived = typeof cats.archived === "function" ? cats.archived : function () { return false; };
+    function nz(v, d) { return v == null ? d : v; }
+    function sort(a, b) { return nz(a.buildPos, 1e4) - nz(b.buildPos, 1e4) || a.name.localeCompare(b.name); }
+    var by = {}, none = [], arch = [];
+    (model && model.apps || []).forEach(function (a) {
+      var ids = a.wfItemId ? (of(a.wfItemId) || []).filter(function (id) { return known.has(id); }) : [];
+      if (ids.length) ids.forEach(function (id) { (by[id] = by[id] || []).push(a); });
+      else if (a.wfItemId && archived(a.wfItemId)) arch.push(a);
+      else none.push(a);
+    });
+    var out = list.map(function (c) {
+      return { id: c.id, label: String(c.name || "Untitled group"), hue: typeof c.hue === "number" ? c.hue : null, focus: !!c.focus, apps: (by[c.id] || []).slice().sort(sort) };
+    });
+    if (arch.length) out.push({ id: "archived", label: "In an archived group", hue: null, focus: false, apps: arch.sort(sort) });
+    if (none.length) out.push({ id: "none", label: "No category", hue: null, focus: false, apps: none.sort(sort) });
+    return out;
+  }
+
   /* ---------------- reads ---------------- */
   function classify(error) {
     var message = String(error && error.message || ""), code = String(error && error.code || "");
@@ -186,9 +216,22 @@
   }
 
   var root = null, host = null, model = null, owner = null, status = "idle", message = "", savedAt = null, request = 0;
+  var VIEW_KEY = "wf_app_tree_view", view = readView();
+  function readView() {
+    var v = {};
+    try { v = JSON.parse(localStorage.getItem(VIEW_KEY) || "{}") || {}; } catch (e) {}
+    return { group: v.group === "status" ? "status" : "category", layout: v.layout === "horizontal" ? "horizontal" : "vertical" };
+  }
+  function saveView() { try { localStorage.setItem(VIEW_KEY, JSON.stringify(view)); } catch (e) {} }
+  function categories() {
+    var c = null;
+    try { c = host && typeof host.categories === "function" ? host.categories() : null; } catch (e) { c = null; }
+    return c;
+  }
 
-  function appHtml(a) {
+  function appHtml(a, withStatus) {
     var tags = [];
+    if (withStatus) tags.push('<span class="wat-tag wat-st wat-st-' + (a.status || "unset") + '"><span class="wat-sr">Status: </span>' + esc(STATUS_LABEL[a.status] || "No status") + "</span>");
     if (a.priority) tags.push('<span class="wat-tag wat-pri-' + a.priority + '">' + esc(PRIORITY_LABEL[a.priority]) + (a.priorityFrom === "wf" ? '<span class="wat-sr"> priority, from Weekly Focus</span>' : '<span class="wat-sr"> priority</span>') + "</span>");
     if (a.five) tags.push('<span class="wat-tag wat-five">★ Five #' + a.five + "</span>");
     if (!a.contract) tags.push('<span class="wat-tag wat-pending">Contract pending</span>');
@@ -217,23 +260,44 @@
     else if (status === "loading" && !model) text = "Loading your app tree…";
     else if (status === "loading") text = "Refreshing…";
     else if (message) text = message + (model && savedAt ? " Showing the copy saved " + when(savedAt) + "." : "");
-    else if (model && c && c.unset) text = "Set a status for each app in Akatsuki’s Hub to sort the branches.";
+    else if (model && c && c.unset) text = view.group === "status" ? "Set a status for each app in Akatsuki’s Hub to sort the branches." : c.unset + (c.unset === 1 ? " app has" : " apps have") + " no status yet. Set it in Akatsuki’s Hub.";
     st.textContent = text;
     st.className = "wat-status" + (status === "error" || status === "unavailable" ? " is-warn" : "");
     root.querySelector("#watRetry").hidden = !(status === "error" || status === "unavailable" || status === "offline");
     var tree = root.querySelector("#watTree"), next = root.querySelector("#watNext");
-    if (!model) { tree.innerHTML = ""; tree.hidden = true; next.hidden = true; return; }
+    if (!model) { tree.innerHTML = ""; tree.hidden = true; next.hidden = true; paintControls(false); return; }
     tree.hidden = false;
     var up = model.order.filter(function (a) { return a.status !== "paused"; }).slice(0, 3);
     next.hidden = !up.length;
     next.innerHTML = up.length ? '<span class="wat-next-k">Next to build</span><ol>' + up.map(function (a) { return "<li>" + esc(a.name) + "</li>"; }).join("") + "</ol>" : "";
+    var cats = view.group === "category" ? categories() : null;
+    var byCat = !!cats;
+    var branches = byCat ? byCategory(model, cats) : model.groups;
+    tree.className = "wat-tree is-" + view.layout + (byCat ? " by-category" : " by-status");
     tree.innerHTML =
-      '<div class="wat-root"><span class="wat-root-mark" aria-hidden="true">⬢</span><span><b>Akatsuki</b><small>the base · ' + c.total + (c.total === 1 ? " app" : " apps") + "</small></span></div>" +
-      '<ul class="wat-branches" aria-label="Apps by status">' + model.groups.map(function (g) {
-        return '<li class="wat-branch" data-wat-status="' + esc(g.status || "unset") + '"><h3 class="wat-branch-head"><span>' + esc(g.label) + "</span><b>" + g.apps.length + "</b></h3>" +
-          '<ul class="wat-leaves" aria-label="' + esc(g.label) + '">' + g.apps.map(appHtml).join("") + "</ul></li>";
+      '<div class="wat-root"><span class="wat-root-mark" aria-hidden="true">⬢</span><span><b>Akatsuki</b><small>the base · ' + c.total + (c.total === 1 ? " app" : " apps") +
+        (byCat ? " · " + branches.filter(function (g) { return g.id !== "none" && g.id !== "archived"; }).length + " categories" : "") + "</small></span></div>" +
+      '<ul class="wat-branches" aria-label="' + (byCat ? "Apps by category" : "Apps by status") + '">' + branches.map(function (g) {
+        var attr = byCat ? ' data-wat-cat="' + esc(g.id) + '"' + (g.hue != null ? ' style="--fh:' + g.hue + '"' : "") + (g.focus ? ' data-wat-focus="1"' : "") : ' data-wat-status="' + esc(g.status || "unset") + '"';
+        var leaves = g.apps.length ? g.apps.map(function (a) { return appHtml(a, byCat); }).join("") : '<li class="wat-empty">No apps from the tree in this category.</li>';
+        return '<li class="wat-branch"' + attr + '><h3 class="wat-branch-head"><span>' + esc(g.label) + "</span><b>" + g.apps.length + "</b></h3>" +
+          '<ul class="wat-leaves" aria-label="' + esc(g.label) + '">' + leaves + "</ul></li>";
       }).join("") + "</ul>" +
       (model.services.length ? '<p class="wat-services">Services on the hub: ' + esc(model.services.join(" · ")) + "</p>" : "");
+    paintControls(byCat);
+  }
+
+  function paintControls(byCat) {
+    Array.prototype.forEach.call(root.querySelectorAll("[data-wat-set]"), function (b) {
+      var k = b.getAttribute("data-wat-set"), v = b.getAttribute("data-wat-val");
+      b.setAttribute("aria-pressed", String(view[k] === v));
+    });
+    var hint = root.querySelector("#watCatHint");
+    if (hint) {
+      var none = byCat && model && byCategory(model, categories()).filter(function (g) { return g.id === "none"; })[0];
+      hint.hidden = !(none && none.apps.length);
+      hint.textContent = none && none.apps.length ? none.apps.length + (none.apps.length === 1 ? " app has" : " apps have") + " no category. Add its Weekly Focus app to a group on the Week board, or pair it in Akatsuki’s Hub." : "";
+    }
   }
 
   function refresh() {
@@ -266,20 +330,31 @@
     root = document.createElement("div"); root.className = "wat"; root.id = "appTree";
     root.innerHTML =
       '<header class="wat-top"><div><div class="wat-eyebrow">All your apps</div><h2>App tree</h2>' +
-        '<p class="wat-sub">Akatsuki is the base and every app is a branch. Statuses, priorities and build order are the ones you set in <a href="' + HUB_URL + '" target="_blank" rel="noopener">Akatsuki’s Hub</a>; change them there. Tap an app to open its Tree and Kanban.</p></div>' +
+        '<p class="wat-sub">Akatsuki is the base, your categories branch off it and every app hangs from its category. Statuses, priorities and build order are the ones you set in <a href="' + HUB_URL + '" target="_blank" rel="noopener">Akatsuki’s Hub</a>; change them there. Tap an app to open its Tree and Kanban.</p></div>' +
         '<div class="wat-right" id="watTally"></div></header>' +
       '<div class="wat-bar"><p class="wat-status" id="watStatus" role="status" aria-live="polite"></p><button type="button" class="tbtn" id="watRetry" hidden>Try again</button><button type="button" class="tbtn" id="watRefresh">Refresh</button></div>' +
+      '<div class="wat-controls">' +
+        '<div class="wat-seg" role="group" aria-label="Group apps by"><span class="wat-seg-k">Group by</span>' +
+          '<button type="button" data-wat-set="group" data-wat-val="category" aria-pressed="false">Category</button>' +
+          '<button type="button" data-wat-set="group" data-wat-val="status" aria-pressed="false">Status</button></div>' +
+        '<div class="wat-seg" role="group" aria-label="Tree layout"><span class="wat-seg-k">Layout</span>' +
+          '<button type="button" data-wat-set="layout" data-wat-val="vertical" aria-pressed="false">Vertical</button>' +
+          '<button type="button" data-wat-set="layout" data-wat-val="horizontal" aria-pressed="false">Horizontal</button></div>' +
+      '</div>' +
+      '<p class="wat-hint" id="watCatHint" hidden></p>' +
       '<div class="wat-next" id="watNext" hidden></div>' +
       '<div class="wat-tree" id="watTree" hidden></div>';
     container.appendChild(root);
     root.addEventListener("click", function (e) {
       var b = e.target.closest("[data-wat-open]");
       if (b) { host.open(b.getAttribute("data-wat-open"), b, b.getAttribute("data-wat-view")); return; }
+      var set = e.target.closest("[data-wat-set]");
+      if (set) { view[set.getAttribute("data-wat-set")] = set.getAttribute("data-wat-val"); saveView(); render(); return; }
       if (e.target.closest("#watRetry,#watRefresh")) refresh();
     });
   }
 
-  var api = { build: build, load: load, classify: classify, normalizeName: normalizeName, close: close, wfKey: wfKey, ago: ago,
+  var api = { build: build, byCategory: byCategory, load: load, classify: classify, normalizeName: normalizeName, close: close, wfKey: wfKey, ago: ago,
     mount: mount, refresh: refresh, render: render, sync: sync, STATUS: STATUS, HUB_URL: HUB_URL };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else window.WFAppTree = api;
