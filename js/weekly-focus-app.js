@@ -2485,10 +2485,14 @@
   }
   function openKanbanTask(id) {
     var d=taskDiagram; if (!d) return;
+    var tm=$("taskModal");
     d.focusCard=String(id); taskDiagramReturn=d;
     closeTaskDiagram(false);
+    // The project card may sit above the Sphere (z-index 320); the task
+    // details opened from Kanban must show above it, then go back as they were.
+    d.taskModalZ=tm.style.zIndex; tm.style.zIndex="400";
     openTaskSheet(d.item,String(id),null);
-    if (!$("taskModal").classList.contains("open")) { taskDiagramReturn=null; reopenTaskDiagram(d); }
+    if (!tm.classList.contains("open")) { tm.style.zIndex=d.taskModalZ; taskDiagramReturn=null; reopenTaskDiagram(d); }
   }
   function wireTaskDiagram() {
     var dialog=$("taskDiagramDialog"); if (!dialog) return;
@@ -2577,7 +2581,7 @@
     // After the existing task details close, come back to the same view.
     var tm=$("taskModal");
     if(tm&&typeof MutationObserver==="function")taskModalWatch=new MutationObserver(function(){
-      if(taskDiagramReturn&&!tm.classList.contains("open")){var saved=taskDiagramReturn;taskDiagramReturn=null;reopenTaskDiagram(saved);}
+      if(taskDiagramReturn&&!tm.classList.contains("open")){var saved=taskDiagramReturn;taskDiagramReturn=null;tm.style.zIndex=saved.taskModalZ||"";reopenTaskDiagram(saved);}
     }).observe(tm,{attributes:true,attributeFilter:["class"]});
   }
 
