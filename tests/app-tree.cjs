@@ -1,4 +1,4 @@
-/* v213 · Sphere → App tree. Model rules match Akatsuki's Hub (R075); reads only. */
+/* v213-v214 · Sphere → App tree. Model rules match Akatsuki's Hub (R075); reads only. v214 adds categories. */
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -120,4 +120,43 @@ test("load refuses another account's rows and explains missing tables", async ()
 test("Weekly Focus only reads the tree: no write calls in the module", () => {
   assert.doesNotMatch(source, /\.(upsert|insert|update|delete|rpc)\s*\(/);
   assert.match(source, /akatsuki_app_plan/);
+});
+
+// v214: Akatsuki > category > app, categories = the Week board's app groups.
+const cats = (map, list, archivedIds = []) => ({
+  list, of: id => map[id] || [], archived: id => archivedIds.includes(id)
+});
+const LIST = [
+  { id: "g-prod", name: "productivity", hue: 200, focus: true },
+  { id: "g-lang", name: "Language study", hue: 30 },
+  { id: "g-health", name: "Health", hue: 140 }
+];
+
+test("categories: branches follow the Week board's group order, apps sorted by build order, status stays on each app", () => {
+  const out = T.byCategory(model(), cats({ "app:wf": ["g-prod"], "app:cost": ["g-prod"], "app:kg": ["g-lang"], "app:chatak": ["g-lang"] }, LIST));
+  assert.deepEqual(out.map(g => g.label), ["productivity", "Language study", "Health", "No category"]);
+  assert.deepEqual(out[0].apps.map(a => a.name), ["Cost Management", "Weekly Focus"]);
+  assert.deepEqual(out[0].apps.map(a => a.status), ["ongoing", null]);
+  assert.deepEqual(out[1].apps.map(a => a.name), ["KG chart", "Chatak"]);
+  assert.equal(out[0].hue, 200); assert.equal(out[0].focus, true);
+  assert.deepEqual(out[2].apps, []);                 // an empty category still shows as a branch
+  assert.deepEqual(out[3].apps.map(a => a.name), ["Roadmap", "Astrocyte"]); // unpaired, or paired but in no group
+});
+
+test("categories: an app in two groups shows under both; archived-only apps keep their own branch; unknown ids are ignored", () => {
+  const out = T.byCategory(model(), cats({ "app:wf": ["g-prod", "g-lang", "g-gone"], "app:astro": [] }, LIST, ["app:astro"]));
+  assert.ok(out[0].apps.some(a => a.name === "Weekly Focus"));
+  assert.ok(out[1].apps.some(a => a.name === "Weekly Focus"));
+  assert.deepEqual(out.find(g => g.id === "archived").apps.map(a => a.name), ["Astrocyte"]);
+  const none = out.find(g => g.id === "none").apps.map(a => a.name);
+  assert.ok(none.includes("Roadmap") && !none.includes("Astrocyte") && !none.includes("Weekly Focus"));
+  const total = out.reduce((n, g) => n + g.apps.length, 0);
+  assert.equal(total, model().apps.length + 1);     // Weekly Focus counted twice, nothing dropped
+});
+
+test("categories: no groups at all puts every app under No category", () => {
+  const out = T.byCategory(model(), cats({}, []));
+  assert.deepEqual(out.map(g => g.id), ["none"]);
+  assert.equal(out[0].apps.length, model().apps.length);
+  assert.deepEqual(T.byCategory(null, null), []);
 });

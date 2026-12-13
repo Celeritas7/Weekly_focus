@@ -1,3 +1,16 @@
+# v214 — App tree by category, vertical or horizontal · built on v213
+
+Upload `index.html`, `js/wf-app-tree.js`, `css/wf-app-tree.css`, `js/weekly-focus-app.js` and `sw.js` (cache → `weekly-focus-v214`, `?v=214`). **No SQL ships with this build**, and no new reads: categories are the Week board's app groups Weekly Focus already has.
+
+- App tree now goes **Akatsuki → category → app**. Categories are your Week board groups in their usual order (Focus group first) and colours; an app in two groups shows under both. Each app card shows its Hub status (Ongoing, Paused, Idea, Done, No status).
+- Apps with no Weekly Focus app or no group sit under **No category** (the tree says how many); apps whose only groups are archived get **In an archived group**. Empty groups still show.
+- **Group by: Category / Status** brings back the v213 status branches. **Layout: Vertical / Horizontal**: horizontal puts Akatsuki on the left, the categories in a column and each category's apps to its right; it scrolls sideways inside the tree on a phone. Both choices are remembered on the device.
+- Still read only: groups are edited on the Week board, status and build order in Akatsuki's Hub.
+
+Check: footer reads **build v214**; Sphere → App tree shows your groups as branches; Horizontal turns it sideways.
+
+---
+
 # v213 — App tree in the Sphere tab · built on v212
 
 Upload `index.html`, `js/wf-app-tree.js` (new), `css/wf-app-tree.css` (new), `js/weekly-focus-app.js` and `sw.js` (cache → `weekly-focus-v213`, `?v=213`). **No SQL ships with this build.** It reads what Akatsuki's R075 already created (`akatsuki_app_plan`, `akatsuki_wf_app_progress`) plus the Hub cards (`akatsuki_apps`).
