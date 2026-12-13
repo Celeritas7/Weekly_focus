@@ -381,3 +381,78 @@ test('F2 iterative layout handles deep branches and keeps cards within nonoverla
     const a=shallow.nodes[i],b=shallow.nodes[j];assert(a.x+m.cardWidth<=b.x||b.x+m.cardWidth<=a.x||a.y+m.cardHeight<=b.y||b.y+m.cardHeight<=a.y);
   }
 });
+// Kanban (v212): one card per active task, columns from stored state only.
+const kanbanProject = () => [
+  task('ph1',null,false,{t:'Phase 1 — Prep',kind:'phase'}), task('v1','ph1',false,{t:'Book venue'}),
+  task('v1a','v1',true,{t:'Call'}), task('v1b','v1',false,{t:'Confirm',when:'2099-01-02',urg:true}),
+  task('ph2',null,false,{t:'Phase 2 — Run',kind:'phase'}), task('v2','ph2',false,{t:'Book venue'}),
+  task('v2a','v2',false,{t:'Call'}), task('v2b','v2',false,{t:'Pay',lat:true}),
+  task('cp','ph2',false,{t:'Review',kind:'checkpoint'}), task('gone','ph2',false,{t:'Old',archived:true}),
+  task('gone2','gone',false,{t:'Under old'}), task('del',null,false,{t:'Deleted',del:true}),
+  task('lot','ph2',false,{t:'Later batch',lat:true}), task('lot1','lot',false,{t:'Inside later'})
+];
+const cards = m => m.columns.flatMap(c=>c.cards.map(x=>({...x,column:c.id})));
+test('Kanban columns are Open, Parked and Done; each active task appears once and inactive work is left out',()=>{
+  const m=E.kanbanModel({subtasks:kanbanProject()});
+  assert.equal(m.kind,'ready');
+  assert.deepEqual(m.columns.map(c=>c.label),['Open','Parked','Done']);
+  const all=cards(m), ids=all.map(c=>c.id);
+  assert.equal(new Set(ids).size,ids.length);
+  assert.deepEqual(ids.sort(),['cp','lot','lot1','ph1','ph2','v1','v1a','v1b','v2','v2a','v2b'].sort());
+  assert.equal(m.total,11);
+  const col=id=>all.find(c=>c.id===id).column;
+  assert.equal(col('v1a'),'done');assert.equal(col('v2b'),'parked');assert.equal(col('lot1'),'parked');assert.equal(col('v2a'),'open');
+  assert.equal(all.find(c=>c.id==='lot1').parkedBy,'Later batch');
+  assert.equal(all.find(c=>c.id==='cp').kind,'checkpoint');assert.equal(all.find(c=>c.id==='ph1').kind,'phase');
+});
+test('Kanban cards carry parent context so repeated names stay distinguishable, plus due date and branch progress',()=>{
+  const all=cards(E.kanbanModel({subtasks:kanbanProject()}));
+  const calls=all.filter(c=>c.title==='Call');
+  assert.deepEqual(calls.map(c=>c.path.join(' › ')).sort(),['Phase 1 — Prep › Book venue','Phase 2 — Run › Book venue']);
+  const venue=all.filter(c=>c.title==='Book venue');
+  assert.deepEqual(venue.map(c=>c.progress),[{done:1,total:2},{done:0,total:2}]);
+  const confirm=all.find(c=>c.id==='v1b');assert.equal(confirm.when,'2099-01-02');assert.equal(confirm.urgent,true);assert.equal(confirm.progress,null);
+  assert.deepEqual(all.find(c=>c.id==='ph1').path,[]);
+});
+test('Kanban moves follow existing task actions only: done, reopen, park and bring back',()=>{
+  const all=cards(E.kanbanModel({subtasks:kanbanProject()})), card=id=>all.find(c=>c.id===id);
+  assert.deepEqual(card('v1b').moves.done,{allowed:true,action:'done'});
+  assert.deepEqual(card('v1b').moves.parked,{allowed:true,action:'park'});
+  assert.equal(card('v1').moves.done.allowed,false);assert.match(card('v1').moves.done.reason,/Finish 1 nested task first/);
+  assert.deepEqual(card('v2b').moves.open,{allowed:true,action:'unpark'});
+  assert.equal(card('lot1').moves.open.allowed,false);assert.match(card('lot1').moves.open.reason,/Bring back “Later batch” first/);
+  assert.deepEqual(card('v1a').moves.open,{allowed:true,action:'reopen'});
+  assert.equal(card('v1a').moves.parked.allowed,false);
+});
+test('Kanban branch filter scopes cards to one branch; unknown branches fall back to the whole project',()=>{
+  const m=E.kanbanModel({subtasks:kanbanProject()},{branch:'v2'});
+  assert.equal(m.branch,'v2');assert.deepEqual(cards(m).map(c=>c.id).sort(),['v2','v2a','v2b']);
+  assert.deepEqual(m.branches.map(b=>[b.id,b.depth,b.parent]),[['ph1',0,''],['v1',1,'Phase 1 — Prep'],['ph2',0,''],['v2',1,'Phase 2 — Run'],['lot',1,'Phase 2 — Run']]);
+  const all=E.kanbanModel({subtasks:kanbanProject()},{branch:'missing'});assert.equal(all.branch,null);assert.equal(all.total,11);
+  assert.equal(E.kanbanModel({subtasks:kanbanProject()},{branch:'v1a'}).branch,null);
+});
+test('Kanban completion updates the correct Tree branch exactly once and leaves the same-named branch alone',()=>{
+  const before=kanbanProject(), entry={subtasks:before};
+  const venue1=E.branchProgress(entry,'v1'), venue2=E.branchProgress(entry,'v2'), all=E.branchProgress(entry,null);
+  assert.deepEqual(venue1,{done:1,total:2});assert.deepEqual(venue2,{done:0,total:3-1});
+  const r=cmd(before,{type:'done',id:'v1b',done:true});assert(r.ok);
+  assert.deepEqual(r.changedIds,['v1b']);
+  const after={subtasks:r.items};
+  assert.deepEqual(E.branchProgress(after,'v1'),{done:2,total:2});
+  assert.deepEqual(E.branchProgress(after,'v2'),venue2);
+  assert.deepEqual(E.branchProgress(after,null),{done:all.done+1,total:all.total});
+  const tree=E.diagramLayout(after,[]), root=tree.nodes[0];
+  assert.equal(root.done,all.done+1);assert.equal(root.total,all.total);
+  assert.equal(tree.nodes.filter(n=>n.title==='Book venue').map(n=>n.done).join(','),'2,0');
+  assert.equal(cards(E.kanbanModel(after)).find(c=>c.id==='v1b').column,'done');
+  // Parent, sibling order and every other field are untouched by the move.
+  assert.deepEqual(r.items.map(n=>n.id),before.map(n=>n.id));
+  const moved=by(r.items,'v1b');assert.equal(moved.parentId,'v1');assert.equal(moved.when,'2099-01-02');assert.equal(moved.urg,true);
+});
+test('Kanban stays truthful for flat, empty and malformed checklists',()=>{
+  const flat=E.kanbanModel({subtasks:[{id:'a',t:'Write draft'},{id:'b',t:'Write draft',done:true}]});
+  assert.equal(flat.kind,'ready');assert.deepEqual(flat.branches,[]);assert.deepEqual(cards(flat).map(c=>[c.id,c.column]),[['a','open'],['b','done']]);
+  assert.equal(E.kanbanModel({subtasks:[{id:'x',t:'x',archived:true}]}).kind,'empty-active');
+  assert.equal(E.kanbanModel({}).kind,'none');
+  assert.equal(E.kanbanModel({subtasks:[task('a','b'),task('b','a')]}).kind,'unresolved');
+});

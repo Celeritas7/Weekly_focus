@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v211", BUILD_N = 211;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v212", BUILD_N = 212;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -569,6 +569,23 @@
     if (!patch(k, { subtasks: result.items })) return false;
     renderAll();
     if (SP_OPEN === k) paintLifeSheet();
+    return true;
+  }
+  // One park / bring-back action for the checklist strip and the Kanban.
+  function setTaskParked(key, lsid, park, source) {
+    if (previewSync) {
+      if (park) LAT_OPEN[key] = true;
+      previewEdit(key,previewBaseFor(key,source),lsid,{kind:park ? "park" : "unpark"});
+      return true;
+    }
+    var cur = null;
+    normSubs(subs(key)).forEach(function (x) { if (String(x.id) === String(lsid)) cur = x; });
+    if (!cur) return false;
+    var pat = park ? { lat: true, latAt: Date.now() } : { lat: false, latAt: 0, rv: "" };
+    if (park) LAT_OPEN[key] = true;
+    if (!patch(key, { subtasks: normSubs(subs(key)).map(function (x) { return String(x.id) === String(lsid) ? Object.assign({}, x, pat, { u: Date.now() }) : x; }) })) return false;
+    renderAll();
+    toast(park ? "Parked \u2014 in \u201cFor later\u201d, out of Today and the calendar." : "Back in the list.");
     return true;
   }
   // Only the isolated enrolled view can submit typed edits. A refusal
@@ -2236,28 +2253,54 @@
     html.push('</ul></details>');
     return html.join("");
   }
-  /* F2: one accessible, read-only diagram workspace. All drawing state is
-     page-local; opening/zooming/collapsing cannot queue a task write. */
-  var taskDiagram=null;
+  /* F2 + F3: one accessible project workspace with two views of the same
+     checklist. Tree answers "how does this fit?"; Kanban answers "what needs
+     attention next?". Drawing, zoom, collapse, view and branch filter are
+     page-local. Kanban moves run only the existing task actions (complete or
+     reopen, park or bring back) and their existing save, retry and conflict
+     handling; nothing here writes task data directly. */
+  var taskDiagram=null, taskDiagramReturn=null, kanbanDrag=null, taskModalWatch=null;
+  var KANBAN_KIND={project:"Project",phase:"Phase",batch:"Batch",branch:"Branch",task:"Task",checkpoint:"Checkpoint"};
+  var KANBAN_MARK={project:"■",phase:"■",batch:"■",branch:"■",task:"○",checkpoint:"◆"};
   function taskDiagramButton(item) {
-    return '<button type="button" class="tbtn wf-diagram-launch" data-task-diagram="'+esc(item)+'">Tree diagram</button>';
+    return '<button type="button" class="tbtn wf-diagram-launch" data-task-diagram="'+esc(item)+'">Tree diagram</button>'+
+      '<button type="button" class="tbtn wf-diagram-launch" data-task-diagram="'+esc(item)+'" data-diagram-view="kanban">Kanban</button>';
   }
   function closeTaskDiagram(restore) {
-    var old=taskDiagram, dialog=$("taskDiagramDialog"); taskDiagram=null;
+    var old=taskDiagram, dialog=$("taskDiagramDialog"); taskDiagram=null; kanbanDrag=null;
+    if (restore!==false) taskDiagramReturn=null;
     if (dialog && dialog.open) dialog.close();
-    ["taskDiagramCanvas","taskDiagramTitle","taskDiagramSummary","taskDiagramStatus"].forEach(function(id){var el=$(id);if(el)el.textContent="";});
+    ["taskDiagramCanvas","taskDiagramTitle","taskDiagramSummary","taskDiagramStatus","taskKanbanBoard","taskKanbanAvail"].forEach(function(id){var el=$(id);if(el)el.textContent="";});
     if (restore!==false && old) {
       var source=old.source&&old.source.isConnected?old.source:Array.from(document.querySelectorAll("[data-task-diagram]")).find(function(b){return b.getAttribute("data-task-diagram")===old.item&&!b.disabled&&b.getClientRects().length;});
       if(source)source.focus();
     }
   }
-  function openTaskDiagram(item,source) {
+  function openTaskDiagram(item,source,view) {
     if (!itemById(item) || !entries[item]) { toast("This project is not available in the current board."); return; }
     var dialog=$("taskDiagramDialog");
     if (!dialog || typeof dialog.showModal!=="function") { toast("Use the task outline in this browser."); return; }
     if (dialog.open) closeTaskDiagram(false);
-    taskDiagram={item:item,scope:boardScope,collapsed:new Set(),scale:1,fit:true,source:source,model:null,signature:null};
+    taskDiagramReturn=null;
+    taskDiagram={item:item,scope:boardScope,view:view==="kanban"?"kanban":"tree",branch:null,branchApplied:null,
+      collapsed:new Set(),scale:1,fit:true,source:source,model:null,signature:null,focusCard:null};
     dialog.showModal(); renderTaskDiagram(true); $("taskDiagramClose").focus();
+  }
+  // Returning from the existing task details keeps project, view, filter,
+  // collapsed branches and zoom exactly as they were.
+  function reopenTaskDiagram(saved) {
+    var dialog=$("taskDiagramDialog");
+    if (!saved || !dialog || dialog.open || saved.scope!==boardScope || !itemById(saved.item) || !entries[saved.item]) return;
+    var card=saved.focusCard;
+    taskDiagram=saved;taskDiagram.signature=null;taskDiagram.focusCard=null;
+    dialog.showModal(); renderTaskDiagram(true);
+    if (!focusKanbanCard(card)) $("taskDiagramClose").focus();
+  }
+  function setProjectView(view) {
+    var d=taskDiagram; if (!d) return;
+    d.view=view==="kanban"?"kanban":"tree";
+    renderTaskDiagram(true);
+    var tab=$(d.view==="kanban"?"taskViewKanban":"taskViewTree"); if (tab) tab.focus();
   }
   function scaleTaskDiagram(value,fit) {
     if (!taskDiagram || !taskDiagram.model) return;
@@ -2274,6 +2317,16 @@
     else { viewport.scrollLeft=cx*scale-viewport.clientWidth/2;viewport.scrollTop=cy*scale-viewport.clientHeight/2; }
     $("taskDiagramZoom").textContent=(Math.round(scale*1000)/10)+"%";
   }
+  function branchCollapse(entry,branch) {
+    var nodes=TaskEngine.diagramLayout(entry,[]).nodes, byId=new Map(), keep=new Set();
+    nodes.forEach(function(n){byId.set(n.id,n);});
+    if (!byId.has(branch)) return [];
+    for (var up=branch; up!==null && byId.has(up); up=byId.get(up).parentId) keep.add(up);
+    nodes.forEach(function(n){
+      for (var up=n.id; up!==null && byId.has(up); up=byId.get(up).parentId) if (up===branch) { keep.add(n.id); return; }
+    });
+    return nodes.filter(function(n){return n.id!==null&&n.hasChildren&&!keep.has(n.id);}).map(function(n){return n.id;});
+  }
   function renderTaskDiagram(force) {
     var d=taskDiagram;if (!d) return;
     if (d.scope!==boardScope || !itemById(d.item) || !entries[d.item]) { closeTaskDiagram(false);return; }
@@ -2281,19 +2334,43 @@
     var signature=TaskData.canonical([name,entry.taskSchemaVersion,entry.subtasks]);
     if (!force && signature===d.signature) return;
     d.signature=signature;
-    var canvas=$("taskDiagramCanvas"),focused=document.activeElement;
+    var dialog=$("taskDiagramDialog"), focused=document.activeElement;
+    var focusedCard=focused&&$("taskKanbanBoard").contains(focused)?focused.closest("[data-kanban-card]"):null;
+    if (focusedCard&&!d.focusCard) d.focusCard=focusedCard.getAttribute("data-kanban-card");
+    // Shared header: project, view tabs and the branch filter both views use.
+    var km=TaskEngine.kanbanModel(entry,{branch:d.branch});
+    if (d.branch!==null && km.branch===null) { d.branch=null; d.branchApplied=null; }
+    $("taskDiagramTitle").textContent=name;
+    $("taskDiagramKicker").textContent="Project views";
+    var kanban=d.view==="kanban";
+    dialog.classList.toggle("is-kanban",kanban);
+    [["taskViewTree",!kanban],["taskViewKanban",kanban]].forEach(function(t){var b=$(t[0]);b.setAttribute("aria-selected",String(t[1]));b.tabIndex=t[1]?0:-1;});
+    var select=$("taskViewBranch");
+    var seen={};km.branches.forEach(function(b){seen[b.title]=(seen[b.title]||0)+1;});
+    select.innerHTML='<option value="">Whole project</option>'+km.branches.map(function(b){
+      var label=b.title+(seen[b.title]>1&&b.parent?" (in "+b.parent+")":"");
+      return '<option value="'+esc(b.id)+'"'+(b.id===d.branch?' selected':'')+'>'+"\u2003".repeat(Math.min(b.depth,6))+esc(label)+'</option>';}).join("");
+    select.value=d.branch===null?"":d.branch;
+    select.disabled=!km.branches.length;
+    $("taskDiagramViewport").hidden=kanban;$("taskKanban").hidden=!kanban;
+    document.querySelector("#taskDiagramDialog .wf-diagram-tools").hidden=kanban;
+    $("taskDiagramFoot").hidden=kanban;
+    var scoped=d.branch!==null?TaskEngine.branchProgress(entry,d.branch):null;
+    var branchName=scoped?(km.branches.find(function(b){return b.id===d.branch;})||{}).title:"";
+    if (kanban) { renderKanban(d,entry,km,name,scoped,branchName); return; }
+    if (d.branch!==null && d.branchApplied!==d.branch) { d.collapsed=new Set(branchCollapse(entry,d.branch)); d.fit=true; }
+    d.branchApplied=d.branch;
+    var canvas=$("taskDiagramCanvas");
     var focusId=focused&&canvas.contains(focused)?focused.getAttribute("data-diagram-toggle"):null;
     var m=TaskEngine.diagramLayout(entry,Array.from(d.collapsed));d.model=m;
-    $("taskDiagramTitle").textContent=name;
-    var names={project:"Project",phase:"Phase",batch:"Batch",branch:"Branch",task:"Task",checkpoint:"Checkpoint"};
-    var marks={project:"■",phase:"■",batch:"■",branch:"■",task:"○",checkpoint:"◆"};
     var message=m.kind==="unresolved"?"Task references or format need review. The original checklist is unchanged.":
       m.kind==="empty-active"?"No active checklist items. Archived and deleted branches are not included.":
       m.kind==="none"?"No checklist yet. Add tasks using the existing checklist controls.":
       "Connected view of the existing checklist. Branch progress counts active terminal tasks once; closure is separate.";
     $("taskDiagramStatus").textContent=message;
     var root=m.nodes[0];
-    $("taskDiagramSummary").textContent=root&&root.total?root.done+" of "+root.total+" complete · "+Math.round(root.done/root.total*100)+"%":"No active leaf total";
+    $("taskDiagramSummary").textContent=scoped&&scoped.total?"“"+branchName+"”: "+scoped.done+" of "+scoped.total+" complete · "+Math.round(scoped.done/scoped.total*100)+"%":
+      root&&root.total?root.done+" of "+root.total+" complete · "+Math.round(root.done/root.total*100)+"%":"No active leaf total";
     ["taskDiagramFit","taskDiagramMinus","taskDiagramPlus","taskDiagramActual","taskDiagramExpand","taskDiagramCollapse"].forEach(function(id){$(id).disabled=!m.nodes.length;});
     if (!m.nodes.length) { canvas.innerHTML="";scaleTaskDiagram(d.scale,d.fit);return; }
     canvas.innerHTML='<svg class="wf-diagram-edges" aria-hidden="true" width="'+m.width+'" height="'+m.height+'" viewBox="0 0 '+m.width+' '+m.height+'">'+
@@ -2301,8 +2378,8 @@
       m.nodes.map(function(n){
         var title=n.id===null?name:n.title, ratio=n.total?Math.round(n.done/n.total*100):0;
         var state=n.open&&n.done===n.total&&n.total?" · closure open":"";
-        return '<article class="wf-diagram-node kind-'+n.kind+(n.status==="Complete"?" is-complete":n.status==="Parked"?" is-parked":"")+'" data-diagram-node="'+esc(JSON.stringify(n.id))+'" style="left:'+n.x+'px;top:'+n.y+'px;width:'+m.cardWidth+'px;height:'+m.cardHeight+'px" aria-label="'+esc(names[n.kind]+' '+title+'; '+n.status)+'">'+
-          '<div class="wf-diagram-node-top"><span><span aria-hidden="true">'+marks[n.kind]+' </span>'+names[n.kind]+'</span><span>'+esc(n.status)+'</span></div>'+
+        return '<article class="wf-diagram-node kind-'+n.kind+(n.status==="Complete"?" is-complete":n.status==="Parked"?" is-parked":"")+(n.id!==null&&n.id===d.branch?" is-focus":"")+'" data-diagram-node="'+esc(JSON.stringify(n.id))+'" style="left:'+n.x+'px;top:'+n.y+'px;width:'+m.cardWidth+'px;height:'+m.cardHeight+'px" aria-label="'+esc(KANBAN_KIND[n.kind]+' '+title+'; '+n.status)+'">'+
+          '<div class="wf-diagram-node-top"><span><span aria-hidden="true">'+KANBAN_MARK[n.kind]+' </span>'+KANBAN_KIND[n.kind]+'</span><span>'+esc(n.status)+'</span></div>'+
           '<div class="wf-diagram-node-title" title="'+esc(title)+'">'+esc(title)+'</div>'+
           '<div class="wf-diagram-node-bottom"><span>'+esc((n.total?n.done+'/'+n.total:'No leaves')+state)+'</span>'+
           (n.hasChildren?'<button type="button" data-diagram-toggle="'+esc(JSON.stringify(n.id))+'" aria-expanded="'+(!n.collapsed)+'" aria-label="'+esc((n.collapsed?"Expand ":"Collapse ")+title)+'">'+(n.collapsed?"+":"−")+'</button>':"")+'</div>'+
@@ -2313,10 +2390,110 @@
       Array.from(canvas.querySelectorAll("[data-diagram-toggle]")).some(function(b){if(b.getAttribute("data-diagram-toggle")!==focusId)return false;b.focus({preventScroll:true});return true;});
     }
   }
+  // Whether the existing actions can save on this board right now. Kanban
+  // uses exactly the gates the checklist buttons use; it adds none and
+  // removes none. A reason is shown once above the board.
+  function kanbanAvailability(k) {
+    var revisionHold=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true&&!legacyBoardRoute()&&!previewSync;
+    var held=revisionHold?"This change is not enabled in the revision-aware view.":"";
+    var done=held||checklistIssue(k), park;
+    if (held || STALE) park=held||"Update Weekly Focus before editing this newer board.";
+    else if (previewSync) park=previewSync.editEnabled&&previewEditBase(k)!==null?"":"Parking and bringing back are not enabled in this sync view.";
+    else park=taskWriteIssue(k);
+    return {done:done,park:park};
+  }
+  function kanbanMoveLabel(to,action) {
+    return to==="done"?"Mark done":to==="parked"?"Park":action==="unpark"?"Bring back":"Reopen";
+  }
+  function kanbanWhen(card) {
+    var w=card.when?whenInfo(card.when):null;
+    if (!w) return "";
+    var late=!card.done&&w.pastDue;
+    return '<span class="wf-kchip'+(late?" is-late":"")+'" title="'+esc(w.full||"")+'">'+(late?"Overdue · ":"Due ")+esc(w.label)+'</span>';
+  }
+  function kanbanCardHtml(card,avail) {
+    var why=[], moves=Object.keys(card.moves).map(function(to){
+      var mv=card.moves[to], gate=mv.action==="park"||mv.action==="unpark"?avail.park:avail.done;
+      if (!mv.allowed) { if (card.column!=="done") why.push(kanbanMoveLabel(to,mv.action)+": "+mv.reason); return ""; }
+      return '<button type="button" class="tbtn" data-kanban-move="'+to+'"'+(gate?' disabled aria-disabled="true" title="'+esc(gate)+'"':'')+
+        ' aria-label="'+esc(kanbanMoveLabel(to,mv.action)+": "+card.title)+'">'+kanbanMoveLabel(to,mv.action)+'</button>';
+    }).join("");
+    var movable=Object.keys(card.moves).some(function(to){var mv=card.moves[to];return mv.allowed&&!(mv.action==="park"||mv.action==="unpark"?avail.park:avail.done);});
+    var meta=[kanbanWhen(card)];
+    if (card.urgent) meta.push('<span class="wf-kchip is-urgent">Urgent</span>');
+    if (card.countdown) meta.push('<span class="wf-kchip">Countdown</span>');
+    if (card.progress) meta.push('<span class="wf-kchip">'+card.progress.done+'/'+card.progress.total+' done</span>');
+    if (card.parkedBy) meta.push('<span class="wf-kchip">Parked with “'+esc(card.parkedBy)+'”</span>');
+    var ratio=card.progress&&card.progress.total?Math.round(card.progress.done/card.progress.total*100):null;
+    return '<article class="wf-kcard kind-'+card.kind+'" data-kanban-card="'+esc(card.id)+'" draggable="'+movable+'">'+
+      '<div class="wf-kcard-top"><span><span aria-hidden="true">'+KANBAN_MARK[card.kind]+' </span>'+KANBAN_KIND[card.kind]+'</span></div>'+
+      '<button type="button" class="wf-kcard-title" data-kanban-open="'+esc(card.id)+'" aria-label="'+esc("Open task details: "+card.title+(card.path.length?" in "+card.path.join(" › "):""))+'">'+esc(card.title)+'</button>'+
+      '<div class="wf-kcard-path">'+(card.path.length?esc(card.path.join(" › ")):"Top level")+'</div>'+
+      (meta.join("")?'<div class="wf-kcard-meta">'+meta.join("")+'</div>':'')+
+      (ratio!==null?'<progress max="100" value="'+ratio+'" aria-label="'+esc(card.title+" leaf progress")+'"></progress>':'')+
+      (why.length?'<div class="wf-kcard-why">'+esc(why.join(" "))+'</div>':'')+
+      (moves?'<div class="wf-kcard-moves">'+moves+'</div>':'')+'</article>';
+  }
+  function renderKanban(d,entry,km,name,scoped,branchName) {
+    var avail=kanbanAvailability(d.item), board=$("taskKanbanBoard");
+    var counts=km.columns.map(function(c){return c.cards.length+" "+c.label.toLowerCase();}).join(" · ");
+    $("taskDiagramSummary").textContent=(scoped?"“"+branchName+"”: ":"")+km.total+(km.total===1?" task":" tasks")+" · "+counts;
+    $("taskDiagramStatus").textContent=km.kind==="unresolved"?"Task references or format need review. The original checklist is unchanged.":
+      "One card per active task. Archived and deleted tasks are not shown; parked includes Roadmap skips.";
+    var note;
+    if (km.kind!=="ready") note="";
+    else if (avail.done&&avail.park) note=(avail.done===avail.park?avail.done:avail.done+" "+avail.park)+" The board stays readable; use the checklist when editing is available.";
+    else if (avail.park) note="You can mark tasks done or reopen them here. "+avail.park;
+    else if (avail.done) note="You can park or bring back tasks here. "+avail.done;
+    else if (previewSync) note="Moves are sent through the sync view. Pending moves show in its status.";
+    else note=navigator.onLine?"Moves save on this device first, then sync as usual.":"Offline: moves save on this device and sync when you reconnect.";
+    $("taskKanbanAvail").textContent=note;
+    if (km.kind!=="ready") {
+      board.innerHTML='<p class="wf-kanban-empty">'+(km.kind==="unresolved"?"This checklist needs review before it can be shown as cards.":
+        km.kind==="empty-active"?"No active checklist items. Archived and deleted branches are not included.":"No checklist yet. Add tasks using the existing checklist controls.")+'</p>';
+      return;
+    }
+    board.innerHTML=km.columns.map(function(col){
+      return '<section class="wf-kcol is-'+col.id+'" data-kanban-column="'+col.id+'" aria-labelledby="kanbanHead-'+col.id+'">'+
+        '<h3 class="wf-kcol-head" id="kanbanHead-'+col.id+'"><span>'+col.label+'</span><span class="n">'+col.cards.length+'</span></h3>'+
+        (col.cards.length?col.cards.map(function(c){return kanbanCardHtml(c,avail);}).join(""):'<p class="wf-kanban-empty">No tasks</p>')+'</section>';
+    }).join("");
+    if (d.focusCard) { var id=d.focusCard; d.focusCard=null; focusKanbanCard(id); }
+  }
+  function focusKanbanCard(id) {
+    if (id==null) return false;
+    var b=Array.from(document.querySelectorAll("#taskKanbanBoard [data-kanban-open]")).find(function(x){return x.getAttribute("data-kanban-open")===String(id);});
+    if (b) b.focus({preventScroll:false});
+    return !!b;
+  }
+  function kanbanCard(k,id) {
+    var m=TaskEngine.kanbanModel(entries[k],{}), out=null;
+    m.columns.forEach(function(c){c.cards.forEach(function(card){if(card.id===String(id))out=card;});});
+    return out;
+  }
+  function kanbanMove(id,to) {
+    var d=taskDiagram; if (!d) return false;
+    var k=d.item, card=kanbanCard(k,id), mv=card&&card.moves[to];
+    if (!card) { toast("This task no longer exists."); return false; }
+    if (!mv || !mv.allowed) { toast(mv?mv.reason:"That move is not available."); return false; }
+    var avail=kanbanAvailability(k), park=mv.action==="park"||mv.action==="unpark", issue=park?avail.park:avail.done;
+    if (issue) { toast(issue); return false; }
+    d.focusCard=card.id;
+    var ok=park?setTaskParked(k,card.id,mv.action==="park",null):completeChecklistTask(k,card.id,null);
+    if (taskDiagram===d) renderTaskDiagram(true);
+    return ok;
+  }
+  function openKanbanTask(id) {
+    var d=taskDiagram; if (!d) return;
+    d.focusCard=String(id); taskDiagramReturn=d;
+    closeTaskDiagram(false);
+    openTaskSheet(d.item,String(id),null);
+    if (!$("taskModal").classList.contains("open")) { taskDiagramReturn=null; reopenTaskDiagram(d); }
+  }
   function wireTaskDiagram() {
     var dialog=$("taskDiagramDialog"); if (!dialog) return;
     document.addEventListener("click",function(e){
-      var b=e.target.closest("[data-task-diagram]");if(b)openTaskDiagram(b.getAttribute("data-task-diagram"),b);
+      var b=e.target.closest("[data-task-diagram]");if(b)openTaskDiagram(b.getAttribute("data-task-diagram"),b,b.getAttribute("data-diagram-view"));
     });
     $("taskDiagramClose").addEventListener("click",function(){closeTaskDiagram();});
     // Consume Escape inside the topmost dialog before the document-level
@@ -2337,7 +2514,71 @@
     $("taskDiagramActual").addEventListener("click",function(){scaleTaskDiagram(1,false);});
     $("taskDiagramMinus").addEventListener("click",function(){if(taskDiagram)scaleTaskDiagram(taskDiagram.scale/1.25,false);});
     $("taskDiagramPlus").addEventListener("click",function(){if(taskDiagram)scaleTaskDiagram(taskDiagram.scale*1.25,false);});
-    window.addEventListener("resize",function(){if(taskDiagram&&taskDiagram.fit)scaleTaskDiagram(1,true);});
+    window.addEventListener("resize",function(){if(taskDiagram&&taskDiagram.fit&&taskDiagram.view!=="kanban")scaleTaskDiagram(1,true);});
+    // View tabs: click, or arrow keys between the two tabs.
+    Array.from(dialog.querySelectorAll("[data-project-view]")).forEach(function(tab){
+      tab.addEventListener("click",function(){setProjectView(tab.getAttribute("data-project-view"));});
+      tab.addEventListener("keydown",function(e){
+        if(e.key==="ArrowLeft"||e.key==="ArrowRight"||e.key==="Home"||e.key==="End"){
+          e.preventDefault();setProjectView(taskDiagram&&taskDiagram.view==="kanban"?"tree":"kanban");
+        }
+      });
+    });
+    $("taskViewBranch").addEventListener("change",function(e){
+      if(!taskDiagram)return;
+      taskDiagram.branch=e.target.value||null;taskDiagram.branchApplied=null;
+      if(taskDiagram.branch===null){taskDiagram.collapsed.clear();taskDiagram.fit=true;}
+      renderTaskDiagram(true);
+    });
+    var board=$("taskKanbanBoard");
+    board.addEventListener("click",function(e){
+      var mv=e.target.closest("[data-kanban-move]");
+      if(mv){if(!mv.disabled)kanbanMove(mv.closest("[data-kanban-card]").getAttribute("data-kanban-card"),mv.getAttribute("data-kanban-move"));return;}
+      var open=e.target.closest("[data-kanban-open]");
+      if(open)openKanbanTask(open.getAttribute("data-kanban-open"));
+    });
+    // Keyboard: arrows move between cards (up/down) and columns (left/right).
+    board.addEventListener("keydown",function(e){
+      var t=e.target.closest("[data-kanban-open]");
+      if(!t||["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"].indexOf(e.key)<0)return;
+      var cols=Array.from(board.querySelectorAll("[data-kanban-column]")),col=t.closest("[data-kanban-column]");
+      var ci=cols.indexOf(col),items=Array.from(col.querySelectorAll("[data-kanban-open]")),ii=items.indexOf(t),next=null;
+      if(e.key==="ArrowUp")next=items[ii-1];
+      else if(e.key==="ArrowDown")next=items[ii+1];
+      else{
+        var step=e.key==="ArrowLeft"?-1:1;
+        for(var c=ci+step;c>=0&&c<cols.length&&!next;c+=step){var other=Array.from(cols[c].querySelectorAll("[data-kanban-open]"));next=other[Math.min(ii,other.length-1)];}
+      }
+      if(next){e.preventDefault();next.focus();}
+    });
+    // Drag and drop on pointer devices; every drop has a button alternative.
+    board.addEventListener("dragstart",function(e){
+      var card=e.target.closest&&e.target.closest("[data-kanban-card]");
+      if(!card||card.getAttribute("draggable")!=="true")return;
+      kanbanDrag=card.getAttribute("data-kanban-card");card.classList.add("is-dragging");
+      e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",kanbanDrag);
+    });
+    board.addEventListener("dragend",function(){kanbanDrag=null;board.querySelectorAll(".is-dragging,.is-drop").forEach(function(x){x.classList.remove("is-dragging","is-drop");});});
+    function dropTarget(e){
+      var col=kanbanDrag&&taskDiagram&&e.target.closest("[data-kanban-column]");if(!col)return null;
+      var card=kanbanCard(taskDiagram.item,kanbanDrag),to=col.getAttribute("data-kanban-column"),mv=card&&card.moves[to];
+      if(!mv||!mv.allowed)return null;
+      var avail=kanbanAvailability(taskDiagram.item);
+      return (mv.action==="park"||mv.action==="unpark"?avail.park:avail.done)?null:col;
+    }
+    board.addEventListener("dragover",function(e){
+      var col=dropTarget(e);if(!col)return;e.preventDefault();
+      board.querySelectorAll(".is-drop").forEach(function(x){if(x!==col)x.classList.remove("is-drop");});col.classList.add("is-drop");
+    });
+    board.addEventListener("drop",function(e){
+      var col=dropTarget(e);if(!col)return;e.preventDefault();
+      var id=kanbanDrag;kanbanDrag=null;kanbanMove(id,col.getAttribute("data-kanban-column"));
+    });
+    // After the existing task details close, come back to the same view.
+    var tm=$("taskModal");
+    if(tm&&typeof MutationObserver==="function")taskModalWatch=new MutationObserver(function(){
+      if(taskDiagramReturn&&!tm.classList.contains("open")){var saved=taskDiagramReturn;taskDiagramReturn=null;reopenTaskDiagram(saved);}
+    }).observe(tm,{attributes:true,attributeFilter:["class"]});
   }
 
   var taskReminderPanel = null;
@@ -3535,23 +3776,10 @@
     if (a === "latstrip") { LAT_OPEN[key] = !LAT_OPEN[key]; renderCols(); return; }
     if (a === "latpark" || a === "latback" || a === "latdone") {
       var lli = act.closest("[data-sid]"); if (!lli) return;
-      var lsid = lli.getAttribute("data-sid"), cur = null;
+      var lsid = lli.getAttribute("data-sid");
       if (a === "latdone") { completeChecklistTask(key, lsid, act); return; }
       if (act.disabled) return;
-      if (previewSync) {
-        if (a === "latpark") LAT_OPEN[key] = true;
-        previewEdit(key,previewBaseFor(key,act),lsid,{kind:a === "latpark" ? "park" : "unpark"});
-        return;
-      }
-      normSubs(subs(key)).forEach(function (x) { if (x.id === lsid) cur = x; });
-      if (!cur) return;
-      var pat = {};
-      if (a === "latpark") { pat = { lat: true, latAt: Date.now() }; LAT_OPEN[key] = true; }
-      else if (a === "latback") { pat = { lat: false, latAt: 0, rv: "" }; }
-      if (!patch(key, { subtasks: normSubs(subs(key)).map(function (x) { return x.id === lsid ? Object.assign({}, x, pat, { u: Date.now() }) : x; }) })) return;
-      renderAll();
-      if (a === "latpark") toast("Parked \u2014 in \u201cFor later\u201d, out of Today and the calendar.");
-      if (a === "latback") toast("Back in the list.");
+      setTaskParked(key, lsid, a === "latpark", act);
       return;
     }
     if (a === "medadd") {

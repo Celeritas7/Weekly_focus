@@ -52,6 +52,29 @@ async function fixture(mode,{width=390,missingEngine=false,slowDependency=false}
         {id:'old',parentId:'p',t:'Archived option',archived:true}
       ];
     }
+    if(mode==='kanban'||mode==='kanbanpreview'){
+      // One realistic project: two phases, nested subtasks, repeated names
+      // under different parents, mixed open, parked and completed work.
+      window.__WF_SEED.entries['app:fixture'].subtasks=[
+        {id:'ph1',t:'Phase 1 — Prep',kind:'phase'},{id:'v1',parentId:'ph1',t:'Book venue'},
+        {id:'v1a',parentId:'v1',t:'Call',done:true},{id:'v1b',parentId:'v1',t:'Confirm',when:'2099-01-02',urg:true},
+        {id:'ph2',t:'Phase 2 — Run',kind:'phase'},{id:'v2',parentId:'ph2',t:'Book venue'},
+        {id:'v2a',parentId:'v2',t:'Call'},{id:'v2b',parentId:'v2',t:'Pay',lat:true},
+        {id:'cp',parentId:'ph2',t:'Review',kind:'checkpoint'},{id:'old',parentId:'ph2',t:'Archived option',archived:true}
+      ];
+    }
+    if(mode==='kanbanpreview'){
+      // Test stand-in for the revision-aware sync view: it applies the same
+      // validated completion command and hands the result back to the app.
+      window.__completes=[];
+      window.__WF_SEED.previewSync={supportsCompletion:()=>true,editEnabled:false,advancedEnabled:false,
+        mount(cb){this.cb=cb;},
+        complete(k,sid,done){const e=window.__WF_SEED.entries[k],r=window.WFTaskEngine.command(e.subtasks,{type:'done',id:sid,done});
+          window.__completes.push(sid);if(r.ok)this.cb(k,Object.assign({},e,{subtasks:r.items}));}};
+    }
+    if(mode==='kanbanflat') window.__WF_SEED.entries['app:fixture'].subtasks=[
+      {id:'one',t:'Write draft'},{id:'two',t:'Send draft',when:'2099-03-01'},{id:'three',t:'Write draft',done:true}
+    ];
     window.__wfSb={auth:{onAuthStateChange(callback){window.__authEvent=callback},getSession(){
       if(mode==='pending')return new Promise(resolve=>{window.__resolveSession=resolve});
       return Promise.resolve({data:{session:mode==='signedout'?null:session}});
@@ -209,6 +232,123 @@ async function realFixture(cached=false,expired=false){
       await context.close();
     }
   });
+  async function openProjectView(page,view){
+    await page.locator('#sdGrid section[data-goal="g"] .sd-bub').click();
+    await page.getByRole('button',{name:'Open the full card to edit'}).click();
+    const launch=page.locator('#bsBody .wf-task-tree').getByRole('button',{name:view==='kanban'?'Kanban':'Tree diagram',exact:true});
+    await launch.click();await page.locator('#taskDiagramDialog').waitFor({state:'visible'});
+    return launch;
+  }
+  const kanbanTitles=(page,col)=>page.locator('[data-kanban-column="'+col+'"] .wf-kcard-title').allInnerTexts();
+  await run('Tree and Kanban switch on one project, keep the branch filter and open the existing task details',async()=>{
+    for(const width of [390,1280]){
+      const {context,page,errors}=await fixture('kanban',{width});
+      const before=await page.evaluate(()=>JSON.stringify(window.__WF_SEED.entries));
+      const launch=await openProjectView(page,'kanban');
+      const dialog=page.locator('#taskDiagramDialog'),board=page.locator('#taskKanbanBoard');
+      assert.equal(await page.getByRole('tab',{name:'Kanban'}).getAttribute('aria-selected'),'true');
+      assert.equal(await page.locator('#taskDiagramViewport').isVisible(),false);
+      assert.deepEqual(await page.locator('.wf-kcol-head > span:first-child').allInnerTexts(),['Open','Parked','Done']);
+      assert.equal(await board.locator('.wf-kcard').count(),9);
+      assert.deepEqual(await kanbanTitles(page,'done'),['Call']);
+      assert.deepEqual(await kanbanTitles(page,'parked'),['Pay']);
+      assert.equal(await board.getByText('Archived option').count(),0);
+      const calls=await board.locator('.wf-kcard',{has:page.locator('.wf-kcard-title',{hasText:/^Call$/})}).locator('.wf-kcard-path').allInnerTexts();
+      assert.deepEqual(calls.sort(),['Phase 1 — Prep › Book venue','Phase 2 — Run › Book venue']);
+      // Nested checklists stay read-only in production: moves are shown but unavailable, with the reason once.
+      assert.match(await page.locator('#taskKanbanAvail').innerText(),/Nested or recurring task editing is not enabled yet/);
+      assert.equal(await board.locator('[data-kanban-move]:not([disabled])').count(),0);
+      assert.match(await board.locator('[data-kanban-card="v1b"]').innerText(),/Urgent/);
+      await page.screenshot({path:'test-results/kanban-'+width+'.png'});
+      assert.match((await page.locator('#taskViewBranch option').allInnerTexts()).join('|'),/Book venue \(in Phase 1 — Prep\)\|.*Book venue \(in Phase 2 — Run\)/);
+      await page.locator('#taskViewBranch').selectOption('v2');
+      assert.equal(await page.locator('#taskViewBranch').inputValue(),'v2');
+      assert.deepEqual((await board.locator('.wf-kcard-title').allInnerTexts()).sort(),['Book venue','Call','Pay']);
+      await page.getByRole('tab',{name:'Tree'}).click();
+      assert.equal(await page.locator('#taskViewBranch').inputValue(),'v2');
+      assert.equal(await page.locator('#taskKanban').isVisible(),false);
+      assert.match(await page.locator('#taskDiagramSummary').innerText(),/“Book venue”: 0 of 2 complete/);
+      assert.equal(await page.locator('.wf-diagram-node.is-focus').count(),1);
+      assert(await page.getByRole('button',{name:'Expand Phase 1 — Prep',exact:true}).isVisible());
+      await page.screenshot({path:'test-results/kanban-tree-'+width+'.png'});
+      // Arrow keys move between the two view tabs.
+      await page.getByRole('tab',{name:'Tree'}).focus();await page.keyboard.press('ArrowRight');
+      assert.equal(await page.getByRole('tab',{name:'Kanban'}).getAttribute('aria-selected'),'true');
+      assert.equal(await page.locator('#taskViewBranch').inputValue(),'v2');
+      await page.locator('#taskViewBranch').selectOption('');
+      assert.equal(await board.locator('.wf-kcard').count(),9);
+      // Keyboard: arrows move between cards and columns.
+      await board.locator('[data-kanban-open="ph1"]').focus();await page.keyboard.press('ArrowDown');
+      assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('data-kanban-open')),'v1');
+      await page.keyboard.press('ArrowRight');
+      assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('data-kanban-open')),'v2b');
+      // Opening a card leads to the existing task details, then back to the same view.
+      await board.locator('[data-kanban-open="v1b"]').click();
+      await page.locator('#taskModal.open').waitFor();
+      assert.equal(await page.locator('#tkName').innerText(),'Confirm');
+      assert.equal(await dialog.isVisible(),false);
+      await page.locator('#tkClose').click();
+      await dialog.waitFor({state:'visible'});
+      assert.equal(await page.getByRole('tab',{name:'Kanban'}).getAttribute('aria-selected'),'true');
+      assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('data-kanban-open')),'v1b');
+      await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'});
+      assert(await launch.evaluate(el=>el===document.activeElement));
+      assert(await page.locator('#bsBody ul.subs').isVisible());
+      assert.equal(await page.evaluate(()=>JSON.stringify(window.__WF_SEED.entries)),before);
+      assert.deepEqual(errors,[]);await context.close();
+    }
+  });
+  await run('completing a nested task from Kanban updates the matching Tree branch exactly once',async()=>{
+    const {context,page,errors}=await fixture('kanbanpreview',{width:1280});
+    await openProjectView(page,'tree');
+    const node=title=>page.locator('.wf-diagram-node').filter({has:page.locator('.wf-diagram-node-title',{hasText:new RegExp('^'+title+'$')})});
+    assert.match(await page.locator('#taskDiagramSummary').innerText(),/1 of 5 complete/);
+    assert.deepEqual(await node('Book venue').locator('.wf-diagram-node-bottom span').allInnerTexts(),['1/2','0/2']);
+    await page.getByRole('tab',{name:'Kanban'}).click();
+    assert.match(await page.locator('#taskKanbanAvail').innerText(),/You can mark tasks done or reopen them here/);
+    const confirm=page.locator('[data-kanban-card="v1b"]');
+    assert.equal(await confirm.getByRole('button',{name:'Park: Confirm'}).isDisabled(),true);
+    await confirm.getByRole('button',{name:'Mark done: Confirm'}).click();
+    await page.locator('[data-kanban-column="done"] [data-kanban-card="v1b"]').waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.__completes),['v1b']);
+    assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('data-kanban-open')),'v1b');
+    await page.getByRole('tab',{name:'Tree'}).click();
+    assert.match(await page.locator('#taskDiagramSummary').innerText(),/2 of 5 complete/);
+    assert.deepEqual(await node('Book venue').locator('.wf-diagram-node-bottom span').allInnerTexts(),['2/2 · closure open','0/2']);
+    assert.equal(await node('Confirm').getAttribute('class').then(c=>c.includes('is-complete')),true);
+    assert.equal(await page.locator('.wf-diagram-node.is-complete').count(),2);
+    assert.deepEqual(errors,[]);await context.close();
+  });
+  await run('flat checklist Kanban moves use the existing done, park and bring-back actions by tap, keyboard and drag',async()=>{
+    for(const width of [390,1280]){
+      const {context,page,errors}=await fixture('kanbanflat',{width});
+      await openProjectView(page,'kanban');
+      const board=page.locator('#taskKanbanBoard'),entry=()=>page.evaluate(()=>JSON.stringify(window.__WF_SEED.entries['app:fixture'].subtasks));
+      assert.match(await page.locator('#taskKanbanAvail').innerText(),/Moves save on this device first/);
+      assert.equal(await page.locator('#taskViewBranch').isDisabled(),true);
+      await board.locator('[data-kanban-card="one"]').getByRole('button',{name:'Mark done: Write draft'}).click();
+      assert.deepEqual(await kanbanTitles(page,'done'),['Write draft','Write draft']);
+      await page.getByRole('tab',{name:'Tree'}).click();
+      assert.match(await page.locator('#taskDiagramSummary').innerText(),/2 of 3 complete/);
+      await page.getByRole('tab',{name:'Kanban'}).click();
+      // Keyboard alternative: focus the move button and press Enter.
+      await board.locator('[data-kanban-card="one"]').getByRole('button',{name:'Reopen: Write draft'}).focus();
+      await page.keyboard.press('Enter');
+      assert.deepEqual(await kanbanTitles(page,'open'),['Write draft','Send draft']);
+      if(width===1280){
+        await board.locator('[data-kanban-card="two"]').dragTo(board.locator('[data-kanban-column="parked"]'));
+      }else await board.locator('[data-kanban-card="two"]').getByRole('button',{name:'Park: Send draft'}).tap();
+      await board.locator('[data-kanban-column="parked"] [data-kanban-card="two"]').waitFor();
+      let rows=JSON.parse(await entry());
+      assert.equal(rows.find(r=>r.id==='two').lat,true);assert.equal(rows.find(r=>r.id==='two').when,'2099-03-01');
+      assert.deepEqual(rows.map(r=>r.id),['one','two','three']);
+      await board.locator('[data-kanban-card="two"]').getByRole('button',{name:'Bring back: Send draft'}).click();
+      await board.locator('[data-kanban-column="open"] [data-kanban-card="two"]').waitFor();
+      rows=JSON.parse(await entry());assert.equal(!!rows.find(r=>r.id==='two').lat,false);
+      assert.deepEqual(rows.map(r=>[r.id,!!r.done]),[['one',false],['two',false],['three',true]]);
+      assert.deepEqual(errors,[]);await context.close();
+    }
+  });
   await run('weekly reviews keep historical counts, notes and original task identities',async()=>{
     const {context,page}=await fixture('signedin');
     await page.locator('[data-sphere-view="scrWeek"]').click();
@@ -357,6 +497,37 @@ async function realFixture(cached=false,expired=false){
     assert.match(await page.locator('#weekHistoryBody').innerText(),/Unsent weekly draft survives reload/);
     const restored=await page.evaluate(k=>JSON.parse(localStorage.getItem(k)),key);
     assert.deepEqual(restored[reviewKey],saved[reviewKey]);assert.deepEqual(restored[draftKey],saved[draftKey]);
+    assert.deepEqual(errors,[]);await context.close();
+  });
+  await run('Kanban move on a cached board saves offline, survives reload and stays pending after reconnect',async()=>{
+    const {context,page,errors}=await realFixture(true);
+    await page.locator('.sd-slot[data-sdk="app:cached-1"]').waitFor({state:'visible',timeout:10000});
+    const key='wf_outbox:00000000-0000-4000-8000-000000000001:fixture';
+    await context.setOffline(true);
+    await page.locator('.sd-slot[data-sdk="app:cached-1"]').click();
+    await page.getByRole('button',{name:'Open the full card to edit'}).click();
+    await page.locator('#bsBody .wf-task-tree').getByRole('button',{name:'Kanban',exact:true}).click();
+    await page.locator('#taskDiagramDialog').waitFor({state:'visible'});
+    assert.match(await page.locator('#taskKanbanAvail').innerText(),/Offline: moves save on this device and sync when you reconnect/);
+    await page.locator('[data-kanban-card="task-2"]').getByRole('button',{name:'Mark done: Existing task 2'}).click();
+    await page.locator('[data-kanban-column="done"] [data-kanban-card="task-2"]').waitFor();
+    const pending=await page.evaluate(k=>JSON.parse(localStorage.getItem(k)),key);
+    const op=pending['entry:app:cached-1'];assert(op,'cached-1 edit is queued');
+    assert.deepEqual(op.row.payload.subtasks.map(t=>[t.id,!!t.done]),[['task-0',true],['task-1',false],['task-2',true],['task-3',false],['task-4',false]]);
+    assert.equal(op.row.payload.notes,'Saved note 1');
+    assert(pending['entry:app:cached-0'].row.payload.notes==='Unsent note','earlier pending edit kept');
+    await page.reload({waitUntil:'domcontentloaded'});
+    await page.locator('.sd-slot[data-sdk="app:cached-1"]').waitFor({state:'visible',timeout:10000});
+    await page.locator('.sd-slot[data-sdk="app:cached-1"]').click();
+    await page.getByRole('button',{name:'Open the full card to edit'}).click();
+    await page.locator('#bsBody .wf-task-tree').getByRole('button',{name:'Kanban',exact:true}).click();
+    await page.locator('[data-kanban-column="done"] [data-kanban-card="task-2"]').waitFor();
+    await context.setOffline(false);
+    await page.waitForTimeout(1500);
+    const after=await page.evaluate(k=>JSON.parse(localStorage.getItem(k)),key);
+    assert.deepEqual(after['entry:app:cached-1'].row.payload.subtasks,op.row.payload.subtasks);
+    await page.getByRole('tab',{name:'Tree'}).click();
+    assert.match(await page.locator('#taskDiagramSummary').innerText(),/2 of 5 complete/);
     assert.deepEqual(errors,[]);await context.close();
   });
   await run('stalled real auth refresh reports its stage and Update app files responds without deleting data',async()=>{

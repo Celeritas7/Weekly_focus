@@ -206,6 +206,81 @@
     result.nodes=ordered;result.width=width;result.height=height;
     return result;
   }
+  // Kanban: one card per active task, in saved checklist order. Columns are
+  // only the states Weekly Focus stores: open, parked (lat on the task or an
+  // ancestor; Roadmap "skipped" is stored the same way) and done. Archived
+  // and deleted branches stay out, as they do in the tree and checklist.
+  // Moves name the existing task action; the app decides whether writes are
+  // available (format, sync mode) before running one.
+  var KANBAN_COLUMNS=[{id:"open",label:"Open"},{id:"parked",label:"Parked"},{id:"done",label:"Done"}];
+  function kanbanKind(task, hasChildren) {
+    var tag=task.kind||task.type;
+    if (task.checkpoint===true||tag==="checkpoint"||tag==="review"||tag==="milestone") return "checkpoint";
+    return tag==="phase"?"phase":tag==="batch"?"batch":hasChildren?"branch":"task";
+  }
+  function kanbanModel(entry, options) {
+    var opts=options||{}, source=referenceGraph(entry);
+    var result={kind:"unresolved",columns:KANBAN_COLUMNS.map(function(c){return {id:c.id,label:c.label,cards:[]};}),
+      branches:[],branch:null,total:0};
+    if (!source) return result;
+    var g=source.graph, counts=new Map(), depth=new Map();
+    g.order.slice().reverse().forEach(function(id){
+      if (!g.active.has(id)) return;
+      var node=g.byId.get(id), c={done:0,total:0};
+      if (!g.children.get(id).length) { c.total=1; c.done=node.done?1:0; }
+      g.children.get(id).forEach(function(k){var x=counts.get(k);if(x){c.done+=x.done;c.total+=x.total;}});
+      counts.set(id,c);
+    });
+    var branch=opts.branch==null?null:String(opts.branch), scope=null;
+    if (branch!==null && g.active.has(branch) && g.children.get(branch).some(function(k){return g.active.has(k);})) {
+      scope=new Set([branch].concat(descendants(g,branch)));result.branch=branch;
+    }
+    g.order.forEach(function(id){
+      if (!g.active.has(id)) return;
+      var task=g.byId.get(id), parent=task.parentId==null?null:String(task.parentId);
+      var level=0;for (var hop=parent; hop!==null && g.byId.has(hop) && level<=g.order.length; level++) hop=g.byId.get(hop).parentId==null?null:String(g.byId.get(hop).parentId);
+      depth.set(id,level);
+      var kids=g.children.get(id).filter(function(k){return g.active.has(k);});
+      if (kids.length) result.branches.push({id:id,title:String(task.t||"Untitled task"),depth:level,
+        parent:parent===null?"":String(g.byId.get(parent).t||"Untitled task")});
+      if (scope && !scope.has(id)) return;
+      var path=[], up=parent, parkedBy=null;
+      while (up!==null) {
+        var anc=g.byId.get(up); path.unshift(String(anc.t||"Untitled task"));
+        if (anc.lat && parkedBy===null) parkedBy=String(anc.t||"Untitled task");
+        up=anc.parentId==null?null:String(anc.parentId);
+      }
+      var parked=!g.actionable.has(id), column=task.done?"done":parked?"parked":"open";
+      var c=counts.get(id), blockers=task.done?[]:descendants(g,id).filter(function(k){return !g.byId.get(k).done;});
+      var finish=blockers.length?{allowed:false,reason:"Finish "+blockers.length+" nested "+(blockers.length===1?"task":"tasks")+" first."}:{allowed:true,action:"done"};
+      var moves={};
+      if (column==="open") { moves.done=finish; moves.parked={allowed:true,action:"park"}; }
+      else if (column==="parked") {
+        moves.open=task.lat?{allowed:true,action:"unpark"}:{allowed:false,reason:"Bring back “"+parkedBy+"” first."};
+        moves.done=finish;
+      } else {
+        moves.open={allowed:true,action:"reopen"};
+        moves.parked={allowed:false,reason:"Reopen it before parking."};
+      }
+      var card={id:id,title:String(task.t||"Untitled task"),kind:kanbanKind(task,kids.length>0),column:column,
+        path:path,parentId:parent,depth:depth.get(id),done:!!task.done,directlyParked:!!task.lat,parkedBy:task.lat?null:parkedBy,
+        when:task.when?String(task.when):"",urgent:!!task.urg,countdown:!!(task.dl&&task.when),
+        progress:kids.length?{done:c.done,total:c.total}:null,moves:moves};
+      result.columns.forEach(function(col){if(col.id===column)col.cards.push(card);});
+      result.total++;
+    });
+    result.kind=result.total?"ready":g.nodes.length?"empty-active":"none";
+    return result;
+  }
+  // Each eligible leaf counts once for the selected branch (or the project).
+  function branchProgress(entry, branch) {
+    var source=referenceGraph(entry); if (!source) return null;
+    var g=source.graph, key=branch==null?null:String(branch);
+    if (key!==null && !g.active.has(key)) return null;
+    var ids=key===null?g.order.filter(function(k){return g.active.has(k);}):descendants(g,key);
+    var leaves=ids.filter(function(k){return !g.children.get(k).length;});
+    return {done:leaves.filter(function(k){return g.byId.get(k).done;}).length,total:leaves.length};
+  }
   function failed(items, reason, blockers, issues) {
     return { ok: false, items: Data.copy(items), changedIds: [], reason: reason, blockerIds: blockers || [], issues: issues || [] };
   }
@@ -267,5 +342,5 @@
     } else return failed(items, "Unknown task action.");
     return transition(items, g.nodes.map(function (n) { return String(n.id) === key ? Object.assign(n, patch) : n; }), options);
   }
-  return Object.freeze({ analyze: analyze, completion: completion, progress: progress, checklistSummary: checklistSummary, referenceChoices: referenceChoices, referenceSummary: referenceSummary, diagramLayout: diagramLayout, transition: transition, command: command });
+  return Object.freeze({ analyze: analyze, completion: completion, progress: progress, checklistSummary: checklistSummary, referenceChoices: referenceChoices, referenceSummary: referenceSummary, diagramLayout: diagramLayout, kanbanModel: kanbanModel, branchProgress: branchProgress, transition: transition, command: command });
 });
