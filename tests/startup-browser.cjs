@@ -16,7 +16,7 @@ const server=http.createServer((req,res)=>{
 let browser,origin;
 async function fixture(mode,{width=390,missingEngine=false,slowDependency=false}={}){
   const context=await browser.newContext({viewport:{width,height:844},isMobile:true,hasTouch:true,serviceWorkers:'block'});
-  const allowed=new Set(['wf-detail-ui.js','wf-task-data.js','wf-task-engine.js','weekly-focus-app.js','wf-sphere-draft.js','wf-login.js']);
+  const allowed=new Set(['wf-detail-ui.js','wf-task-data.js','wf-task-engine.js','weekly-focus-app.js','wf-sphere-draft.js','wf-login.js','wf-app-tree.js']);
   await context.route('**/*',async route=>{
     const u=new URL(route.request().url());
     if(slowDependency&&u.pathname.includes('/Akatsuki/'))return; // intentionally unresolved script download
@@ -75,6 +75,27 @@ async function fixture(mode,{width=390,missingEngine=false,slowDependency=false}
     if(mode==='kanbanflat') window.__WF_SEED.entries['app:fixture'].subtasks=[
       {id:'one',t:'Write draft'},{id:'two',t:'Send draft',when:'2099-03-01'},{id:'three',t:'Write draft',done:true}
     ];
+    if(mode==='apptree'){
+      // Sphere → App tree: Hub cards, the plan set in Akatsuki's Hub and the
+      // read-only Weekly Focus view. The stand-in client can only select;
+      // any write would throw and fail the test through pageerror.
+      window.__WF_SEED.apps.push({id:'app:kanban',name:'Kanban fixture',group:'General'});
+      window.__WF_SEED.entries['app:kanban']={active:true,subtasks:[{id:'k1',t:'Draw cards'},{id:'k2',t:'Old card',lat:true}]};
+      window.__treeReads=[];
+      const rows={
+        akatsuki_apps:[{user_id:'fixture',id:'mobile',name:'Mobile fixture',role:'app'},{user_id:'fixture',id:'rm',name:'Roadmap',role:'app'},{user_id:'fixture',id:'meteo',name:'Open-Meteo',role:'api'}],
+        akatsuki_app_plan:[{user_id:'fixture',app_key:'mobile',name:'Mobile fixture',status:'ongoing',priority:'high',rank:1,wf_item_id:null},
+          {user_id:'fixture',app_key:'wf-kanban',name:'Kanban fixture',status:'ongoing',priority:null,rank:2,wf_item_id:'app:kanban'},
+          {user_id:'fixture',app_key:'wf-elsewhere',name:'Elsewhere app',status:'paused',priority:null,rank:null,wf_item_id:'app:elsewhere'}],
+        akatsuki_wf_app_progress:[{user_id:'fixture',item_id:'app:fixture',name:'Mobile fixture',active:true,wf_priority:'M',five_rank:1,open_tasks:1,done_tasks:1,last_activity:new Date().toISOString()},
+          {user_id:'fixture',item_id:'app:kanban',name:'Kanban fixture',active:true,wf_priority:'L',five_rank:null,open_tasks:1,done_tasks:0,last_activity:null},
+          {user_id:'fixture',item_id:'app:elsewhere',name:'Elsewhere app',active:true,wf_priority:null,five_rank:null,open_tasks:3,done_tasks:0,last_activity:null}]
+      };
+      window.__WF_SEED.appTree={owner:'fixture',client:{from(table){
+        const q={select(cols){q.cols=cols;return q;},eq(k,v){q.eq=[k,v];return q;},
+          limit(){window.__treeReads.push([table,q.eq]);return Promise.resolve({data:rows[table]||[],error:null});}};
+        return q;}}};
+    }
     window.__wfSb={auth:{onAuthStateChange(callback){window.__authEvent=callback},getSession(){
       if(mode==='pending')return new Promise(resolve=>{window.__resolveSession=resolve});
       return Promise.resolve({data:{session:mode==='signedout'?null:session}});
@@ -528,6 +549,65 @@ async function realFixture(cached=false,expired=false){
     assert.deepEqual(after['entry:app:cached-1'].row.payload.subtasks,op.row.payload.subtasks);
     await page.getByRole('tab',{name:'Tree'}).click();
     assert.match(await page.locator('#taskDiagramSummary').innerText(),/2 of 5 complete/);
+    assert.deepEqual(errors,[]);await context.close();
+  });
+  await run('Sphere App tree shows Akatsuki as the root with apps as branches and opens each app\'s Tree and Kanban at phone and desktop widths',async()=>{
+    for(const width of [390,1280]){
+      const {context,page,errors}=await fixture('apptree',{width});
+      const before=await page.evaluate(()=>JSON.stringify(window.__WF_SEED.entries));
+      const tab=page.locator('#sphereViewSwitch').getByRole('button',{name:'App tree',exact:true});
+      await tab.click();
+      const tree=page.locator('#appTree');
+      await tree.locator('.wat-root').waitFor({state:'visible'});
+      assert.equal(await tab.getAttribute('aria-pressed'),'true');
+      assert.equal(await page.locator('#sphereVisual').isVisible(),false);
+      assert.equal(await page.locator('#scrWeek').isVisible(),false);
+      assert.match(await tree.locator('.wat-root').innerText(),/Akatsuki[\s\S]*4 apps/);
+      assert.deepEqual(await tree.locator('.wat-branch-head span').allInnerTexts(),['Ongoing','Paused','Status not set']);
+      assert.deepEqual(await tree.locator('.wat-branch[data-wat-status="ongoing"] .wat-name').allInnerTexts(),['Mobile fixture','Kanban fixture']);
+      const mobile=tree.locator('[data-wat-app="mobile"]');
+      assert.match(await mobile.innerText(),/High/);assert.match(await mobile.innerText(),/Five #1/);
+      assert.match(await mobile.innerText(),/1 open · 1 done · active today/);
+      assert.equal(await mobile.locator('.wat-pending').count(),0);
+      assert.equal(await tree.locator('[data-wat-app="wf-kanban"] .wat-pending').count(),1);
+      assert.match(await tree.locator('[data-wat-app="wf-elsewhere"]').innerText(),/not on the board you have open/);
+      assert.equal(await tree.locator('[data-wat-app="wf-elsewhere"] button').count(),0);
+      assert.match(await tree.locator('[data-wat-app="rm"]').innerText(),/Pair it in Akatsuki/);
+      assert.match(await tree.locator('#watNext').innerText(),/Next to build[\s\S]*Mobile fixture[\s\S]*Kanban fixture/i);
+      assert.match(await tree.innerText(),/Services on the hub: Open-Meteo/);
+      assert.deepEqual((await page.evaluate(()=>window.__treeReads)).map(r=>r[0]).sort(),['akatsuki_app_plan','akatsuki_apps','akatsuki_wf_app_progress']);
+      assert(await page.evaluate(()=>window.__treeReads.every(r=>r[1][0]==='user_id'&&r[1][1]==='fixture')));
+      // Layout: branches side by side on desktop, stacked on the phone; never wider than the screen.
+      const boxes=await tree.locator('.wat-branch').evaluateAll(els=>els.map(e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};}));
+      if(width>=900){assert(Math.abs(boxes[0].y-boxes[1].y)<2,'desktop branches share a row');assert(boxes[1].x>boxes[0].x+boxes[0].w-2);}
+      else {assert(boxes[1].y>=boxes[0].y+boxes[0].h-2,'phone branches stack');assert(Math.abs(boxes[0].x-boxes[1].x)<2);}
+      assert(await tree.evaluate(el=>el.getBoundingClientRect().right<=window.innerWidth+1&&el.scrollWidth<=el.clientWidth+1),'tree never wider than the screen');
+      const leaf=await mobile.boundingBox();assert(leaf.width<=width,'leaf fits the screen');
+      await page.screenshot({path:'test-results/app-tree-'+width+'.png',fullPage:true});
+      // Tap-through: each app opens its own project window on the asked view.
+      await tree.getByRole('button',{name:'Kanban fixture Kanban',exact:true}).click();
+      const dialog=page.locator('#taskDiagramDialog');await dialog.waitFor({state:'visible'});
+      assert.equal(await page.locator('#taskDiagramTitle').innerText(),'Kanban fixture');
+      assert.equal(await page.getByRole('tab',{name:'Kanban'}).getAttribute('aria-selected'),'true');
+      assert.deepEqual(await kanbanTitles(page,'parked'),['Old card']);
+      await page.locator('#taskDiagramClose').click();await dialog.waitFor({state:'hidden'});
+      await mobile.getByRole('button',{name:'Mobile fixture: open its Tree',exact:true}).click();
+      await dialog.waitFor({state:'visible'});
+      assert.equal(await page.locator('#taskDiagramTitle').innerText(),'Mobile fixture');
+      assert.equal(await page.getByRole('tab',{name:'Tree'}).getAttribute('aria-selected'),'true');
+      await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'});
+      assert(await tree.isVisible(),'back on the App tree after closing');
+      await page.locator('#sphereViewSwitch').getByRole('button',{name:'Sphere view',exact:true}).click();
+      assert.equal(await tree.isVisible(),false);assert(await page.locator('#sphereVisual').isVisible());
+      assert.equal(await page.evaluate(()=>JSON.stringify(window.__WF_SEED.entries)),before);
+      assert.deepEqual(errors,[]);await context.close();
+    }
+  });
+  await run('App tree without a signed-in data account asks to sign in instead of failing',async()=>{
+    const {context,page,errors}=await fixture('signedin',{width:390});
+    await page.locator('#sphereViewSwitch').getByRole('button',{name:'App tree',exact:true}).click();
+    await page.locator('#watStatus').getByText('Sign in to see your app tree.').waitFor();
+    assert.equal(await page.locator('#watTree').isVisible(),false);
     assert.deepEqual(errors,[]);await context.close();
   });
   await run('stalled real auth refresh reports its stage and Update app files responds without deleting data',async()=>{

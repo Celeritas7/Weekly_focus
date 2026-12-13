@@ -1,0 +1,286 @@
+/* ============================================================
+   Weekly Focus v213 — App tree (Sphere → App tree)
+   Akatsuki is the base and every app hangs off it as a branch.
+   This is the same tree as Akatsuki's Hub (R075): the status,
+   priority and build order Aniket sets there, apps without a Hub
+   card marked "Contract pending", Weekly Focus task counts.
+
+   READ ONLY. Weekly Focus never writes the plan: status, priority,
+   build order and name pairing are set in Akatsuki's Hub
+   (akatsuki_app_plan). Three reads, all owner-scoped, all through
+   akatsuki_* objects as the founding rules require:
+     akatsuki_apps            Hub cards (signed contracts)
+     akatsuki_app_plan        what he set in the Hub
+     akatsuki_wf_app_progress read-only view over Weekly Focus
+   build() is kept in step with Akatsuki js/akatsuki-app-tree.js
+   (merge c5b35e7) so both apps group, pair and order the same way.
+   Tapping an app opens that app's own Tree and Kanban window.
+   ============================================================ */
+(function () {
+  "use strict";
+  var PLAN = "akatsuki_app_plan", PROGRESS = "akatsuki_wf_app_progress", APPS = "akatsuki_apps";
+  var HUB_URL = "https://celeritas7.github.io/Akatsuki/";
+  var STATUS = [["ongoing", "Ongoing"], ["paused", "Paused"], ["idea", "Idea"], ["done", "Done"]];
+  var STATUS_LABEL = {}; STATUS.forEach(function (s) { STATUS_LABEL[s[0]] = s[1]; });
+  var PRIORITY_LABEL = { high: "High", medium: "Medium", low: "Low" };
+  var WF_PRIORITY = { H: "high", M: "medium", L: "low" };
+  var WEIGHT = { high: 3, medium: 2, low: 1 };
+  var LIMIT = 500, CACHE = "wf_app_tree:";
+
+  /* ---------------- model (same rules as Akatsuki's Hub) ---------------- */
+  function normalizeName(name) {
+    return String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "").replace(/app$/, "");
+  }
+  function close(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    if (Math.min(a.length, b.length) < 6 || Math.abs(a.length - b.length) > 1) return false;
+    var i = 0, j = 0, edits = 0;
+    while (i < a.length && j < b.length) {
+      if (a[i] === b[j]) { i++; j++; continue; }
+      if (++edits > 1) return false;
+      if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; }
+    }
+    return edits + (a.length - i) + (b.length - j) <= 1;
+  }
+  function wfKey(itemId) {
+    var slug = String(itemId || "").toLowerCase().replace(/^app:/, "").replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+    return ("wf-" + (slug || "item")).slice(0, 40);
+  }
+  function days(value, now) {
+    var t = value ? Date.parse(value) : NaN;
+    return isFinite(t) ? Math.max(0, Math.floor((now - t) / 864e5)) : null;
+  }
+  function ago(value, now) {
+    var n = days(value, now);
+    if (n == null) return "no task activity";
+    if (n === 0) return "active today";
+    if (n === 1) return "active yesterday";
+    if (n < 14) return "active " + n + " days ago";
+    if (n < 60) return "active " + Math.round(n / 7) + " weeks ago";
+    return "active " + Math.round(n / 30) + " months ago";
+  }
+  function isInt(n) { return typeof n === "number" && isFinite(n) && Math.floor(n) === n; }
+
+  // hubApps: Hub cards [{id,name,role}]; plans: akatsuki_app_plan rows; wf: progress rows.
+  function build(input) {
+    input = input || {};
+    var hubApps = input.hubApps || [], plans = input.plans || [], wf = input.wf || [], now = input.now || Date.now();
+    var cards = hubApps.filter(function (a) { return a && a.id && (a.role || "app") !== "api"; });
+    var services = hubApps.filter(function (a) { return a && a.role === "api"; }).map(function (a) { return a.name; });
+    var planBy = new Map(plans.map(function (p) { return [p.app_key, p]; }));
+    var wfBy = new Map(wf.map(function (w) { return [w.item_id, w]; }));
+    var claimed = new Set(plans.map(function (p) { return p.wf_item_id; }).filter(Boolean));
+    var cardKeys = new Set(cards.map(function (c) { return c.id; }));
+
+    function pairOf(key, name) {
+      var p = planBy.get(key);
+      if (p && p.wf_item_id != null) {
+        if (p.wf_item_id === "") return { item: null, how: "none" };
+        return { item: wfBy.get(p.wf_item_id) || null, how: "stored", missing: !wfBy.has(p.wf_item_id) };
+      }
+      var n = normalizeName(name);
+      var hits = wf.filter(function (w) { return !claimed.has(w.item_id) && close(normalizeName(w.name), n); });
+      return hits.length === 1 ? { item: hits[0], how: "auto" } : { item: null, how: "unpaired" };
+    }
+
+    var apps = [];
+    cards.forEach(function (c) { var pr = pairOf(c.id, c.name); apps.push({ key: c.id, name: c.name, contract: true, item: pr.item, how: pr.how, missing: pr.missing }); });
+    plans.forEach(function (p) {
+      if (cardKeys.has(p.app_key)) return;
+      var item = p.wf_item_id ? wfBy.get(p.wf_item_id) || null
+        : p.wf_item_id == null ? wf.find(function (w) { return wfKey(w.item_id) === p.app_key && !claimed.has(w.item_id); }) || null : null;
+      apps.push({ key: p.app_key, name: p.name, contract: false, item: item, how: p.wf_item_id ? "stored" : item ? "auto" : "none", stored: true });
+    });
+    var pairedIds = new Set(apps.map(function (a) { return a.item && a.item.item_id; }).filter(Boolean));
+    wf.forEach(function (w) {
+      if (w.five_rank && !pairedIds.has(w.item_id)) {
+        var key = wfKey(w.item_id);
+        if (apps.some(function (a) { return a.key === key; })) return;
+        apps.push({ key: key, name: w.name, contract: false, item: w, how: "auto", fromFive: true });
+        pairedIds.add(w.item_id);
+      }
+    });
+
+    var out = apps.map(function (a) {
+      var p = planBy.get(a.key) || {}, w = a.item;
+      var hubPriority = PRIORITY_LABEL[p.priority] ? p.priority : null;
+      var wfPriority = w && WF_PRIORITY[w.wf_priority] || null;
+      return {
+        key: a.key, name: a.name, contract: a.contract,
+        status: STATUS_LABEL[p.status] ? p.status : null,
+        priority: hubPriority || wfPriority, priorityFrom: hubPriority ? "hub" : wfPriority ? "wf" : null,
+        rank: isInt(p.rank) ? p.rank : null,
+        five: w && w.five_rank || null,
+        wfItemId: w ? w.item_id : null, wfName: w ? w.name : null, pairing: a.how, pairMissing: !!a.missing,
+        open: w ? Number(w.open_tasks) || 0 : 0, done: w ? Number(w.done_tasks) || 0 : 0,
+        last: w ? w.last_activity || null : null, lastLabel: w ? ago(w.last_activity, now) : "not paired with Weekly Focus",
+        daysIdle: w ? days(w.last_activity, now) : null
+      };
+    });
+
+    function byName(a, b) { return a.name.localeCompare(b.name); }
+    function nz(v, d) { return v == null ? d : v; }
+    var order = out.filter(function (a) { return a.status !== "done"; }).sort(function (a, b) {
+      return nz(a.rank, 1e4) - nz(b.rank, 1e4) || nz(a.five, 99) - nz(b.five, 99) ||
+        (WEIGHT[b.priority] || 0) - (WEIGHT[a.priority] || 0) || nz(a.daysIdle, 1e5) - nz(b.daysIdle, 1e5) || byName(a, b);
+    });
+    order.forEach(function (a, i) { a.buildPos = i + 1; });
+
+    // Inside a branch: build order first (as on the Hub's Build order tab), then name.
+    var groups = STATUS.map(function (s) { return { status: s[0], label: s[1] }; }).concat([{ status: null, label: "Status not set" }])
+      .map(function (g) {
+        return { status: g.status, label: g.label, apps: out.filter(function (a) { return a.status === g.status; })
+          .sort(function (a, b) { return nz(a.buildPos, 1e4) - nz(b.buildPos, 1e4) || byName(a, b); }) };
+      })
+      .filter(function (g) { return g.apps.length; });
+
+    return {
+      apps: out, groups: groups, order: order, services: services,
+      counts: {
+        total: out.length,
+        ongoing: out.filter(function (a) { return a.status === "ongoing"; }).length,
+        pending: out.filter(function (a) { return !a.contract; }).length,
+        unset: out.filter(function (a) { return !a.status; }).length
+      }
+    };
+  }
+
+  /* ---------------- reads ---------------- */
+  function classify(error) {
+    var message = String(error && error.message || ""), code = String(error && error.code || "");
+    if (code === "42P01" || code === "PGRST205" || (/akatsuki_app_plan|akatsuki_wf_app_progress|akatsuki_apps/i.test(message) && /not find|does not exist/i.test(message)))
+      return { status: "unavailable", message: "The app tree is not set up in the database yet. It comes with Akatsuki's App tree update (R075)." };
+    if (code === "42501" || code === "PGRST301" || code === "PGRST302")
+      return { status: "error", message: "The app tree could not be read for this account. Sign in again and refresh." };
+    if (code === "WF_SCOPE") return { status: "error", message: "The app tree answer did not match this account, so it was not shown." };
+    return { status: "error", message: "The app tree could not be loaded. Check your connection and try again." };
+  }
+  function load(client, owner) {
+    if (!client || typeof client.from !== "function" || !owner) return Promise.reject(Object.assign(new Error("Sign in first"), { code: "42501" }));
+    return Promise.all([
+      client.from(APPS).select("user_id,id,name,role").eq("user_id", owner).limit(LIMIT),
+      client.from(PLAN).select("user_id,app_key,name,status,priority,rank,wf_item_id").eq("user_id", owner).limit(LIMIT),
+      client.from(PROGRESS).select("user_id,item_id,name,active,wf_priority,five_rank,open_tasks,done_tasks,last_activity").eq("user_id", owner).limit(LIMIT)
+    ]).then(function (res) {
+      res.forEach(function (r) {
+        if (!r || r.error) throw (r && r.error) || new Error("No answer");
+        if (!Array.isArray(r.data) || r.data.some(function (row) { return !row || row.user_id !== owner; })) throw Object.assign(new Error("scope"), { code: "WF_SCOPE" });
+      });
+      var strip = function (rows) { return rows.map(function (r) { var o = {}; Object.keys(r).forEach(function (k) { if (k !== "user_id") o[k] = r[k]; }); return o; }); };
+      return { hubApps: strip(res[0].data), plans: strip(res[1].data), wf: strip(res[2].data) };
+    });
+  }
+  function readCache(owner) {
+    try { var c = JSON.parse(localStorage.getItem(CACHE + owner) || "null"); return c && c.owner === owner && c.data ? c : null; } catch (e) { return null; }
+  }
+  function writeCache(owner, data) {
+    try { localStorage.setItem(CACHE + owner, JSON.stringify({ owner: owner, at: Date.now(), data: data })); } catch (e) {}
+  }
+
+  /* ---------------- view ---------------- */
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
+  function when(ms) {
+    var d = new Date(ms); if (isNaN(d)) return "earlier";
+    return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+
+  var root = null, host = null, model = null, owner = null, status = "idle", message = "", savedAt = null, request = 0;
+
+  function appHtml(a) {
+    var tags = [];
+    if (a.priority) tags.push('<span class="wat-tag wat-pri-' + a.priority + '">' + esc(PRIORITY_LABEL[a.priority]) + (a.priorityFrom === "wf" ? '<span class="wat-sr"> priority, from Weekly Focus</span>' : '<span class="wat-sr"> priority</span>') + "</span>");
+    if (a.five) tags.push('<span class="wat-tag wat-five">★ Five #' + a.five + "</span>");
+    if (!a.contract) tags.push('<span class="wat-tag wat-pending">Contract pending</span>');
+    var meta = a.wfItemId ? a.open + " open · " + a.done + " done · " + a.lastLabel : "Not paired with a Weekly Focus app yet. Pair it in Akatsuki’s Hub.";
+    var canOpen = !!a.wfItemId && !!(host && host.hasProject(a.wfItemId));
+    if (a.wfItemId && !canOpen) meta = a.open + " open · " + a.done + " done · not on the board you have open";
+    var pos = a.buildPos ? '<span class="wat-pos" title="Build order from Akatsuki’s Hub"><span class="wat-sr">Build order </span>' + a.buildPos + "</span>" : '<span class="wat-pos wat-pos-done" aria-hidden="true">✓</span>';
+    var head = pos + '<span class="wat-name">' + esc(a.name) + "</span>";
+    var body = (tags.length ? '<span class="wat-tags">' + tags.join("") + "</span>" : "") + '<span class="wat-meta">' + esc(meta) + "</span>";
+    var main = canOpen
+      ? '<button type="button" class="wat-open" data-wat-open="' + esc(a.wfItemId) + '" data-wat-view="tree" aria-label="' + esc(a.name + ": open its Tree") + '"><span class="wat-row">' + head + "</span>" + body + "</button>"
+      : '<div class="wat-open wat-static"><span class="wat-row">' + head + "</span>" + body + "</div>";
+    var side = canOpen ? '<div class="wat-views"><button type="button" class="wat-view" data-wat-open="' + esc(a.wfItemId) + '" data-wat-view="tree" aria-label="' + esc(a.name + " Tree") + '">Tree</button><button type="button" class="wat-view" data-wat-open="' + esc(a.wfItemId) + '" data-wat-view="kanban" aria-label="' + esc(a.name + " Kanban") + '">Kanban</button></div>' : "";
+    return '<li class="wat-leaf' + (a.contract ? "" : " is-pending") + '" data-wat-app="' + esc(a.key) + '">' + main + side + "</li>";
+  }
+
+  function render() {
+    if (!root) return;
+    var c = model && model.counts;
+    root.querySelector("#watTally").innerHTML = c
+      ? '<span class="wat-tally">Ongoing <b>' + c.ongoing + "</b> of " + c.total + '</span><span class="wat-tally">Contract pending <b>' + c.pending + "</b></span>" +
+        (c.unset ? '<span class="wat-tally">No status yet <b>' + c.unset + "</b></span>" : "")
+      : "";
+    var st = root.querySelector("#watStatus"), text = "";
+    if (status === "signedout") text = "Sign in to see your app tree.";
+    else if (status === "loading" && !model) text = "Loading your app tree…";
+    else if (status === "loading") text = "Refreshing…";
+    else if (message) text = message + (model && savedAt ? " Showing the copy saved " + when(savedAt) + "." : "");
+    else if (model && c && c.unset) text = "Set a status for each app in Akatsuki’s Hub to sort the branches.";
+    st.textContent = text;
+    st.className = "wat-status" + (status === "error" || status === "unavailable" ? " is-warn" : "");
+    root.querySelector("#watRetry").hidden = !(status === "error" || status === "unavailable" || status === "offline");
+    var tree = root.querySelector("#watTree"), next = root.querySelector("#watNext");
+    if (!model) { tree.innerHTML = ""; tree.hidden = true; next.hidden = true; return; }
+    tree.hidden = false;
+    var up = model.order.filter(function (a) { return a.status !== "paused"; }).slice(0, 3);
+    next.hidden = !up.length;
+    next.innerHTML = up.length ? '<span class="wat-next-k">Next to build</span><ol>' + up.map(function (a) { return "<li>" + esc(a.name) + "</li>"; }).join("") + "</ol>" : "";
+    tree.innerHTML =
+      '<div class="wat-root"><span class="wat-root-mark" aria-hidden="true">⬢</span><span><b>Akatsuki</b><small>the base · ' + c.total + (c.total === 1 ? " app" : " apps") + "</small></span></div>" +
+      '<ul class="wat-branches" aria-label="Apps by status">' + model.groups.map(function (g) {
+        return '<li class="wat-branch" data-wat-status="' + esc(g.status || "unset") + '"><h3 class="wat-branch-head"><span>' + esc(g.label) + "</span><b>" + g.apps.length + "</b></h3>" +
+          '<ul class="wat-leaves" aria-label="' + esc(g.label) + '">' + g.apps.map(appHtml).join("") + "</ul></li>";
+      }).join("") + "</ul>" +
+      (model.services.length ? '<p class="wat-services">Services on the hub: ' + esc(model.services.join(" · ")) + "</p>" : "");
+  }
+
+  function refresh() {
+    if (!root || !host) return;
+    var ctx = host.context();
+    if (!ctx) { request++; model = null; owner = null; status = "signedout"; message = ""; render(); return; }
+    if (owner !== ctx.owner) { model = null; savedAt = null; owner = ctx.owner; var saved = readCache(ctx.owner); if (saved) { model = build(Object.assign({ now: Date.now() }, saved.data)); savedAt = saved.at; } }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) { status = "offline"; message = "You are offline. The app tree updates when you are back online."; render(); return; }
+    var mine = ++request; status = "loading"; message = ""; render();
+    load(ctx.client, ctx.owner).then(function (data) {
+      if (mine !== request || !ctx.current()) return;
+      writeCache(ctx.owner, data); savedAt = Date.now();
+      model = build(Object.assign({ now: Date.now() }, data)); status = "ready"; message = ""; render();
+    }, function (e) {
+      if (mine !== request || !ctx.current()) return;
+      var k = classify(e); status = k.status; message = k.message; render();
+    });
+  }
+
+  // After a board load or sign-in: re-read when the account changed, else just repaint.
+  function sync() {
+    if (!root || !host) return;
+    var ctx = host.context();
+    if ((ctx ? ctx.owner : null) !== owner || (ctx && status === "signedout")) refresh(); else render();
+  }
+
+  function mount(container, h) {
+    host = h;
+    if (root && root.parentNode === container) return;
+    root = document.createElement("div"); root.className = "wat"; root.id = "appTree";
+    root.innerHTML =
+      '<header class="wat-top"><div><div class="wat-eyebrow">All your apps</div><h2>App tree</h2>' +
+        '<p class="wat-sub">Akatsuki is the base and every app is a branch. Statuses, priorities and build order are the ones you set in <a href="' + HUB_URL + '" target="_blank" rel="noopener">Akatsuki’s Hub</a>; change them there. Tap an app to open its Tree and Kanban.</p></div>' +
+        '<div class="wat-right" id="watTally"></div></header>' +
+      '<div class="wat-bar"><p class="wat-status" id="watStatus" role="status" aria-live="polite"></p><button type="button" class="tbtn" id="watRetry" hidden>Try again</button><button type="button" class="tbtn" id="watRefresh">Refresh</button></div>' +
+      '<div class="wat-next" id="watNext" hidden></div>' +
+      '<div class="wat-tree" id="watTree" hidden></div>';
+    container.appendChild(root);
+    root.addEventListener("click", function (e) {
+      var b = e.target.closest("[data-wat-open]");
+      if (b) { host.open(b.getAttribute("data-wat-open"), b, b.getAttribute("data-wat-view")); return; }
+      if (e.target.closest("#watRetry,#watRefresh")) refresh();
+    });
+  }
+
+  var api = { build: build, load: load, classify: classify, normalizeName: normalizeName, close: close, wfKey: wfKey, ago: ago,
+    mount: mount, refresh: refresh, render: render, sync: sync, STATUS: STATUS, HUB_URL: HUB_URL };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  else window.WFAppTree = api;
+})();

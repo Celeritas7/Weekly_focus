@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v212", BUILD_N = 212;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v213", BUILD_N = 213;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -1091,6 +1091,7 @@
     var hadCore = targetOrder.some(isCore); pruneTargets(); if (hadCore && (boardPulled || !cloudConfigured())) { save(); cloudPushBoard(); }
     renderPulse(); renderFive(); renderCols(); renderMeta(); renderHome(); renderTaskDiagram(false); if (FGS.open) { paintFgsTabs(); paintFgsList(); }
     if (window.WFSphereDraft && window.WFSphereDraft.isOpen()) window.WFSphereDraft.refresh();   // v107: a sync pull while the draft is open
+    if (window.WFAppTree && sphereViewId === "sphereAppTree") window.WFAppTree.sync();   // v213: tap-through follows the board just loaded
     if (ENTER) { ENTER = false; setTimeout(function () { var ns = document.querySelectorAll(".wf-enter"); for (var i = 0; i < ns.length; i++) ns[i].classList.remove("wf-enter"); }, 720); }
     lastCloudSig = boardSig();
   }
@@ -8993,10 +8994,26 @@
     });
   }
   var sphereViewId = "sphereVisual";
+  /* v213: Sphere → App tree. Akatsuki at the root, every app a branch, read
+     from Akatsuki's Hub plan (status, priority, build order) and never written
+     here. Tapping an app opens that project's own Tree / Kanban window. */
+  var APP_TREE_HOST = {
+    context: function () {
+      if (window.__WF_SEED) { // preview/demo hook — never defined in the deployed app
+        var t = window.__WF_SEED.appTree;
+        return t && t.client ? { client: t.client, owner: t.owner, current: function () { return true; } } : null;
+      }
+      return revisionContext();
+    },
+    hasProject: function (id) { return !!itemById(id) && !!entries[id]; },
+    open: function (id, source, view) { openTaskDiagram(id, source, view === "kanban" ? "kanban" : "tree"); }
+  };
   function showScreen(id, view) {
     var draft = window.WFSphereDraft;
     if (!$(id)) id = "scrSphere";
     if (view) sphereViewId = view;
+    if (sphereViewId === "sphereAppTree" && (!window.WFAppTree || !$("sphereAppTree"))) sphereViewId = "sphereVisual";
+    var appTree = sphereViewId === "sphereAppTree";
     var visual = !!draft && sphereViewId === "sphereVisual";
     if (draft && draft.isOpen() && (id !== "scrSphere" || !visual)) draft.close();
     Array.prototype.forEach.call(document.querySelectorAll(".screen"), function (s) { s.classList.toggle("on", s.id === id); });
@@ -9006,14 +9023,18 @@
       if (on) t.setAttribute("aria-current", "page"); else t.removeAttribute("aria-current");
     });
     if (id === "scrSphere") {
-      $("sphereVisual").hidden = !visual;
-      $("scrWeek").hidden = visual;
+      var shown = appTree ? "sphereAppTree" : visual ? "sphereVisual" : "scrWeek";
+      $("sphereVisual").hidden = shown !== "sphereVisual";
+      $("scrWeek").hidden = shown !== "scrWeek";
+      if ($("sphereAppTree")) $("sphereAppTree").hidden = shown !== "sphereAppTree";
+      $("urgentDeadlines").hidden = appTree;
       $("sphereViewSwitch").querySelectorAll("button").forEach(function (b) {
-        var isVisual = b.getAttribute("data-sphere-view") === "sphereVisual";
-        b.disabled = isVisual && !draft;
-        b.setAttribute("aria-pressed", String(isVisual === visual));
+        var v = b.getAttribute("data-sphere-view");
+        b.disabled = (v === "sphereVisual" && !draft) || (v === "sphereAppTree" && !window.WFAppTree);
+        b.setAttribute("aria-pressed", String(v === shown));
       });
       if (visual && !draft.isOpen()) draft.open(SD_HOST, $("sphereVisual"));
+      if (appTree) { window.WFAppTree.mount($("sphereAppTree"), APP_TREE_HOST); window.WFAppTree.refresh(); }
     }
     window.scrollTo({ top: 0 });
   }
