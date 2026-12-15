@@ -622,8 +622,10 @@ async function realFixture(cached=false,expired=false){
       await tree.getByRole('button',{name:'Fit',exact:true}).click();
       assert.equal(await pct(),z0);assert(await inside());
       // Drag the empty canvas to move the tree.
-      const spot=await tree.locator('#watCanvas').evaluate(c=>{const r=c.getBoundingClientRect();
-        for(let y=r.top+6;y<r.bottom-6;y+=12)for(let x=r.left+6;x<r.right-6;x+=12){const el=document.elementFromPoint(x,y);if(el&&c.contains(el)&&!el.closest('button,a,.wat-root,.wat-branch-head,.wat-leaf'))return {x,y};}return null;});
+      const spot=await tree.locator('#watCanvas').evaluate(c=>{c.scrollIntoView({block:'center'});const r=c.getBoundingClientRect();
+        // elementFromPoint only sees the viewport, so look inside the part of the canvas on screen.
+        const top=Math.max(r.top,0),bottom=Math.min(r.bottom,window.innerHeight),left=Math.max(r.left,0),right=Math.min(r.right,window.innerWidth);
+        for(let y=top+6;y<bottom-6;y+=12)for(let x=left+6;x<right-6;x+=12){const el=document.elementFromPoint(x,y);if(el&&c.contains(el)&&!el.closest('button,a,.wat-root,.wat-branch-head,.wat-leaf'))return {x,y};}return null;});
       assert(spot,'the canvas has empty space to drag');
       const t0=await tree.locator('#watStage').evaluate(s=>s.style.transform);
       await page.mouse.move(spot.x,spot.y);await page.mouse.down();await page.mouse.move(spot.x-40,spot.y-30,{steps:5});await page.mouse.up();
