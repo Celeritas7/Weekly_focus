@@ -623,7 +623,7 @@ async function realFixture(cached=false,expired=false){
       assert.equal(await pct(),z0);assert(await inside());
       // Drag the empty canvas to move the tree.
       const spot=await tree.locator('#watCanvas').evaluate(c=>{const r=c.getBoundingClientRect();
-        for(let y=r.top+6;y<r.bottom-6;y+=12)for(let x=r.left+6;x<r.right-6;x+=12){const el=document.elementFromPoint(x,y);if(el&&(el===c||el.id==='watStage'||el.closest('svg.wat-links')))return {x,y};}return null;});
+        for(let y=r.top+6;y<r.bottom-6;y+=12)for(let x=r.left+6;x<r.right-6;x+=12){const el=document.elementFromPoint(x,y);if(el&&c.contains(el)&&!el.closest('button,a,.wat-root,.wat-branch-head,.wat-leaf'))return {x,y};}return null;});
       assert(spot,'the canvas has empty space to drag');
       const t0=await tree.locator('#watStage').evaluate(s=>s.style.transform);
       await page.mouse.move(spot.x,spot.y);await page.mouse.down();await page.mouse.move(spot.x-40,spot.y-30,{steps:5});await page.mouse.up();
