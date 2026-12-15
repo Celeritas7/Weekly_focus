@@ -223,3 +223,77 @@ test("the Akatsuki category opens first, else the first category with apps", () 
   assert.equal(T.defaultOpen([g("c:e", "Empty", 0), g("c:p", "productivity", 2)]), "c:p");
   assert.equal(T.defaultOpen([g("c:a", "Akatsuki", 0)]), null);
 });
+
+/* v216: an app's tasks inside the tree */
+const tasks = [
+  { id: "1", title: "Plan", parentId: null, column: "open" },
+  { id: "2", title: "Draft", parentId: "1", column: "done" },
+  { id: "3", title: "Review", parentId: "1", column: "open" },
+  { id: "4", title: "Polish", parentId: "3", column: "parked" },
+  { id: "5", title: "Ship", parentId: null, column: "open" },
+  { id: "6", title: "Orphan", parentId: "gone", column: "open" }
+];
+
+test("tasks show in saved order; a folded task hides everything under it", () => {
+  const all = T.visibleTasks(tasks, () => true);
+  assert.deepEqual(all.map(e => e.task.id), ["1", "2", "3", "4", "5", "6"]);
+  assert.deepEqual(all.map(e => e.depth), [0, 1, 1, 2, 0, 0]);
+  assert.deepEqual(all.map(e => e.parent), [-1, 0, 0, 2, -1, -1]);
+  assert.deepEqual(all.map(e => e.children), [2, 0, 1, 0, 0, 0]);
+  const shut1 = T.visibleTasks(tasks, t => t.id !== "1");
+  assert.deepEqual(shut1.map(e => e.task.id), ["1", "5", "6"]);
+  assert.equal(shut1[0].open, false);
+  const shut3 = T.visibleTasks(tasks, t => t.id !== "3");
+  assert.deepEqual(shut3.map(e => e.task.id), ["1", "2", "3", "5", "6"]);
+  assert.deepEqual(T.visibleTasks([], () => true), []);
+});
+
+const withTasks = (dir) => {
+  const s = spec([true, false]);
+  s.branches[0].leaves[0] = { w: 320, h: 110, hasTasks: true, open: true,
+    tasks: [{ w: 250, h: 52, depth: 0, parent: -1 }, { w: 250, h: 52, depth: 1, parent: 0 }, { w: 250, h: 52, depth: 0, parent: -1 }] };
+  s.branches[0].leaves[1] = { w: 320, h: 92, hasTasks: true, open: false, tasks: [] };
+  return s;
+};
+const allBoxes = L => boxes(L).concat(...L.branches.map(b => [].concat(...b.leaves.map(l => l.tasks || []))));
+
+test("Left: an open app's tasks sit in a column to the right of the apps; subtasks are indented", () => {
+  const L = T.axonLayout(withTasks("left"), "left");
+  const [a0, a1] = L.branches[0].leaves;
+  assert.equal(a0.tasks.length, 3); assert.equal(a1.tasks.length, 0);
+  assert.ok(a0.fold && a1.fold, "both apps have a + because both have tasks");
+  assert(a0.fold.x > a0.x + a0.w, "the + sits right of the app");
+  assert(a0.tasks.every(t => t.x > a0.fold.x), "tasks right of the +");
+  assert.equal(a0.tasks[1].x - a0.tasks[0].x, 28, "a subtask is indented");
+  assert(a1.y >= a0.tasks[2].y + a0.tasks[2].h, "the next app starts below the open app's tasks");
+  const all = allBoxes(L);
+  for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) assert(!overlap(all[i], all[j]), "no two cards overlap");
+  assert(all.every(b => b.x + b.w <= L.width && b.y + b.h <= L.height), "inside the stage");
+  // root->2 categories... 3 categories + 2 apps + 3 task links
+  assert.equal(L.links.length, 3 + 2 + 3);
+});
+
+test("Top: an open app's tasks stack under it, past its +", () => {
+  const L = T.axonLayout(withTasks("top"), "top");
+  const [a0, a1] = L.branches[0].leaves;
+  assert(a0.fold.y > a0.y + a0.h, "the + sits under the app");
+  assert(a0.tasks[0].y > a0.fold.y, "tasks under the +");
+  assert(a0.tasks.every(t => t.x > a0.x), "tasks indented from the app");
+  assert(a1.y > a0.tasks[2].y + a0.tasks[2].h, "the next app comes after the tasks");
+  const all = allBoxes(L);
+  for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) assert(!overlap(all[i], all[j]), "no two cards overlap");
+  assert(all.every(b => b.x + b.w <= L.width && b.y + b.h <= L.height), "inside the stage");
+  assert.equal(L.links.length, 3 + 2 + 3);
+});
+
+test("apps without tasks lay out exactly as before", () => {
+  for (const dir of ["left", "top"]) {
+    const L = T.axonLayout(spec([true, true]), dir);
+    assert(L.branches.every(b => b.leaves.every(l => l.fold === null && l.tasks.length === 0)));
+  }
+});
+
+test("the tree still writes nothing: tasks and the all-apps Kanban go through the host", () => {
+  assert(!/\.(upsert|insert|update|delete|rpc)\(/.test(source));
+  assert(/host\.tasks\(/.test(source) && /host\.kanban\(/.test(source) && /host\.openTask\(/.test(source));
+});

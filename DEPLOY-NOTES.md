@@ -1,3 +1,16 @@
+# v216 — App tree opens into tasks, and one Kanban for all apps · built on v215
+
+Upload `index.html`, `js/wf-app-tree.js`, `css/wf-app-tree.css`, `js/weekly-focus-app.js` and `sw.js` (cache → `weekly-focus-v216`, `?v=216`). **No SQL ships with this build**, and no new reads: tasks come from the boards Weekly Focus already has open.
+
+- Each app paired with a project on the open board gets a **+ n** fold. Open it and the app's tasks show in the tree (Left: to its right; Top: under it; List: under the card), each with its state (Open, Parked, Done). A task with subtasks has its own +/−. Tap a task to open its details. Expand all / Collapse all opens or folds tasks too; apps start folded, and folds are remembered on the device.
+- **Kanban · all apps** (toolbar) opens one board with every task of the tree's apps: tabs **All apps** first, then one tab per app with counts, columns Open / Parked / Done. On All apps each card carries its app's name. An app card's **Kanban** button opens the same board on that app's tab.
+- Moves on the combined board use the same actions and limits as the single-project Kanban (park, unpark, mark done; drag or buttons); a greyed-out button says why a move isn't allowed. Tapping a card title opens its details and comes back to the board.
+- The tree itself stays read only.
+
+Check: footer reads **build v216**; Sphere → App tree → + on an app shows its tasks; Kanban · all apps opens with the All apps tab.
+
+---
+
 # v215 — App tree, Axon-style: Akatsuki on Left or Top · built on v214
 
 Upload `index.html`, `js/wf-app-tree.js`, `css/wf-app-tree.css`, `js/weekly-focus-app.js` and `sw.js` (cache → `weekly-focus-v215`, `?v=215`). **No SQL ships with this build**, and no new reads.
