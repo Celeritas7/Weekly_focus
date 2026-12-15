@@ -526,6 +526,8 @@ async function realFixture(cached=false,expired=false){
   await run('Kanban move on a cached board saves offline, survives reload and stays pending after reconnect',async()=>{
     const {context,page,errors}=await realFixture(true);
     await page.locator('.sd-slot[data-sdk="app:cached-1"]').waitFor({state:'visible',timeout:10000});
+    // The offline reload below needs the service worker in control first, as in the saved-session test above.
+    await page.waitForFunction(()=>!!navigator.serviceWorker.controller,{},{timeout:10000});
     const key='wf_outbox:00000000-0000-4000-8000-000000000001:fixture';
     await context.setOffline(true);
     await page.locator('.sd-slot[data-sdk="app:cached-1"]').click();
