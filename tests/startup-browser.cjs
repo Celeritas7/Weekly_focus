@@ -554,7 +554,7 @@ async function realFixture(cached=false,expired=false){
     assert.match(await page.locator('#taskDiagramSummary').innerText(),/2 of 5 complete/);
     assert.deepEqual(errors,[]);await context.close();
   });
-  await run('Sphere App tree shows Akatsuki > category > app, switches to status branches and a horizontal layout, and opens each app\'s Tree and Kanban at phone and desktop widths',async()=>{
+  await run('Sphere App tree shows Akatsuki > category > app on the Left (Axon-style), folds, zooms and moves, turns to Top and List, switches to status branches, and opens each app\'s Tree and Kanban at phone and desktop widths',async()=>{
     for(const width of [390,1280]){
       const {context,page,errors}=await fixture('apptree',{width});
       const before=await page.evaluate(()=>JSON.stringify(window.__WF_SEED.entries));
@@ -566,12 +566,19 @@ async function realFixture(cached=false,expired=false){
       assert.equal(await page.locator('#sphereVisual').isVisible(),false);
       assert.equal(await page.locator('#scrWeek').isVisible(),false);
       const pressed=async(name)=>tree.getByRole('button',{name,exact:true}).getAttribute('aria-pressed');
-      assert.equal(await pressed('Category'),'true');assert.equal(await pressed('Vertical'),'true');
+      assert.equal(await pressed('Category'),'true');assert.equal(await pressed('Left'),'true');
+      assert.equal(await page.locator('#watTree').getAttribute('class'),'wat-tree is-left is-axon by-category');
       assert.match(await tree.locator('.wat-root').innerText(),/Akatsuki[\s\S]*4 apps[\s\S]*3 categories/);
-      // Categories in the Week board's group order, each app under its group with its Hub status.
-      assert.deepEqual(await tree.locator('.wat-branch-head span').allInnerTexts(),['productivity','Language study','Health','No category']);
+      // Categories in the Week board's group order; only the first category with apps starts open.
+      assert.deepEqual(await tree.locator('.wat-branch-head span:not(.wat-sr)').allInnerTexts(),['productivity','Language study','Health','No category']);
       assert.deepEqual(await tree.locator('.wat-branch[data-wat-cat="g-prod"] .wat-name').allInnerTexts(),['Mobile fixture','Kanban fixture']);
       assert.deepEqual((await tree.locator('.wat-branch[data-wat-cat="g-prod"] .wat-st').allInnerTexts()).map(t=>t.replace(/^Status:\s*/,'')),['Ongoing','Ongoing']);
+      assert.equal(await tree.locator('[data-wat-app="wf-elsewhere"]').count(),0,'Language study starts folded');
+      assert.equal(await tree.getByRole('button',{name:'Open Language study',exact:true}).getAttribute('aria-expanded'),'false');
+      assert.equal(await tree.getByRole('button',{name:'Fold productivity',exact:true}).getAttribute('aria-expanded'),'true');
+      assert.equal(await tree.locator('.wat-branch[data-wat-cat="g-health"] .wat-fold').count(),0,'an empty category has no fold button');
+      // Expand all opens every branch.
+      await tree.getByRole('button',{name:'Expand all',exact:true}).click();
       assert.match(await tree.locator('[data-wat-app="wf-elsewhere"] .wat-st').innerText(),/Paused/);
       assert.match(await tree.locator('[data-wat-app="rm"] .wat-st').innerText(),/No status/);
       assert.match(await tree.locator('.wat-branch[data-wat-cat="g-health"]').innerText(),/No apps from the tree in this category/);
@@ -588,35 +595,80 @@ async function realFixture(cached=false,expired=false){
       assert.match(await tree.innerText(),/Services on the hub: Open-Meteo/);
       assert.deepEqual((await page.evaluate(()=>window.__treeReads)).map(r=>r[0]).sort(),['akatsuki_app_plan','akatsuki_apps','akatsuki_wf_app_progress']);
       assert(await page.evaluate(()=>window.__treeReads.every(r=>r[1][0]==='user_id'&&r[1][1]==='fixture')));
-      // Vertical layout: branches side by side on desktop, stacked on the phone; never wider than the screen.
-      const boxes=await tree.locator('.wat-branch').evaluateAll(els=>els.map(e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};}));
-      if(width>=900){assert(Math.abs(boxes[0].y-boxes[1].y)<2,'desktop branches share a row');assert(boxes[1].x>boxes[0].x+boxes[0].w-2);}
-      else {assert(boxes[1].y>=boxes[0].y+boxes[0].h-2,'phone branches stack');assert(Math.abs(boxes[0].x-boxes[1].x)<2);}
+      const rect=(loc)=>loc.evaluateAll(els=>els.map(e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};}));
+      const canvasBox=async()=>(await rect(tree.locator('#watCanvas')))[0];
+      const inside=async()=>{const c=await canvasBox(),s=(await rect(tree.locator('#watStage')))[0];return s.x>=c.x-2&&s.y>=c.y-2&&s.x+s.w<=c.x+c.w+2&&s.y+s.h<=c.y+c.h+2;};
       const fits=()=>tree.evaluate(el=>el.getBoundingClientRect().right<=window.innerWidth+1&&el.scrollWidth<=el.clientWidth+1);
-      assert(await fits(),'tree never wider than the screen');
-      const leaf=await mobile.boundingBox();assert(leaf.width<=width,'leaf fits the screen');
-      await page.screenshot({path:'test-results/app-tree-'+width+'.png',fullPage:true});
-      // Horizontal: root on the left, categories in one column, each category's apps to its right.
-      await tree.getByRole('button',{name:'Horizontal',exact:true}).click();
-      assert.equal(await pressed('Horizontal'),'true');assert.equal(await pressed('Vertical'),'false');
-      assert.equal(await page.locator('#watTree').getAttribute('class'),'wat-tree is-horizontal by-category');
-      const root=await tree.locator('.wat-root').boundingBox();
-      const heads=await tree.locator('.wat-branch-head').evaluateAll(els=>els.map(e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};}));
+      // Expand all fits the whole tree in the canvas; Left: Akatsuki, then a column of categories, then apps.
+      assert(await inside(),'Expand all fits the tree in view');
+      let root=(await rect(tree.locator('.wat-root')))[0], heads=await rect(tree.locator('.wat-branch-head'));
       assert(heads.every(h=>Math.abs(h.x-heads[0].x)<2),'categories share one column');
       assert(heads[1].y>heads[0].y,'categories run top to bottom');
-      assert(heads[0].x>=root.x+root.width-1,'categories sit right of Akatsuki');
-      const prodLeaf=await mobile.boundingBox();
-      assert(prodLeaf.x>=heads[0].x+heads[0].w-1,'apps sit right of their category');
-      assert(await fits(),'horizontal tree scrolls inside its own box, the page never gets wider');
-      await page.screenshot({path:'test-results/app-tree-horizontal-'+width+'.png',fullPage:true});
-      assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('wf_app_tree_view')).layout),'horizontal');
+      assert(heads[0].x>=root.x+root.w-1,'categories sit right of Akatsuki');
+      assert((await mobile.boundingBox()).x>=heads[0].x+heads[0].w-1,'apps sit right of their category');
+      assert.equal(await tree.locator('.wat-links path').count(),4+4,'a curve to every category and every app');
+      assert(await fits(),'the tree never makes the page wider');
+      await page.screenshot({path:'test-results/app-tree-left-'+width+'.png',fullPage:true});
+      // Zoom buttons and Fit.
+      const pct=async()=>parseInt(await tree.locator('#watZoomPct').innerText(),10);
+      const z0=await pct();
+      await tree.getByRole('button',{name:'Zoom in',exact:true}).click();
+      assert(await pct()>z0,'zoom in');
+      await tree.getByRole('button',{name:'Zoom out',exact:true}).click();
+      await tree.getByRole('button',{name:'Zoom out',exact:true}).click();
+      assert(await pct()<z0,'zoom out');
+      await tree.getByRole('button',{name:'Fit',exact:true}).click();
+      assert.equal(await pct(),z0);assert(await inside());
+      // Drag the empty canvas to move the tree.
+      const spot=await tree.locator('#watCanvas').evaluate(c=>{const r=c.getBoundingClientRect();
+        for(let y=r.top+6;y<r.bottom-6;y+=12)for(let x=r.left+6;x<r.right-6;x+=12){const el=document.elementFromPoint(x,y);if(el&&(el===c||el.id==='watStage'||el.closest('svg.wat-links')))return {x,y};}return null;});
+      assert(spot,'the canvas has empty space to drag');
+      const t0=await tree.locator('#watStage').evaluate(s=>s.style.transform);
+      await page.mouse.move(spot.x,spot.y);await page.mouse.down();await page.mouse.move(spot.x-40,spot.y-30,{steps:5});await page.mouse.up();
+      assert.notEqual(await tree.locator('#watStage').evaluate(s=>s.style.transform),t0,'dragging moves the tree');
+      // Fold one branch, then Collapse all, and fold Akatsuki itself.
+      await tree.getByRole('button',{name:'Fold productivity',exact:true}).click();
+      assert.equal(await tree.locator('.wat-branch[data-wat-cat="g-prod"] .wat-leaf').count(),0);
+      assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('wf_app_tree_view')).fold['c:g-prod']),false);
+      await tree.getByRole('button',{name:'Open productivity',exact:true}).click();
+      assert.equal(await tree.locator('.wat-branch[data-wat-cat="g-prod"] .wat-leaf').count(),2);
+      await tree.getByRole('button',{name:'Collapse all',exact:true}).click();
+      assert.equal(await tree.locator('.wat-leaf').count(),0);
+      await tree.getByRole('button',{name:'Fold Akatsuki',exact:true}).click();
+      assert.equal(await tree.locator('.wat-branch').count(),0);
+      assert.match(await tree.innerText(),/4 categories and 4 apps are folded/);
+      await tree.getByRole('button',{name:'Open Akatsuki',exact:true}).click();
+      await tree.getByRole('button',{name:'Expand all',exact:true}).click();
+      // Top: Akatsuki above a row of categories, apps stacked under their category.
+      await tree.getByRole('button',{name:'Top',exact:true}).click();
+      assert.equal(await pressed('Top'),'true');assert.equal(await pressed('Left'),'false');
+      assert.equal(await page.locator('#watTree').getAttribute('class'),'wat-tree is-top is-axon by-category');
+      await tree.getByRole('button',{name:'Fit',exact:true}).click();
+      root=(await rect(tree.locator('.wat-root')))[0];heads=await rect(tree.locator('.wat-branch-head'));
+      assert(heads.every(h=>Math.abs(h.y-heads[0].y)<2),'categories share one row');
+      assert(heads[1].x>heads[0].x,'categories run left to right');
+      assert(heads[0].y>=root.y+root.h-1,'categories sit under Akatsuki');
+      const ml=await mobile.boundingBox();
+      assert(ml.y>=heads[0].y+heads[0].h-1&&ml.x>=heads[0].x-1,'apps hang under their category');
+      assert(await inside());assert(await fits());
+      await page.screenshot({path:'test-results/app-tree-top-'+width+'.png',fullPage:true});
+      assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('wf_app_tree_view')).layout),'top');
+      // List: the v213 rail. Branches side by side on desktop, stacked on the phone.
+      await tree.getByRole('button',{name:'List view',exact:true}).click();
+      assert.equal(await page.locator('#watTree').getAttribute('class'),'wat-tree is-list by-category');
+      const boxes=await rect(tree.locator('.wat-branch'));
+      if(width>=900){assert(Math.abs(boxes[0].y-boxes[1].y)<2,'desktop branches share a row');assert(boxes[1].x>boxes[0].x+boxes[0].w-2);}
+      else {assert(boxes[1].y>=boxes[0].y+boxes[0].h-2,'phone branches stack');assert(Math.abs(boxes[0].x-boxes[1].x)<2);}
+      assert(await fits(),'tree never wider than the screen');
+      assert((await mobile.boundingBox()).width<=width,'leaf fits the screen');
+      assert.equal(await tree.locator('#watAxonBar').isVisible(),false);
+      await page.screenshot({path:'test-results/app-tree-list-'+width+'.png',fullPage:true});
       // Status branches are still one tap away.
       await tree.getByRole('button',{name:'Status',exact:true}).click();
       assert.deepEqual(await tree.locator('.wat-branch-head span').allInnerTexts(),['Ongoing','Paused','Status not set']);
       assert.deepEqual(await tree.locator('.wat-branch[data-wat-status="ongoing"] .wat-name').allInnerTexts(),['Mobile fixture','Kanban fixture']);
       assert.equal(await tree.locator('.wat-st').count(),0);
       await tree.getByRole('button',{name:'Category',exact:true}).click();
-      await tree.getByRole('button',{name:'Vertical',exact:true}).click();
       // Tap-through: each app opens its own project window on the asked view.
       await tree.getByRole('button',{name:'Kanban fixture Kanban',exact:true}).click();
       const dialog=page.locator('#taskDiagramDialog');await dialog.waitFor({state:'visible'});
@@ -624,6 +676,9 @@ async function realFixture(cached=false,expired=false){
       assert.equal(await page.getByRole('tab',{name:'Kanban'}).getAttribute('aria-selected'),'true');
       assert.deepEqual(await kanbanTitles(page,'parked'),['Old card']);
       await page.locator('#taskDiagramClose').click();await dialog.waitFor({state:'hidden'});
+      // ... and from the Axon-style tree too.
+      await tree.getByRole('button',{name:'Left',exact:true}).click();
+      await tree.getByRole('button',{name:'Fit',exact:true}).click();
       await mobile.getByRole('button',{name:'Mobile fixture: open its Tree',exact:true}).click();
       await dialog.waitFor({state:'visible'});
       assert.equal(await page.locator('#taskDiagramTitle').innerText(),'Mobile fixture');
@@ -635,6 +690,17 @@ async function realFixture(cached=false,expired=false){
       assert.equal(await page.evaluate(()=>JSON.stringify(window.__WF_SEED.entries)),before);
       assert.deepEqual(errors,[]);await context.close();
     }
+  });
+  await run('App tree opens an old Horizontal or Vertical choice as Akatsuki on Left, and keeps a folded branch folded',async()=>{
+    const {context,page,errors}=await fixture('apptree',{width:390});
+    await page.evaluate(()=>localStorage.setItem('wf_app_tree_view',JSON.stringify({group:'category',layout:'horizontal',fold:{'c:g-prod':false,'c:g-lang':true}})));
+    await page.reload();
+    await page.locator('#sphereViewSwitch').getByRole('button',{name:'App tree',exact:true}).click();
+    const tree=page.locator('#appTree');await tree.locator('.wat-root').waitFor({state:'visible'});
+    assert.equal(await tree.getByRole('button',{name:'Left',exact:true}).getAttribute('aria-pressed'),'true');
+    assert.equal(await tree.locator('.wat-branch[data-wat-cat="g-prod"] .wat-leaf').count(),0);
+    assert.equal(await tree.locator('[data-wat-app="wf-elsewhere"]').count(),1);
+    assert.deepEqual(errors,[]);await context.close();
   });
   await run('App tree without a signed-in data account asks to sign in instead of failing',async()=>{
     const {context,page,errors}=await fixture('signedin',{width:390});

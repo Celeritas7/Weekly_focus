@@ -160,3 +160,66 @@ test("categories: no groups at all puts every app under No category", () => {
   assert.equal(out[0].apps.length, model().apps.length);
   assert.deepEqual(T.byCategory(null, null), []);
 });
+
+// v215: Akatsuki on Left / Top, an Axon-style tree placed from measured card sizes.
+const spec = (opens) => ({
+  root: { w: 250, h: 64 },
+  branches: [
+    { id: "c:aka", w: 210, h: 44, open: opens[0], leaves: [{ w: 320, h: 110 }, { w: 320, h: 92 }] },
+    { id: "c:lang", w: 210, h: 44, open: opens[1], leaves: [{ w: 320, h: 100 }] },
+    { id: "c:hq", w: 210, h: 44, open: false, leaves: [] }
+  ]
+});
+const overlap = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+const boxes = L => [L.root].concat(...L.branches.map(b => [b.head].concat(b.leaves)));
+
+test("Left: Akatsuki, then categories, then apps in columns; categories sit at the middle of their apps", () => {
+  const L = T.axonLayout(spec([true, false]), "left");
+  const [aka, lang, hq] = L.branches;
+  assert(aka.head.x > L.root.x + L.root.w, "categories right of Akatsuki");
+  assert(aka.leaves.every(l => l.x > aka.head.x + aka.head.w), "apps right of their category");
+  assert.equal(new Set(L.branches.map(b => b.head.x)).size, 1, "categories share one column");
+  const mid = (aka.leaves[0].y + aka.leaves[0].h / 2 + aka.leaves[1].y + aka.leaves[1].h / 2) / 2;
+  assert.equal(aka.head.y + aka.head.h / 2, mid);
+  assert.equal(lang.leaves.length, 0); assert.ok(lang.fold, "a folded category keeps its + button");
+  assert.equal(hq.fold, null, "an empty category has nothing to fold");
+  assert(lang.head.y > aka.leaves[1].y && hq.head.y > lang.head.y, "top to bottom in order");
+  const all = boxes(L);
+  for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) assert(!overlap(all[i], all[j]), "no two cards overlap");
+  assert(all.every(b => b.x + b.w <= L.width && b.y + b.h <= L.height), "everything inside the canvas");
+  assert.equal(L.links.length, 3 + 2, "one curve per category and per open app");
+  assert(L.links.every(d => /^M[\d.]+ [\d.]+C/.test(d)), "S-curves");
+  assert(L.rootFold.x > L.root.x + L.root.w - 1 && aka.fold.x > aka.head.x + aka.head.w - 1, "folds on the child side");
+});
+
+test("Top: Akatsuki above a row of categories, each category's apps stacked under it", () => {
+  const L = T.axonLayout(spec([true, true]), "top");
+  const [aka, lang, hq] = L.branches;
+  assert(L.branches.every(b => b.head.y === aka.head.y), "categories share one row");
+  assert(aka.head.y > L.root.y + L.root.h, "categories under Akatsuki");
+  assert(lang.head.x > aka.head.x + aka.head.w && hq.head.x > lang.head.x + lang.head.w, "left to right in order");
+  assert(aka.leaves[0].y > aka.head.y + aka.head.h && aka.leaves[1].y > aka.leaves[0].y + aka.leaves[0].h, "apps stack down");
+  assert(lang.head.x >= aka.leaves[0].x + aka.leaves[0].w, "a column is as wide as its apps");
+  const rc = L.root.x + L.root.w / 2, row = [aka.head.x, hq.head.x + hq.head.w];
+  assert(Math.abs(rc - (row[0] + row[1]) / 2) <= 1, "Akatsuki centred over the row");
+  const all = boxes(L);
+  for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) assert(!overlap(all[i], all[j]));
+  assert(all.every(b => b.x + b.w <= L.width && b.y + b.h <= L.height));
+  assert.equal(L.links.length, 3 + 3);
+  assert(L.rootFold.y > L.root.y + L.root.h - 1, "Akatsuki's fold sits under it");
+});
+
+test("folding Akatsuki hides every branch but keeps its + button", () => {
+  for (const dir of ["left", "top"]) {
+    const s = spec([true, true]); s.rootOpen = false; s.hasBranches = true;
+    const L = T.axonLayout(s, dir);
+    assert.equal(L.branches.length, 0); assert.equal(L.links.length, 0); assert.ok(L.rootFold);
+  }
+});
+
+test("the Akatsuki category opens first, else the first category with apps", () => {
+  const g = (key, label, n) => ({ key, label, apps: Array(n).fill({}) });
+  assert.equal(T.defaultOpen([g("c:p", "productivity", 2), g("c:a", "Akatsuki", 3)]), "c:a");
+  assert.equal(T.defaultOpen([g("c:e", "Empty", 0), g("c:p", "productivity", 2)]), "c:p");
+  assert.equal(T.defaultOpen([g("c:a", "Akatsuki", 0)]), null);
+});
