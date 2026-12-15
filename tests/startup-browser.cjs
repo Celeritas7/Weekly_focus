@@ -556,7 +556,7 @@ async function realFixture(cached=false,expired=false){
     assert.match(await page.locator('#taskDiagramSummary').innerText(),/2 of 5 complete/);
     assert.deepEqual(errors,[]);await context.close();
   });
-  await run('Sphere App tree shows Akatsuki > category > app on the Left (Axon-style), folds, zooms and moves, turns to Top and List, switches to status branches, and opens each app\'s Tree and Kanban at phone and desktop widths',async()=>{
+  await run('Sphere App tree shows Akatsuki > category > app > task on the Left (Axon-style), folds, zooms and moves, turns to Top and List, switches to status branches, and opens each app\'s Tree and the all-apps Kanban at phone and desktop widths',async()=>{
     for(const width of [390,1280]){
       const {context,page,errors}=await fixture('apptree',{width});
       const before=await page.evaluate(()=>JSON.stringify(window.__WF_SEED.entries));
@@ -579,6 +579,9 @@ async function realFixture(cached=false,expired=false){
       assert.equal(await tree.getByRole('button',{name:'Open Language study',exact:true}).getAttribute('aria-expanded'),'false');
       assert.equal(await tree.getByRole('button',{name:'Fold productivity',exact:true}).getAttribute('aria-expanded'),'true');
       assert.equal(await tree.locator('.wat-branch[data-wat-cat="g-health"] .wat-fold').count(),0,'an empty category has no fold button');
+      // v216: an app's tasks start folded behind its "+ n".
+      assert.equal(await tree.locator('.wat-task').count(),0);
+      assert.equal(await tree.getByRole('button',{name:'Open the tasks of Mobile fixture (2 tasks)',exact:true}).getAttribute('aria-expanded'),'false');
       // Expand all opens every branch.
       await tree.getByRole('button',{name:'Expand all',exact:true}).click();
       assert.match(await tree.locator('[data-wat-app="wf-elsewhere"] .wat-st').innerText(),/Paused/);
@@ -593,6 +596,11 @@ async function realFixture(cached=false,expired=false){
       assert.match(await tree.locator('[data-wat-app="wf-elsewhere"]').innerText(),/not on the board you have open/);
       assert.equal(await tree.locator('[data-wat-app="wf-elsewhere"] button').count(),0);
       assert.match(await tree.locator('[data-wat-app="rm"]').innerText(),/Pair it in Akatsuki/);
+      assert.equal(await tree.locator('[data-wat-app="rm"] .wat-fold-app').count(),0,'an unpaired app has no tasks to open');
+      // v216: Expand all opens each app's tasks too, in checklist order, with their state.
+      assert.deepEqual(await mobile.locator('.wat-task-t').allInnerTexts(),['Synthetic task','Finished task']);
+      assert.deepEqual(await mobile.locator('.wat-task-st').allInnerTexts(),['Open','Done']);
+      assert.deepEqual(await tree.locator('[data-wat-app="wf-kanban"] .wat-task-st').allInnerTexts(),['Open','Parked']);
       assert.match(await tree.locator('#watNext').innerText(),/Next to build[\s\S]*Mobile fixture[\s\S]*Kanban fixture/i);
       assert.match(await tree.innerText(),/Services on the hub: Open-Meteo/);
       assert.deepEqual((await page.evaluate(()=>window.__treeReads)).map(r=>r[0]).sort(),['akatsuki_app_plan','akatsuki_apps','akatsuki_wf_app_progress']);
@@ -608,7 +616,17 @@ async function realFixture(cached=false,expired=false){
       assert(heads[1].y>heads[0].y,'categories run top to bottom');
       assert(heads[0].x>=root.x+root.w-1,'categories sit right of Akatsuki');
       assert((await mobile.boundingBox()).x>=heads[0].x+heads[0].w-1,'apps sit right of their category');
-      assert.equal(await tree.locator('.wat-links path').count(),4+4,'a curve to every category and every app');
+      assert.equal(await tree.locator('.wat-links path').count(),4+4+2+2,'a curve to every category, every app and every task');
+      const tasksBox=await rect(mobile.locator('.wat-task')),mobileBox=await mobile.boundingBox();
+      assert(tasksBox.every(t=>t.x>=mobileBox.x+mobileBox.width-1),'tasks sit right of their app');
+      assert(tasksBox[1].y>=tasksBox[0].y+tasksBox[0].h-1,'tasks run top to bottom');
+      // Fold and open one app's tasks.
+      await tree.getByRole('button',{name:'Fold the tasks of Mobile fixture (2 tasks)',exact:true}).click();
+      assert.equal(await mobile.locator('.wat-task').count(),0);
+      assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('wf_app_tree_view')).fold['a:mobile']),false);
+      await tree.getByRole('button',{name:'Open the tasks of Mobile fixture (2 tasks)',exact:true}).click();
+      assert.equal(await mobile.locator('.wat-task').count(),2);
+      assert(await inside(),'still fits after folding an app');
       assert(await fits(),'the tree never makes the page wider');
       await page.screenshot({path:'test-results/app-tree-left-'+width+'.png',fullPage:true});
       // Zoom buttons and Fit.
@@ -654,6 +672,8 @@ async function realFixture(cached=false,expired=false){
       assert(heads[0].y>=root.y+root.h-1,'categories sit under Akatsuki');
       const ml=await mobile.boundingBox();
       assert(ml.y>=heads[0].y+heads[0].h-1&&ml.x>=heads[0].x-1,'apps hang under their category');
+      const topTasks=await rect(mobile.locator('.wat-task'));
+      assert(topTasks[0].y>=ml.y+ml.height-1&&topTasks[0].x>ml.x,'tasks hang under their app');
       assert(await inside());assert(await fits());
       await page.screenshot({path:'test-results/app-tree-top-'+width+'.png',fullPage:true});
       assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('wf_app_tree_view')).layout),'top');
@@ -673,13 +693,29 @@ async function realFixture(cached=false,expired=false){
       assert.deepEqual(await tree.locator('.wat-branch[data-wat-status="ongoing"] .wat-name').allInnerTexts(),['Mobile fixture','Kanban fixture']);
       assert.equal(await tree.locator('.wat-st').count(),0);
       await tree.getByRole('button',{name:'Category',exact:true}).click();
-      // Tap-through: each app opens its own project window on the asked view.
-      await tree.getByRole('button',{name:'Kanban fixture Kanban',exact:true}).click();
-      const dialog=page.locator('#taskDiagramDialog');await dialog.waitFor({state:'visible'});
-      assert.equal(await page.locator('#taskDiagramTitle').innerText(),'Kanban fixture');
-      assert.equal(await page.getByRole('tab',{name:'Kanban'}).getAttribute('aria-selected'),'true');
-      assert.deepEqual(await kanbanTitles(page,'parked'),['Old card']);
-      await page.locator('#taskDiagramClose').click();await dialog.waitFor({state:'hidden'});
+      // List view keeps an app's tasks under its card.
+      assert.deepEqual(await mobile.locator('.wat-task-t').allInnerTexts(),['Synthetic task','Finished task']);
+      // v216: an app's Kanban opens the all-apps Kanban on that app's tab.
+      await tree.getByRole('button',{name:'Kanban fixture Kanban, with all apps',exact:true}).click();
+      const all=page.locator('#allKanbanDialog');await all.waitFor({state:'visible'});
+      const tabs=page.locator('#allKanbanTabs [role="tab"]');
+      assert.deepEqual((await tabs.allInnerTexts()).map(t=>t.replace(/\s+/g,' ').trim()),['All apps 4','Mobile fixture 2','Kanban fixture 2']);
+      assert.equal(await page.locator('#allKanbanTabs [aria-selected="true"]').innerText().then(t=>t.replace(/\s+/g,' ').trim()),'Kanban fixture 2');
+      const allCol=col=>page.locator('#allKanbanBoard [data-kanban-column="'+col+'"] .wf-kcard-title').allInnerTexts();
+      assert.deepEqual(await allCol('open'),['Draw cards']);assert.deepEqual(await allCol('parked'),['Old card']);
+      assert.equal(await page.locator('#allKanbanBoard .wf-kapp').count(),0,'one app: no app labels');
+      await page.locator('#allKanbanTabs').getByRole('tab',{name:/^All apps/}).click();
+      assert.deepEqual(await allCol('open'),['Synthetic task','Draw cards']);
+      assert.deepEqual(await allCol('parked'),['Old card']);assert.deepEqual(await allCol('done'),['Finished task']);
+      assert.deepEqual(await page.locator('#allKanbanBoard [data-kanban-column="open"] .wf-kapp').allInnerTexts(),['Mobile fixture','Kanban fixture']);
+      assert.match(await page.locator('#allKanbanSummary').innerText(),/4 tasks across 2 apps · 2 open · 1 parked · 1 done/);
+      // Arrow keys move between tabs.
+      await page.locator('#allKanbanTabs [aria-selected="true"]').focus();await page.keyboard.press('ArrowRight');
+      assert.match(await page.locator('#allKanbanTabs [aria-selected="true"]').innerText(),/Mobile fixture/);
+      assert.deepEqual(await allCol('open'),['Synthetic task']);
+      await page.screenshot({path:'test-results/app-tree-kanban-'+width+'.png'});
+      await page.locator('#allKanbanClose').click();await all.waitFor({state:'hidden'});
+      const dialog=page.locator('#taskDiagramDialog');
       // ... and from the Axon-style tree too.
       await tree.getByRole('button',{name:'Left',exact:true}).click();
       await tree.getByRole('button',{name:'Fit',exact:true}).click();
@@ -705,6 +741,50 @@ async function realFixture(cached=false,expired=false){
     assert.equal(await tree.locator('.wat-branch[data-wat-cat="g-prod"] .wat-leaf').count(),0);
     assert.equal(await tree.locator('[data-wat-app="wf-elsewhere"]').count(),1);
     assert.deepEqual(errors,[]);await context.close();
+  });
+  await run('All-apps Kanban moves a card with the existing task action, opens task details and comes back, and the tree follows',async()=>{
+    for(const width of [390,1280]){
+      const {context,page,errors}=await fixture('apptree',{width});
+      await page.locator('#sphereViewSwitch').getByRole('button',{name:'App tree',exact:true}).click();
+      const tree=page.locator('#appTree');await tree.locator('.wat-root').waitFor({state:'visible'});
+      const open=tree.getByRole('button',{name:'Kanban · all apps',exact:true});
+      await open.click();
+      const all=page.locator('#allKanbanDialog');await all.waitFor({state:'visible'});
+      assert.match(await page.locator('#allKanbanTabs [aria-selected="true"]').innerText(),/All apps/);
+      assert.match(await page.locator('#allKanbanAvail').innerText(),/Moves save on this device first/);
+      const board=page.locator('#allKanbanBoard'),allCol=col=>board.locator('[data-kanban-column="'+col+'"] .wf-kcard-title').allInnerTexts();
+      const card=(item,id)=>board.locator('[data-kanban-item="'+item+'"][data-kanban-card="'+id+'"]');
+      if(width===1280) await card('app:kanban','k1').dragTo(board.locator('[data-kanban-column="parked"]'));
+      else await card('app:kanban','k1').getByRole('button',{name:'Park: Draw cards'}).click();
+      await board.locator('[data-kanban-column="parked"] [data-kanban-card="k1"]').waitFor();
+      assert.deepEqual(await allCol('parked'),['Draw cards','Old card']);
+      let rows=await page.evaluate(()=>window.__WF_SEED.entries['app:kanban'].subtasks);
+      assert.equal(rows.find(r=>r.id==='k1').lat,true);
+      assert.deepEqual(await page.evaluate(()=>window.__WF_SEED.entries['app:fixture'].subtasks.map(r=>[r.id,!!r.done,!!r.lat])),[['one',false,false],['two',true,false]],'other apps untouched');
+      await card('app:fixture','one').getByRole('button',{name:'Mark done: Synthetic task'}).click();
+      await board.locator('[data-kanban-column="done"] [data-kanban-card="one"]').waitFor();
+      assert.equal(await page.evaluate(()=>window.__WF_SEED.entries['app:fixture'].subtasks.find(r=>r.id==='one').done),true);
+      assert.match(await page.locator('#allKanbanTabs').innerText(),/All apps\s*4/);
+      // A card's title opens the existing task details; closing them comes back to the board.
+      await card('app:kanban','k2').locator('[data-kanban-open]').click();
+      await page.locator('#taskModal.open').waitFor();
+      assert.equal(await page.locator('#tkName').innerText(),'Old card');
+      assert.equal(await all.isVisible(),false);
+      await page.locator('#tkClose').click();
+      await all.waitFor({state:'visible'});
+      assert.equal(await page.evaluate(()=>document.activeElement&&document.activeElement.getAttribute('data-kanban-open')),'k2');
+      await page.keyboard.press('Escape');await all.waitFor({state:'hidden'});
+      assert.equal(await page.evaluate(()=>document.activeElement&&document.activeElement.getAttribute('data-wat-kanban-all')),'1','focus back on the Kanban button');
+      // The tree shows the moves.
+      await tree.getByRole('button',{name:'Expand all',exact:true}).click();
+      assert.deepEqual(await tree.locator('[data-wat-app="wf-kanban"] .wat-task-st').allInnerTexts(),['Parked','Parked']);
+      assert.deepEqual(await tree.locator('[data-wat-app="mobile"] .wat-task-st').allInnerTexts(),['Done','Done']);
+      // A task in the tree opens the same task details.
+      await tree.locator('[data-wat-app="mobile"]').getByRole('button',{name:'Open task details: Finished task',exact:true}).click();
+      await page.locator('#taskModal.open').waitFor();
+      assert.equal(await page.locator('#tkName').innerText(),'Finished task');
+      assert.deepEqual(errors,[]);await context.close();
+    }
   });
   await run('App tree without a signed-in data account asks to sign in instead of failing',async()=>{
     const {context,page,errors}=await fixture('signedin',{width:390});

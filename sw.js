@@ -3,7 +3,7 @@
    never cached; the app's outbox queues edits and syncs them when back online. */
 /* BUMP THIS CONSTANT ON EVERY DEPLOY so browsers reinstall the new build and the
    activate handler purges older caches (stops a stale build being served). */
-const CACHE = "weekly-focus-v215";
+const CACHE = "weekly-focus-v216";
 /* v144: app logos (Akatsuki's logo store, sibling apps' icons) live in their own cache, kept across builds, so the
    sphere shows them offline. Served from the cache at once and refreshed in the background (a changed logo shows on
    the next open). Capped at LOGO_MAX entries. */
@@ -11,9 +11,9 @@ const LOGOS = "wf-logos-v1", LOGO_MAX = 300;
 /* v162: pinned same-origin auth library; offline installation never waits on a CDN. */
 const ASSETS = [
   "./", "./index.html", "./js/vendor/supabase-2.119.0.js",
-  "./js/config.js", "./js/akatsuki-client.js?v=215", "./js/akatsuki-banner.js?v=215", "./js/wf-purchase-adapter.js?v=215", "./js/wf-task-data.js?v=215", "./js/wf-task-engine.js?v=215", "./js/weekly-focus-app.js?v=215", "./js/info-feeds.js", "./js/wf-cc-bridge-v2.js?v=215",
-  "./css/weekly-focus.css", "./css/home-screens.css?v=153", "./css/wf-login.css?v=215", "./js/wf-login.js?v=215", "./js/wf-code-hl.js", "./js/wf-code.js?v=215", "./css/wf-code-browser.css?v=215", "./js/wf-logos.js", "./js/wf-sphere-draft.js?v=215", "./js/wf-zip.js", "./css/wf-sphere-draft.css?v=215",
-  "./css/wf-detail-ui.css?v=215", "./js/wf-app-tree.js?v=215", "./css/wf-app-tree.css?v=215", "./js/wf-detail-ui.js?v=156",
+  "./js/config.js", "./js/akatsuki-client.js?v=216", "./js/akatsuki-banner.js?v=216", "./js/wf-purchase-adapter.js?v=216", "./js/wf-task-data.js?v=216", "./js/wf-task-engine.js?v=216", "./js/weekly-focus-app.js?v=216", "./js/info-feeds.js", "./js/wf-cc-bridge-v2.js?v=216",
+  "./css/weekly-focus.css", "./css/home-screens.css?v=153", "./css/wf-login.css?v=216", "./js/wf-login.js?v=216", "./js/wf-code-hl.js", "./js/wf-code.js?v=216", "./css/wf-code-browser.css?v=216", "./js/wf-logos.js", "./js/wf-sphere-draft.js?v=216", "./js/wf-zip.js", "./css/wf-sphere-draft.css?v=216",
+  "./css/wf-detail-ui.css?v=216", "./js/wf-app-tree.js?v=216", "./css/wf-app-tree.css?v=216", "./js/wf-detail-ui.js?v=156",
   // Dormant revision mount and its complete same-origin dependency graph.
   "./js/wf-revision-mount.mjs", "./js/wf-revision-outbox.mjs", "./js/wf-revision-completion.mjs",
   "./js/wf-revision-lifecycle.mjs", "./js/wf-revision-integrations.mjs", "./js/wf-revision-writers.mjs",

@@ -1,4 +1,4 @@
-# App tree (v213, categories v214, Axon-style Left/Top v215)
+# App tree (v213, categories v214, Axon-style Left/Top v215, tasks and all-apps Kanban v216)
 
 Sphere → **App tree** shows Akatsuki, the base, with your categories branching off it and every app under its category.
 
@@ -26,5 +26,14 @@ All three reads are filtered to the signed-in owner and checked again on arrival
 - **Priority**: the Hub's, else the Weekly Focus priority.
 - **Build order**: rank set in the Hub, then Five place, priority, most recent work. Done apps leave the order.
 
+## Tasks in the tree (v216)
+- An app paired with a project on the open board has a **+ n** fold (`a:<app key>` in `fold`, folded by default). Open, it lists the project's tasks in the engine's tree order (`TaskEngine.diagramLayout`), with state from `TaskEngine.kanbanModel` (Open / Parked / Done). A task with subtasks has its own fold (`t:<project id>|<task id>`, open by default).
+- Left: tasks in a column to the right of the app; Top: under the app; List: under the card. Layout is part of `WFAppTree.axonLayout` (leaf `tasks`), folding order is `WFAppTree.visibleTasks`.
+- Tapping a task opens its details (`openTaskSheet`). The tree never writes.
+
+## All-apps Kanban (v216)
+- **Kanban · all apps** in the toolbar, or an app card's **Kanban** button (which opens on that app's tab), opens `#allKanbanDialog`: one board with every task of the tree's paired apps, tabs **All apps** then one per app with counts, columns Open / Parked / Done.
+- Moves go through the same code and gates as the project Kanban (`runKanbanMove`, `kanbanAvailability`): park/unpark, mark done, by drag or buttons. A card title opens task details and returns to the board.
+
 ## Tap-through
-An app paired with a project on the open board opens that project's Tree/Kanban window (`openTaskDiagram`). Apps not paired, or paired with a project on another board, say so instead of opening.
+Tapping an app card still opens its project's Tree window (`openTaskDiagram`). Apps not paired, or paired with a project on another board, say so instead of opening, and have no tasks fold or Kanban button.

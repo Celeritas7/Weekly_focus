@@ -18,6 +18,11 @@
    build() is kept in step with Akatsuki js/akatsuki-app-tree.js
    (merge c5b35e7) so both apps group, pair and order the same way.
    Tapping an app opens that app's own Tree and Kanban window.
+   v216: each app's + opens its tasks inside the tree (a task with
+   subtasks has its own +), read from that app's checklist through
+   host.tasks(). "Kanban" opens one board for all the apps' tasks with a
+   tab per app (host.kanban); its moves are the existing task actions in
+   weekly-focus-app.js. This file still writes nothing.
    ============================================================ */
 (function () {
   "use strict";
@@ -234,6 +239,57 @@
     return c;
   }
 
+  /* ---------------- v216: tasks inside the tree ---------------- */
+  var taskCache = {};
+  function appTasks(a) {
+    if (!a.wfItemId || !host || typeof host.tasks !== "function" || !host.hasProject(a.wfItemId)) return null;
+    if (!Object.prototype.hasOwnProperty.call(taskCache, a.wfItemId)) {
+      var t = null;
+      try { t = host.tasks(a.wfItemId); } catch (e) { t = null; }
+      taskCache[a.wfItemId] = t && Array.isArray(t.tasks) ? t : null;
+    }
+    return taskCache[a.wfItemId];
+  }
+  function appKey(a) { return "a:" + a.key; }
+  function taskKey(a, t) { return "t:" + a.wfItemId + "|" + t.id; }
+  function folded(k, dflt) { var v = view.fold[k]; return typeof v === "boolean" ? v : dflt; }
+  // tasks: saved order, parents before children ({id, parentId, ...}).
+  // Returns the ones on show: a task shows when every task above it is open.
+  // Each entry: { task, depth, parent (index in the result or -1), children, open }.
+  function visibleTasks(tasks, isOpen) {
+    var ids = {}, kids = {}, index = {}, out = [];
+    (tasks || []).forEach(function (t) { ids[String(t.id)] = true; });
+    (tasks || []).forEach(function (t) { var p = t.parentId == null ? null : String(t.parentId); if (p !== null && ids[p]) kids[p] = (kids[p] || 0) + 1; });
+    (tasks || []).forEach(function (t) {
+      var id = String(t.id), p = t.parentId == null || !ids[String(t.parentId)] ? null : String(t.parentId);
+      if (p !== null && !(index[p] && index[p].open)) return;
+      var n = kids[id] || 0, e = { task: t, depth: p === null ? 0 : index[p].depth + 1, parent: p === null ? -1 : index[p].at, children: n, open: n > 0 && !!isOpen(t) };
+      e.at = out.length; index[id] = e; out.push(e);
+    });
+    return out;
+  }
+  var TASK_STATE = { open: ["Open", "○"], parked: ["Parked", "‖"], done: ["Done", "✓"] };
+  function taskHtml(a, e) {
+    var t = e.task, st = TASK_STATE[t.column] || TASK_STATE.open, k = taskKey(a, t);
+    var extra = t.progress ? " · " + t.progress.done + "/" + t.progress.total : "";
+    return '<li class="wat-task is-' + esc(t.column || "open") + '" data-wat-task="' + esc(t.id) + '" data-depth="' + e.depth + '" data-parent="' + e.parent + '">' +
+      '<span class="wat-task-mark" aria-hidden="true">' + st[1] + "</span>" +
+      '<span class="wat-task-body"><button type="button" class="wat-task-t" data-wat-task-open="' + esc(t.id) + '" data-wat-item="' + esc(a.wfItemId) + '" aria-label="' + esc("Open task details: " + t.title) + '">' + esc(t.title) + "</button>" +
+      '<span class="wat-task-st">' + st[0] + esc(extra) + (t.urgent ? " · Urgent" : "") + "</span></span>" +
+      (e.children ? '<button type="button" class="wat-tfold" data-wat-fold="' + esc(k) + '" aria-expanded="' + e.open + '" aria-label="' + esc((e.open ? "Fold the subtasks of " : "Open the subtasks of ") + t.title) + '">' + (e.open ? "−" : "+") + "</button>" : "") +
+      "</li>";
+  }
+  function tasksPart(a) {
+    var list = appTasks(a);
+    if (!list || !list.tasks.length) return { fold: "", tasks: "" };
+    var k = appKey(a), open = folded(k, false), n = list.tasks.length;
+    var fold = '<button type="button" class="wat-fold wat-fold-app" data-wat-fold="' + esc(k) + '" aria-expanded="' + open + '" aria-label="' + esc((open ? "Fold the tasks of " : "Open the tasks of ") + a.name + " (" + n + (n === 1 ? " task)" : " tasks)")) + '">' +
+      (open ? "−" : '+ <span class="wat-fold-n">' + n + "</span>") + "</button>";
+    if (!open) return { fold: fold, tasks: "" };
+    var vis = visibleTasks(list.tasks, function (t) { return folded(taskKey(a, t), true); });
+    return { fold: fold, tasks: '<ul class="wat-tasks" aria-label="' + esc("Tasks of " + a.name) + '">' + vis.map(function (e) { return taskHtml(a, e); }).join("") + "</ul>" };
+  }
+
   function appHtml(a, withStatus) {
     var tags = [];
     if (withStatus) tags.push('<span class="wat-tag wat-st wat-st-' + (a.status || "unset") + '"><span class="wat-sr">Status: </span>' + esc(STATUS_LABEL[a.status] || "No status") + "</span>");
@@ -249,8 +305,9 @@
     var main = canOpen
       ? '<button type="button" class="wat-open" data-wat-open="' + esc(a.wfItemId) + '" data-wat-view="tree" aria-label="' + esc(a.name + ": open its Tree") + '"><span class="wat-row">' + head + "</span>" + body + "</button>"
       : '<div class="wat-open wat-static"><span class="wat-row">' + head + "</span>" + body + "</div>";
-    var side = canOpen ? '<div class="wat-views"><button type="button" class="wat-view" data-wat-open="' + esc(a.wfItemId) + '" data-wat-view="tree" aria-label="' + esc(a.name + " Tree") + '">Tree</button><button type="button" class="wat-view" data-wat-open="' + esc(a.wfItemId) + '" data-wat-view="kanban" aria-label="' + esc(a.name + " Kanban") + '">Kanban</button></div>' : "";
-    return '<li class="wat-leaf' + (a.contract ? "" : " is-pending") + '" data-wat-app="' + esc(a.key) + '">' + main + side + "</li>";
+    var side = canOpen ? '<div class="wat-views"><button type="button" class="wat-view" data-wat-kanban="' + esc(a.wfItemId) + '" aria-label="' + esc(a.name + " Kanban, with all apps") + '">Kanban</button></div>' : "";
+    var part = canOpen ? tasksPart(a) : { fold: "", tasks: "" };
+    return '<li class="wat-leaf' + (a.contract ? "" : " is-pending") + (part.tasks ? " has-tasks" : "") + '" data-wat-app="' + esc(a.key) + '">' + main + side + part.fold + part.tasks + "</li>";
   }
 
   /* ---------------- Axon-style layout (pure, tested in node) ----------------
@@ -259,8 +316,23 @@
        open category's apps in a column to the right of that, stacked top to bottom.
      dir "top": Akatsuki on top, categories in a row under it, each open
        category's apps stacked under it on a rail.
-     Fold circles sit just outside the parent on the child side; links leave from them. */
+     Fold circles sit just outside the parent on the child side; links leave from them.
+     v216: a leaf may carry { hasTasks, open, tasks: [{w,h,depth,parent}] }. Left: the
+       open app's tasks in a column to the right of the apps; Top: under the app. */
   var PAD = 32, GAP = 96, VGAP = 72, LGAP = 12, CGAP = 14, COLGAP = 44, INDENT = 44, FOLD = 14;
+  // v216: an app's tasks. AFOLD is half the app's "+ n" pill.
+  var TGAP = 56, TINDENT = 28, TLGAP = 8, AFOLD = 26;
+  function elbow(sx, sy, ex, ey) { return "M" + sx + " " + sy + "V" + (ey - 10) + "Q" + sx + " " + ey + " " + (sx + 10) + " " + ey + "H" + ex; }
+  // links inside one app: app -> its top tasks, task -> its subtasks
+  function taskLinks(out, leaf, vertical) {
+    leaf.tasks.forEach(function (t) {
+      var cy = t.y + t.h / 2;
+      if (t.parent >= 0 && leaf.tasks[t.parent]) { var p = leaf.tasks[t.parent]; out.links.push(elbow(p.x + 14, p.y + p.h, t.x, cy)); }
+      else if (vertical) out.links.push(elbow(leaf.fold.x, leaf.fold.y + FOLD, t.x, cy));
+      else out.links.push(sCurve(leaf.fold.x + AFOLD, leaf.fold.y, t.x, cy, false));
+    });
+  }
+  function taskW(l) { return l.open && l.tasks ? l.tasks.reduce(function (q, t) { return Math.max(q, (t.depth || 0) * TINDENT + t.w); }, 0) : 0; }
   function sCurve(x0, y0, x1, y1, vertical) {
     if (vertical) { var my = (y0 + y1) / 2; return "M" + x0 + " " + y0 + "C" + x0 + " " + my + " " + x1 + " " + my + " " + x1 + " " + y1; }
     var mx = (x0 + x1) / 2; return "M" + x0 + " " + y0 + "C" + mx + " " + y0 + " " + mx + " " + y1 + " " + x1 + " " + y1;
@@ -276,11 +348,21 @@
       var rowY = PAD + r.h + VGAP, x = PAD, bottom = rowY;
       list.forEach(function (b) {
         var open = !!b.open && b.leaves.length > 0, head = { x: x, y: rowY, w: b.w, h: b.h }, leaves = [], ly = rowY + b.h + FOLD * 2 + 10;
-        if (open) b.leaves.forEach(function (l) { leaves.push({ x: x + INDENT, y: ly, w: l.w, h: l.h }); ly += l.h + LGAP; });
+        if (open) b.leaves.forEach(function (l) {
+          var lx = x + INDENT, leaf = { x: lx, y: ly, w: l.w, h: l.h, fold: null, tasks: [] };
+          ly += l.h;
+          if (l.hasTasks) { leaf.fold = { x: lx + AFOLD, y: ly + FOLD }; ly += FOLD * 2; }
+          if (l.hasTasks && l.open && l.tasks && l.tasks.length) {
+            ly += 8;
+            l.tasks.forEach(function (t) { leaf.tasks.push({ x: lx + INDENT + (t.depth || 0) * TINDENT, y: ly, w: t.w, h: t.h, parent: t.parent == null ? -1 : t.parent }); ly += t.h + TLGAP; });
+            ly -= TLGAP;
+          }
+          ly += LGAP; leaves.push(leaf);
+        });
         var fold = b.leaves.length ? { x: x + 22, y: rowY + b.h + FOLD } : null;
         out.branches.push({ id: b.id, open: open, head: head, fold: fold, leaves: leaves });
         bottom = Math.max(bottom, open ? ly - LGAP : rowY + b.h + (fold ? FOLD * 2 : 0));
-        var colW = open ? Math.max(b.w, INDENT + leaves.reduce(function (n, l) { return Math.max(n, l.w); }, 0)) : b.w;
+        var colW = open ? Math.max(b.w, INDENT + b.leaves.reduce(function (n, l) { return Math.max(n, l.w, l.hasTasks && l.open ? INDENT + taskW(l) : 0); }, 0)) : b.w;
         x += colW + COLGAP;
       });
       var rowRight = list.length ? x - COLGAP : PAD + r.w;
@@ -293,17 +375,29 @@
           var sx = b.fold.x, sy = b.fold.y + FOLD, cy = l.y + Math.min(22, l.h / 2);
           out.links.push("M" + sx + " " + sy + "V" + (cy - 12) + "Q" + sx + " " + cy + " " + (sx + 12) + " " + cy + "H" + l.x);
         });
+        b.leaves.forEach(function (l) { if (l.fold && l.tasks.length) taskLinks(out, l, true); });
       });
       out.width = Math.max(rowRight, rx + r.w) + PAD;
       out.height = Math.max(bottom, PAD + r.h) + PAD;
       return out;
     }
     var xCat = PAD + r.w + FOLD * 2 + GAP, xApp = xCat + maxHead + FOLD * 2 + GAP, y = PAD;
+    var maxTask = list.reduce(function (m, b) { return b.open ? b.leaves.reduce(function (n, l) { return l.hasTasks ? Math.max(n, taskW(l)) : n; }, m) : m; }, 0);
+    var xTask = xApp + maxLeaf + AFOLD * 2 + 4 + TGAP;
     list.forEach(function (b) {
       var open = !!b.open && b.leaves.length > 0, leaves = [], cy;
       if (open) {
         var top = y, first = null, last = null;
-        b.leaves.forEach(function (l) { leaves.push({ x: xApp, y: y, w: l.w, h: l.h }); var c = y + l.h / 2; if (first == null) first = c; last = c; y += l.h + LGAP; });
+        b.leaves.forEach(function (l) {
+          var leaf = { x: xApp, y: y, w: l.w, h: l.h, fold: null, tasks: [] }, rowH = l.h, c = y + l.h / 2;
+          if (l.hasTasks) leaf.fold = { x: xApp + l.w + 4 + AFOLD, y: c };
+          if (l.hasTasks && l.open && l.tasks && l.tasks.length) {
+            var ty = y;
+            l.tasks.forEach(function (t) { leaf.tasks.push({ x: xTask + (t.depth || 0) * TINDENT, y: ty, w: t.w, h: t.h, parent: t.parent == null ? -1 : t.parent }); ty += t.h + TLGAP; });
+            rowH = Math.max(rowH, ty - TLGAP - y);
+          }
+          leaves.push(leaf); if (first == null) first = c; last = c; y += rowH + LGAP;
+        });
         cy = (first + last) / 2;
         if (cy - b.h / 2 < top) cy = top + b.h / 2;
         y = Math.max(y - LGAP, cy + b.h / 2) + 22;
@@ -319,9 +413,12 @@
       var hc = b.head.y + b.head.h / 2;
       out.links.push(sCurve(PAD + r.w + FOLD * 2, rcy, b.head.x, hc, false));
       b.leaves.forEach(function (l) { out.links.push(sCurve(b.fold.x + FOLD, hc, l.x, l.y + l.h / 2, false)); });
+      b.leaves.forEach(function (l) { if (l.fold && l.tasks.length) taskLinks(out, l, false); });
     });
     var anyOpen = out.branches.some(function (b) { return b.open; });
-    out.width = (anyOpen ? xApp + maxLeaf : list.length ? xCat + maxHead + FOLD * 2 : PAD + r.w + FOLD * 2) + PAD;
+    var anyTasks = out.branches.some(function (b) { return b.leaves.some(function (l) { return l.tasks.length; }); });
+    var anyFold = out.branches.some(function (b) { return b.leaves.some(function (l) { return l.fold; }); });
+    out.width = (anyTasks ? xTask + maxTask : anyOpen ? xApp + maxLeaf + (anyFold ? AFOLD * 2 + 4 : 0) : list.length ? xCat + maxHead + FOLD * 2 : PAD + r.w + FOLD * 2) + PAD;
     out.height = Math.max(y, rcy + r.h / 2 + PAD, PAD * 2 + r.h);
     return out;
   }
@@ -339,6 +436,7 @@
   var cam = { z: 1, x: 0, y: 0, frame: "start", drag: null, pts: null }, last = null;
   function render() {
     if (!root) return;
+    taskCache = {};
     var c = model && model.counts;
     root.querySelector("#watTally").innerHTML = c
       ? '<span class="wat-tally">Ongoing <b>' + c.ongoing + "</b> of " + c.total + '</span><span class="wat-tally">Contract pending <b>' + c.pending + "</b></span>" +
@@ -355,6 +453,7 @@
     root.querySelector("#watRetry").hidden = !(status === "error" || status === "unavailable" || status === "offline");
     var tree = root.querySelector("#watTree"), next = root.querySelector("#watNext"), axon = view.layout !== "list";
     root.querySelector("#watAxonBar").hidden = !(model && axon);
+    root.querySelector("[data-wat-kanban-all]").hidden = !(model && kanbanApps().length);
     if (!model) { tree.innerHTML = ""; tree.hidden = true; next.hidden = true; paintControls(false); return; }
     tree.hidden = false;
     var up = model.order.filter(function (a) { return a.status !== "paused"; }).slice(0, 3);
@@ -397,7 +496,12 @@
     var spec = { root: { w: rEl.offsetWidth || 250, h: rEl.offsetHeight || 64 }, rootOpen: last.rootOpen, hasBranches: !!rf, branches: bEls.map(function (li) {
       var h = li.querySelector(".wat-branch-head");
       return { id: li.getAttribute("data-wat-key"), w: h.offsetWidth || 210, h: h.offsetHeight || 44, open: !li.classList.contains("is-folded"),
-        leaves: Array.prototype.map.call(li.querySelectorAll(".wat-leaf"), function (l) { return { w: l.offsetWidth || 320, h: l.offsetHeight || 96 }; }),
+        leaves: Array.prototype.map.call(li.querySelectorAll(".wat-leaf"), function (l) {
+          return { w: l.offsetWidth || 320, h: l.offsetHeight || 96, hasTasks: !!l.querySelector(".wat-fold-app"), open: !!l.querySelector(".wat-tasks"),
+            tasks: Array.prototype.map.call(l.querySelectorAll(".wat-task"), function (t) {
+              return { w: t.offsetWidth || 240, h: t.offsetHeight || 52, depth: Number(t.getAttribute("data-depth")) || 0, parent: Number(t.getAttribute("data-parent")) };
+            }) };
+        }),
         count: Number(h.querySelector("b").textContent) || 0 };
     }) };
     // a folded branch has no leaves in the page but can still be opened
@@ -410,7 +514,13 @@
       var li = bEls[i]; if (!li) return;
       at(li.querySelector(".wat-branch-head"), b.head.x, b.head.y);
       var f = li.querySelector(".wat-fold"); if (f && b.fold) at(f, b.fold.x, b.fold.y);
-      Array.prototype.forEach.call(li.querySelectorAll(".wat-leaf"), function (el, j) { if (b.leaves[j]) at(el, b.leaves[j].x, b.leaves[j].y); });
+      Array.prototype.forEach.call(li.querySelectorAll(".wat-leaf"), function (el, j) {
+        var lf = b.leaves[j]; if (!lf) return;
+        at(el, lf.x, lf.y);
+        // the app's fold and tasks sit inside its card, so place them from its corner
+        var af = el.querySelector(".wat-fold-app"); if (af && lf.fold) at(af, lf.fold.x - lf.x, lf.fold.y - lf.y);
+        Array.prototype.forEach.call(el.querySelectorAll(".wat-task"), function (t, k) { if (lf.tasks[k]) at(t, lf.tasks[k].x - lf.x, lf.tasks[k].y - lf.y); });
+      });
     });
     var svg = stage.querySelector(".wat-links");
     svg.setAttribute("width", L.width); svg.setAttribute("height", L.height); svg.setAttribute("viewBox", "0 0 " + L.width + " " + L.height);
@@ -449,10 +559,28 @@
   function setAll(open) {
     var cats = view.group === "category" ? categories() : null, byCat = !!cats;
     var branches = model ? (byCat ? byCategory(model, cats) : model.groups) : [];
-    branches.forEach(function (g) { view.fold[branchKey(g, byCat)] = open; });
+    taskCache = {};
+    branches.forEach(function (g) {
+      view.fold[branchKey(g, byCat)] = open;
+      g.apps.forEach(function (a) {
+        var list = appTasks(a); if (!list || !list.tasks.length) return;
+        view.fold[appKey(a)] = open;
+        var parents = {}; list.tasks.forEach(function (t) { if (t.parentId != null) parents[String(t.parentId)] = true; });
+        list.tasks.forEach(function (t) { if (parents[String(t.id)]) view.fold[taskKey(a, t)] = open; });
+      });
+    });
     view.rootShut = false; saveView(); cam.frame = "fit"; render();
   }
 
+  // The apps on the all-apps Kanban: paired, on the open board, once each, in build order.
+  function kanbanApps() {
+    if (!model || !host) return [];
+    var seen = {};
+    function nz(v) { return v == null ? 1e4 : v; }
+    return model.apps.slice().sort(function (a, b) { return nz(a.buildPos) - nz(b.buildPos) || a.name.localeCompare(b.name); })
+      .filter(function (a) { if (!a.wfItemId || seen[a.wfItemId] || !host.hasProject(a.wfItemId)) return false; seen[a.wfItemId] = true; return true; })
+      .map(function (a) { return { item: a.wfItemId, name: a.name }; });
+  }
   function paintControls(byCat) {
     Array.prototype.forEach.call(root.querySelectorAll("[data-wat-set]"), function (b) {
       var k = b.getAttribute("data-wat-set"), v = b.getAttribute("data-wat-val");
@@ -496,7 +624,7 @@
     root = document.createElement("div"); root.className = "wat"; root.id = "appTree";
     root.innerHTML =
       '<header class="wat-top"><div><div class="wat-eyebrow">All your apps</div><h2>App tree</h2>' +
-        '<p class="wat-sub">Akatsuki is the base, your categories branch off it and every app hangs from its category. Statuses, priorities and build order are the ones you set in <a href="' + HUB_URL + '" target="_blank" rel="noopener">Akatsuki’s Hub</a>; change them there. Use + and − to fold a branch, drag to move around, and tap an app to open its Tree and Kanban.</p></div>' +
+        '<p class="wat-sub">Akatsuki is the base, your categories branch off it and every app hangs from its category. Statuses, priorities and build order are the ones you set in <a href="' + HUB_URL + '" target="_blank" rel="noopener">Akatsuki’s Hub</a>; change them there. Use + and − to fold a branch or open an app’s tasks, drag to move around, and tap an app to open its own Tree. Kanban shows every app’s tasks on one board, with a tab per app.</p></div>' +
         '<div class="wat-right" id="watTally"></div></header>' +
       '<div class="wat-bar"><p class="wat-status" id="watStatus" role="status" aria-live="polite"></p><button type="button" class="tbtn" id="watRetry" hidden>Try again</button><button type="button" class="tbtn" id="watRefresh">Refresh</button></div>' +
       '<div class="wat-controls">' +
@@ -512,6 +640,7 @@
           '<button type="button" class="wat-pill" data-wat-all="shut">Collapse all</button>' +
           '<div class="wat-seg wat-zoom" role="group" aria-label="Zoom"><button type="button" data-wat-zoom="out" aria-label="Zoom out">−</button><span class="wat-zoom-pct" id="watZoomPct" aria-live="polite">100%</span>' +
             '<button type="button" data-wat-zoom="in" aria-label="Zoom in">+</button><button type="button" data-wat-zoom="fit" class="wat-fit">Fit</button></div></div>' +
+        '<button type="button" class="wat-pill wat-kanban-all" data-wat-kanban-all="1" hidden>Kanban · all apps</button>' +
       '</div>' +
       '<p class="wat-hint" id="watCatHint" hidden></p>' +
       '<div class="wat-next" id="watNext" hidden></div>' +
@@ -519,10 +648,14 @@
     container.appendChild(root);
     root.addEventListener("click", function (e) {
       if (cam.moved) { cam.moved = false; if (e.target.closest("#watCanvas")) { e.preventDefault(); return; } }
+      var kb = e.target.closest("[data-wat-kanban],[data-wat-kanban-all]");
+      if (kb) { if (typeof host.kanban === "function") host.kanban(kanbanApps(), kb.getAttribute("data-wat-kanban"), kb); return; }
+      var tk = e.target.closest("[data-wat-task-open]");
+      if (tk) { if (typeof host.openTask === "function") host.openTask(tk.getAttribute("data-wat-item"), tk.getAttribute("data-wat-task-open"), tk); return; }
       var b = e.target.closest("[data-wat-open]");
       if (b) { host.open(b.getAttribute("data-wat-open"), b, b.getAttribute("data-wat-view")); return; }
       var f = e.target.closest("[data-wat-fold]");
-      if (f) { var k = f.getAttribute("data-wat-fold"); view.fold[k] = f.getAttribute("aria-expanded") !== "true"; saveView(); render(); refocus('[data-wat-fold="' + k + '"]'); return; }
+      if (f) { var k = f.getAttribute("data-wat-fold"); view.fold[k] = f.getAttribute("aria-expanded") !== "true"; saveView(); render(); refocusFold(k); return; }
       if (e.target.closest("[data-wat-fold-root]")) { view.rootShut = !view.rootShut; saveView(); cam.frame = "fit"; render(); refocus("[data-wat-fold-root]"); return; }
       var all = e.target.closest("[data-wat-all]");
       if (all) { setAll(all.getAttribute("data-wat-all") === "open"); return; }
@@ -598,9 +731,13 @@
       }).observe(root);
     }
   }
+  function refocusFold(k) {
+    var el = Array.prototype.filter.call(root.querySelectorAll("[data-wat-fold]"), function (x) { return x.getAttribute("data-wat-fold") === k; })[0];
+    if (el) try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
+  }
   function refocus(sel) { var el = null; try { el = root.querySelector(sel); } catch (e) {} if (el) try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); } }
 
-  var api = { build: build, byCategory: byCategory, axonLayout: axonLayout, defaultOpen: defaultOpen, load: load, classify: classify, normalizeName: normalizeName, close: close, wfKey: wfKey, ago: ago,
+  var api = { build: build, byCategory: byCategory, axonLayout: axonLayout, defaultOpen: defaultOpen, visibleTasks: visibleTasks, load: load, classify: classify, normalizeName: normalizeName, close: close, wfKey: wfKey, ago: ago,
     mount: mount, refresh: refresh, render: render, sync: sync, STATUS: STATUS, HUB_URL: HUB_URL };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else window.WFAppTree = api;
