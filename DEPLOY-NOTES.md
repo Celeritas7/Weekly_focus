@@ -1,3 +1,16 @@
+# v215 — App tree, Axon-style: Akatsuki on Left or Top · built on v214
+
+Upload `index.html`, `js/wf-app-tree.js`, `css/wf-app-tree.css`, `js/weekly-focus-app.js` and `sw.js` (cache → `weekly-focus-v215`, `?v=215`). **No SQL ships with this build**, and no new reads.
+
+- The App tree is now drawn like Axon's assembly tree: boxes in levels joined by curved lines, a +/− on every category (and on Akatsuki) to fold it, **Expand all / Collapse all**, zoom (−, %, +, Fit), drag to move, pinch or wheel to zoom.
+- **Akatsuki on: Left / Top / List.** Left: Akatsuki on the left, categories in a column, each category's apps to its right. Top: Akatsuki on top, categories in a row under it, each category's apps stacked under it. List is the v213/v214 rail.
+- It opens with only the Akatsuki category (or the first category with apps) unfolded, so the first view is short. What you fold, and the direction, are remembered on the device; an old Horizontal or Vertical choice opens as Left.
+- Still read only, same data and tap-through as v214.
+
+Check: footer reads **build v215**; Sphere → App tree opens on Left; Top turns it downwards; + / − fold a category.
+
+---
+
 # v214 — App tree by category, vertical or horizontal · built on v213
 
 Upload `index.html`, `js/wf-app-tree.js`, `css/wf-app-tree.css`, `js/weekly-focus-app.js` and `sw.js` (cache → `weekly-focus-v214`, `?v=214`). **No SQL ships with this build**, and no new reads: categories are the Week board's app groups Weekly Focus already has.

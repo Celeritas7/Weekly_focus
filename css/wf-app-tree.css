@@ -2,10 +2,11 @@
    Weekly Focus v213 — App tree (Sphere → App tree)
    Akatsuki at the root, one branch per category (v214) or status,
    apps as leaves.
-   Vertical, phone: one column, branches hang down a rail from the root.
-   Vertical, desktop: branches side by side under the root (org chart).
-   Horizontal (v214): root on the left, categories in a column to its
-   right, each category's apps in a column to the right of it.
+   v215, Akatsuki on Left or Top (Axon-style): cards are placed by
+   js/wf-app-tree.js inside a canvas you drag and zoom; curved links,
+   a +/− fold on every parent.
+   List (the v213 rail): phone, one column down a rail from the root;
+   desktop, branches side by side under the root (org chart).
    ============================================================ */
 #sphereAppTree[hidden] { display: none; }
 .wat { background: var(--canvas); color: var(--ink); font-family: var(--font); padding: 22px 0 36px; }
@@ -102,39 +103,51 @@ button.wat-open:hover { background: var(--brand-soft); }
 .wat-view:last-child { border-bottom-right-radius: 12px; }
 .wat-services { margin: 14px 0 0; font-size: 13px; color: var(--mid); }
 
-/* ---------------- vertical, desktop: branches side by side under the root ---------------- */
+/* ---------------- List, desktop: branches side by side under the root ---------------- */
 @media (min-width: 900px) {
-  .wat-tree.is-vertical { display: flex; flex-direction: column; align-items: center; }
-  .is-vertical .wat-branches { display: flex; align-items: flex-start; gap: 0; width: 100%; margin: 0; padding-top: 22px; border-left: 0; overflow-x: auto; }
-  .is-vertical .wat-branches::before { content: ""; position: absolute; left: 50%; top: 0; height: 22px; border-left: 2px solid var(--rail); }
-  .is-vertical .wat-branch { flex: 1 1 0; min-width: 230px; padding: 22px 8px 6px; }
+  .wat-tree.is-list { display: flex; flex-direction: column; align-items: center; }
+  .is-list .wat-branches { display: flex; align-items: flex-start; gap: 0; width: 100%; margin: 0; padding-top: 22px; border-left: 0; overflow-x: auto; }
+  .is-list .wat-branches::before { content: ""; position: absolute; left: 50%; top: 0; height: 22px; border-left: 2px solid var(--rail); }
+  .is-list .wat-branch { flex: 1 1 0; min-width: 230px; padding: 22px 8px 6px; }
   /* the horizontal bar joins the branches; first and last stop at their centre */
-  .is-vertical .wat-branch::before { left: 0; right: 0; top: 0; width: auto; }
-  .is-vertical .wat-branch:first-child::before { left: 50%; }
-  .is-vertical .wat-branch:last-child::before { right: 50%; left: 0; }
-  .is-vertical .wat-branch:only-child::before { display: none; }
-  .is-vertical .wat-branch::after, .is-vertical .wat-branch:last-child::after { content: ""; position: absolute; left: 50%; top: 0; bottom: auto; height: 22px; border-left: 2px solid var(--rail); }
-  .is-vertical .wat-branch-head { display: flex; justify-content: center; width: max-content; margin: 0 auto 10px; }
+  .is-list .wat-branch::before { left: 0; right: 0; top: 0; width: auto; }
+  .is-list .wat-branch:first-child::before { left: 50%; }
+  .is-list .wat-branch:last-child::before { right: 50%; left: 0; }
+  .is-list .wat-branch:only-child::before { display: none; }
+  .is-list .wat-branch::after, .is-list .wat-branch:last-child::after { content: ""; position: absolute; left: 50%; top: 0; bottom: auto; height: 22px; border-left: 2px solid var(--rail); }
+  .is-list .wat-branch-head { display: flex; justify-content: center; width: max-content; margin: 0 auto 10px; }
 }
 
-/* ---------------- horizontal: root > categories > apps, left to right ---------------- */
-.wat-tree.is-horizontal { display: flex; align-items: center; max-width: 100%; overflow-x: auto; padding: 4px 4px 12px; }
-.is-horizontal .wat-root { flex: none; }
-.is-horizontal .wat-branches { flex: none; margin: 0 0 0 30px; padding: 0; border-left: 2px solid var(--rail); }
-.is-horizontal .wat-branches::before { content: ""; position: absolute; left: -32px; top: 50%; width: 30px; border-top: 2px solid var(--rail); }
-.is-horizontal .wat-branch { display: flex; align-items: center; padding: 8px 0 8px 22px; }
-.is-horizontal .wat-branch::before { top: 50%; }
-/* the rail runs only between the first and last category's elbows */
-.is-horizontal .wat-branch:first-child::after { content: ""; position: absolute; left: -2px; top: 0; bottom: auto; height: 50%; border-left: 2px solid var(--canvas); }
-.is-horizontal .wat-branch:last-child::after { content: ""; position: absolute; left: -2px; top: 50%; bottom: 0; height: auto; border-left: 2px solid var(--canvas); }
-.is-horizontal .wat-branch:only-child::after { top: 0; bottom: 0; height: auto; }
-.is-horizontal .wat-branch-head { flex: none; width: 150px; margin: 0; justify-content: space-between; border-radius: 12px; }
-.is-horizontal .wat-branch-head span { overflow-wrap: anywhere; }
-.is-horizontal .wat-leaves { position: relative; flex: none; width: 300px; margin-left: 16px; }
-.is-horizontal .wat-leaves::before { content: ""; position: absolute; left: -18px; top: 50%; width: 16px; border-top: 2px solid var(--rail); }
+/* ---------------- v215: Akatsuki on Left / Top (Axon-style) ---------------- */
+.wat-axonbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wat-axonbar[hidden] { display: none; }
+.wat-pill { min-height: 40px; padding: 0 14px; border: 1px solid var(--hair); border-radius: 999px; background: var(--card); font: inherit; font-size: 13px; font-weight: 700; color: var(--ink); cursor: pointer; }
+.wat-pill:hover { border-color: var(--brand-line); }
+.wat-zoom button { min-width: 40px; padding: 0 10px; font-size: 18px; }
+.wat-zoom .wat-fit { font-size: 13px; color: var(--brand); }
+.wat-zoom-pct { min-width: 48px; text-align: center; font-size: 13px; font-weight: 700; color: var(--mid); }
+.wat-tree.is-axon { display: block; }
+.wat-canvas { position: relative; height: clamp(420px, 72vh, 880px); overflow: hidden; border: 1px solid var(--hair); border-radius: 16px; background: var(--canvas);
+  cursor: grab; touch-action: none; -webkit-user-select: none; user-select: none; overscroll-behavior: contain; }
+.wat-canvas.is-dragging { cursor: grabbing; }
+.wat-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.wat-links { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.wat-links path { fill: none; stroke: var(--brand-line, var(--hair)); stroke-width: 2.5; stroke-linecap: round; }
+.is-axon .wat-branches, .is-axon .wat-branch, .is-axon .wat-leaves { position: static; margin: 0; padding: 0; border: 0; display: block; width: auto; }
+.is-axon .wat-branches::before, .is-axon .wat-branch::before, .is-axon .wat-branch::after, .is-axon .wat-leaf::before, .is-axon .wat-leaves::before { display: none; content: none; }
+.is-axon .wat-root { position: absolute; display: flex; width: 250px; min-height: 64px; }
+.is-axon .wat-branch-head { position: absolute; display: flex; justify-content: space-between; width: 210px; min-height: 44px; margin: 0; border-radius: 12px; }
+.is-axon .wat-branch-head span { overflow-wrap: anywhere; }
+.is-axon .wat-leaf { position: absolute; width: 320px; }
+.wat-fold { position: absolute; z-index: 2; display: grid; place-items: center; width: 28px; height: 28px; margin: -14px 0 0 -14px; padding: 0; border: 1.5px solid var(--brand); border-radius: 50%;
+  background: var(--card); color: var(--brand); font: 800 17px/1 var(--font); cursor: pointer; box-shadow: 0 1px 3px rgba(20,20,40,.12); }
+.wat-fold:hover { background: var(--brand-soft); }
+.wat-fold::after { content: ""; position: absolute; inset: -8px; }   /* a 44px target */
+.wat-shut { margin: 10px 0 0; font-size: 13px; color: var(--mid); }
 @media (max-width: 600px) {
-  .is-horizontal .wat-branch-head { width: 120px; font-size: 13px; }
-  .is-horizontal .wat-leaves { width: 260px; }
+  .is-axon .wat-leaf { width: 290px; }
+  .is-axon .wat-branch-head { width: 190px; font-size: 13px; }
+  .wat-canvas { height: clamp(380px, 68vh, 720px); }
 }
 
 @media (prefers-reduced-motion: reduce) { .wat * { transition: none !important; } }

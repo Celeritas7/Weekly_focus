@@ -1,4 +1,4 @@
-# App tree (v213, categories and horizontal layout v214)
+# App tree (v213, categories v214, Axon-style Left/Top v215)
 
 Sphere → **App tree** shows Akatsuki, the base, with your categories branching off it and every app under its category.
 
@@ -6,7 +6,9 @@ Sphere → **App tree** shows Akatsuki, the base, with your categories branching
 - A category is a Week board app group (`weekly_focus_groups`, already loaded by Weekly Focus; nothing new is read). Order and colour follow the Week board: Focus group first, then group order.
 - An Akatsuki app is placed by its paired Weekly Focus app. In two groups → shown under both. No paired app or no live group → **No category**. Only archived groups → **In an archived group**.
 - Each app card carries its Hub status. **Group by: Status** switches back to the status branches.
-- **Layout**: Vertical (phone: one column; desktop: branches side by side) or Horizontal (root left, categories in a column, apps to the right; scrolls sideways inside the tree). The choice is stored on the device as `wf_app_tree_view`.
+- **Akatsuki on** (v215): **Left** (Akatsuki left, categories in a column, apps to the right of their category) or **Top** (Akatsuki on top, categories in a row, apps stacked under their category), both drawn Axon-style with curved links inside a canvas you drag, pinch or wheel to move and zoom (−, %, +, Fit). **List** keeps the v213/v214 rail (phone: one column; desktop: branches side by side).
+- **Folding** (v215): + / − on each category and on Akatsuki; Expand all / Collapse all. First open shows only the Akatsuki category (else the first with apps). Direction, grouping and folds are stored on the device as `wf_app_tree_view` (`layout`: left/top/list, `fold`, `rootShut`); an old `horizontal`/`vertical` value opens as Left.
+- Layout math is the pure `WFAppTree.axonLayout(spec, dir)` (tested in `tests/app-tree.cjs`), same spacing idea as Axon: per-level columns or rows, parent centred on its children.
 
 ## Where the data comes from
 | What | Read from | Written by |
