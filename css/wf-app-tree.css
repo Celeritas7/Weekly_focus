@@ -175,7 +175,8 @@ button.wat-open:hover { background: var(--brand-soft); }
 .wat-tfold:hover { background: var(--brand-soft); }
 /* List: tasks under the app card, indented by depth */
 .wat-tree:not(.is-axon) .wat-leaf { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
-.wat-tree:not(.is-axon) .wat-fold-app { position: static; grid-column: 1 / -1; justify-self: start; margin: 0 0 10px 12px; }
+/* relative, not static: its 44px tap area (::after, inset -8px) must stay inside the card, or it widens the page */
+.wat-tree:not(.is-axon) .wat-fold-app { position: relative; grid-column: 1 / -1; justify-self: start; margin: 0 0 10px 12px; }
 .wat-tree:not(.is-axon) .wat-tasks { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 6px; padding: 0 10px 10px 16px; }
 .wat-tree:not(.is-axon) .wat-task[data-depth="1"] { margin-left: 22px; }
 .wat-tree:not(.is-axon) .wat-task[data-depth="2"] { margin-left: 44px; }
