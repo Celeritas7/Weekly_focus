@@ -479,6 +479,8 @@ html:has(#sdInfo:not([hidden]), #sdRv:not([hidden])) { overflow: hidden; }
 
 /* v147 · the full card opens over the Sphere Draft (the draft is z-index 250) */
 .bsheet-bg.over-sd { z-index: 320; }
+/* Task details opened from the full Sphere card must also receive pointer events. */
+#buildSheet.open ~ #taskModal.open { z-index: 321; }
 
 /* v147 · details window: only the app's own goals + a button to the goals view */
 .sd-igoals .sd-gchip.sd-gro { cursor: default; }

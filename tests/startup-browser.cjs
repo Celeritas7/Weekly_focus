@@ -30,6 +30,7 @@ async function fixture(mode,{width=390,missingEngine=false,slowDependency=false}
     localStorage.setItem('wf_pending_fixture','keep draft');
     window.__WF_SEED={apps:[{id:'app:fixture',name:'Mobile fixture',group:'General'}],study:[],office:[],targets:['app:fixture'],
       entries:{'app:fixture':{active:true,goals:['g'],subtasks:[{id:'one',t:'Synthetic task',done:false},{id:'two',t:'Finished task',done:true}],notes:'Preserve notes'}},meta:{goals:[{id:'g',name:'Fixture goal'},{id:'empty',name:'Empty goal'}]}};
+    if(mode==='sphere-context') localStorage.setItem('wf_ctx_vocab',JSON.stringify([['@train','Train','train','']]));
     if(mode==='deadlines') {
       const now=new Date(), today=[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');
       window.__WF_SEED.entries['app:fixture'].subtasks=[
@@ -190,6 +191,24 @@ async function realFixture(cached=false,expired=false){
     await panel.getByRole('button',{name:'Task settings'}).first().click();
     assert.equal(await page.locator('#tkName').innerText(),'Send form');
     await context.close();
+  });
+  await run('Sphere task context picker accepts clicks above the full card',async()=>{
+    for(const width of [360,1152]){
+      const {context,page}=await fixture('sphere-context',{width});
+      await page.locator('#sdGrid section[data-goal="g"] .sd-bub').click();
+      await page.getByRole('button',{name:'Open the full card to edit'}).click();
+      const picker=page.locator('#bsBody [data-sid="one"] [data-act="ctxedit"]').first();
+      await picker.click();
+      const train=page.locator('#tkCtx [data-tkctx="@train"]');
+      await train.click();
+      await page.locator('#tkSave').click();
+      await page.locator('#taskModal').waitFor({state:'hidden'});
+      await picker.click();
+      assert(await train.evaluate(el=>el.classList.contains('on')));
+      await page.locator('#tkClose').click();
+      assert(await page.locator('#buildSheet').isVisible());
+      await context.close();
+    }
   });
   await run('task tree expands nested branches at phone and desktop widths',async()=>{
     for(const width of [360,1152]){
