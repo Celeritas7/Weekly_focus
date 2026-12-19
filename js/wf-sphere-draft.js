@@ -51,9 +51,11 @@
   }
   function sel(k) { return window.CSS && CSS.escape ? CSS.escape(k) : String(k).replace(/"/g, '\\"'); }
 
-  var ST = { five: [], orbit: [] };
-  function pull() { ROWS = H.rows(); BY = {}; ROWS.forEach(function (r) { BY[r.id] = r; }); var s = H.state(); ST = { five: s.five.filter(function (k) { return BY[k]; }), orbit: s.orbit.filter(function (k) { return BY[k]; }) }; }
-  function where(k) { var i = ST.five.indexOf(k); if (i >= 0) return { five: i }; return ST.orbit.indexOf(k) >= 0 ? { orbit: true } : null; }
+  var ST = { five: [], orbit: [], outer: [] };
+  function pull() { ROWS = H.rows(); BY = {}; ROWS.forEach(function (r) { BY[r.id] = r; }); var s = H.state(), has = function (k) { return BY[k]; }; ST = { five: s.five.filter(has), orbit: s.orbit.filter(has), outer: (s.outer || []).filter(has) }; }
+  /* v218: { five: i } · { orbit: true } · { outer: true } (the outer ring, medium priority) · null = on the table */
+  function where(k) { var i = ST.five.indexOf(k); if (i >= 0) return { five: i }; return ST.orbit.indexOf(k) >= 0 ? { orbit: true } : ST.outer.indexOf(k) >= 0 ? { outer: true } : null; }
+  function hasOuter() { return !!H.outer; }
 
   /* ---------------- DOM ---------------- */
   function build(container) {
@@ -63,10 +65,10 @@
       '<div class="sd-wrap">' +
         '<header class="sd-top"><div><div class="sd-eyebrow">This week</div><h2>Sphere</h2>' +
           '<p class="sd-sub">Every active app, study topic and office task is on the table. Pull in only what earns a place this week.</p></div>' +
-          '<div class="sd-right"><span class="sd-tally">The Five <b id="sdT5">0/5</b></span><span class="sd-tally">Orbit <b id="sdTO">0</b></span><span class="sd-tally">On the table <b id="sdTP">0</b></span></div></header>' +
+          '<div class="sd-right"><span class="sd-tally">The Five <b id="sdT5">0/5</b></span><span class="sd-tally">Orbit <b id="sdTO">0</b></span><span class="sd-tally sd-tally2" id="sdTOW">Outer <b id="sdTO2">0</b></span><span class="sd-tally">On the table <b id="sdTP">0</b></span></div></header>' +
         '<div class="sd-stage">' +
           '<section class="sd-orrery" aria-label="Your sphere">' +
-            '<div class="sd-sphere" id="sdSphere"><div class="sd-orbit" data-sddrop="orbit"></div><div class="sd-disc" data-sddrop="center"></div>' +
+            '<div class="sd-sphere" id="sdSphere"><div class="sd-orbit2" data-sddrop="outer" aria-hidden="true"></div><div class="sd-orbit" data-sddrop="orbit"></div><div class="sd-disc" data-sddrop="center"></div>' +
               '<div class="sd-core"><div class="sd-n" id="sdCoreN">0<small>/5</small></div><div class="sd-l" id="sdCoreL">targets set</div></div>' +
               '<button type="button" class="sd-coremoon" id="sdCoreMoon" data-sd="core" hidden></button><canvas id="sdFx" aria-hidden="true"></canvas></div>' +
             '<div class="sd-load"><div class="sd-load-h"><span class="sd-t">Week load</span><span class="sd-v" id="sdLoadV">Light</span></div><div class="sd-segs" id="sdSegs" aria-hidden="true"></div><div class="sd-chips" id="sdChips"></div></div>' +
@@ -83,7 +85,7 @@
             '<div class="sd-grid" id="sdGrid"></div>' +
           '</section>' +
         '</div>' +
-        '<details class="sd-howto"><summary>How to play</summary><p>Tap a bubble for details. On a goal, use <b>+ New app</b> to create and link an app or <b>Link existing</b> to pick one you already have. You can also drag a bubble onto a goal. <b>Review one by one</b> shows every app outside The Five as a card: swipe right for orbit, left for not. Switch on <b>Tap → Orbit</b> to send each bubble you tap straight to orbit, or press <b>All to orbit</b> on a category. The ring colour is its priority. Drag a bubble onto a number to rank it, or onto the dashed ring for orbit; on a phone, press and hold to drag. Tap a planet to see it or send it back. Keys on a focused bubble: <kbd>Enter</kbd> details, <kbd>1</kbd>–<kbd>5</kbd> rank, <kbd>O</kbd> orbit.</p></details>' +
+        '<details class="sd-howto"><summary>How to play</summary><p>Tap a bubble for details. On a goal, use <b>+ New app</b> to create and link an app or <b>Link existing</b> to pick one you already have. You can also drag a bubble onto a goal. <b>Review one by one</b> shows every app outside The Five as a card: swipe right for orbit, left for not. Switch on <b>Tap → Orbit</b> to send each bubble you tap straight to orbit, or press <b>All to orbit</b> on a category. The ring colour is its priority. Drag a bubble onto a number to rank it, or onto the dashed ring for orbit (the wider outer ring is for medium priority); on a phone, press and hold to drag. Tap a planet to see it or send it back. Keys on a focused bubble: <kbd>Enter</kbd> details, <kbd>1</kbd>–<kbd>5</kbd> rank, <kbd>O</kbd> orbit, <kbd>M</kbd> outer ring.</p></details>' +
       '</div>' +
       '<div class="sd-info" id="sdInfo" data-sd="infoclose" hidden><div class="sd-info-card" id="sdInfoCard" data-sd="stay" role="dialog" aria-modal="true" aria-labelledby="sdInfoT"></div></div>' +
       '<div class="sd-rv" id="sdRv" role="dialog" aria-modal="true" aria-label="Review: orbit or not" hidden><div class="sd-rv-in" id="sdRvIn"></div></div>' +
@@ -121,6 +123,16 @@
       m.innerHTML = face(it, "moon") + (it.nom ? '<span class="sd-nomb" title="Nominated for the Five" aria-hidden="true">\u2605</span>' : ''); pos(m, n <= 5 ? gaps[j] : 18 + j * 360 / n);
       sp.appendChild(m);
     });
+    var n2 = ST.outer.length;
+    ST.outer.forEach(function (k, j) {
+      var it = BY[k], m = document.createElement("button");
+      m.type = "button"; m.className = "sd-moon sd-moon2" + (landing === k ? " sd-landed" : "");
+      m.setAttribute("data-sdk", k); m.setAttribute("data-sd", "info"); m.setAttribute("data-sddrop", "outer");
+      m.style.setProperty("--kc", KIND[it.kind].c); m.setAttribute("aria-label", "In the outer ring: " + it.name + ". Show details"); m.title = it.name;
+      m.innerHTML = face(it, "moon") + (it.nom ? '<span class="sd-nomb" title="Nominated for the Five" aria-hidden="true">\u2605</span>' : ''); pos(m, n2 === 1 ? 0 : j * 360 / n2);
+      sp.appendChild(m);
+    });
+    sp.classList.toggle("sd-two", hasOuter());
     $("sdCoreN").innerHTML = ST.five.length + "<small>/" + MAX + "</small>";
     $("sdCoreL").textContent = ST.five.length === MAX ? "Your Five are set" : "targets set";
     /* v108: Akatsuki is the core. While it has open tasks the centre becomes its red moon; otherwise the count shows */
@@ -148,7 +160,10 @@
     $("sdChips").innerHTML = ST.orbit.slice().sort(function (a, b) { return pn(a).localeCompare(pn(b)) || BY[a].name.localeCompare(BY[b].name); }).map(function (k) { var it = BY[k]; var cp = p1(k); return '<span class="sd-chip' + (it.nom ? " sd-chip-nom" : "") + '" style="--cc:' + (cp ? goalCol(cp.hue) : "var(--faint)") + '" title="' + esc(cp ? "Goal: " + cp.name : "No goal yet") + '">' +
       '<button type="button" class="sd-chip-star" data-sd="chipnom" data-sdk="' + esc(k) + '" aria-pressed="' + (it.nom ? "true" : "false") + '" aria-label="' + (it.nom ? "Remove the star from " : "Nominate ") + esc(it.name) + (it.nom ? "" : " for the Five") + '">' + (it.nom ? "\u2605" : "\u2606") + '</button>' +
       '<button type="button" class="sd-chip-nm" data-sd="info" data-sdk="' + esc(k) + '" aria-label="' + esc(it.name) + ': show details"><i aria-hidden="true"></i><span>' + esc(it.name) + '</span></button>' +
-      '<button type="button" class="sd-chip-x" data-sd="back" data-sdk="' + esc(k) + '" aria-label="Send ' + esc(it.name) + ' back to the table">\u00d7</button></span>'; }).join("");
+      '<button type="button" class="sd-chip-x" data-sd="back" data-sdk="' + esc(k) + '" aria-label="Send ' + esc(it.name) + ' back to the table">\u00d7</button></span>'; }).join("") +
+      (ST.outer.length ? '<span class="sd-chips-h">Outer ring \u00b7 ' + ST.outer.length + '</span>' + ST.outer.slice().sort(function (a, b) { return pn(a).localeCompare(pn(b)) || BY[a].name.localeCompare(BY[b].name); }).map(function (k) { var it = BY[k]; var cp = p1(k); return '<span class="sd-chip sd-chip2" style="--cc:' + (cp ? goalCol(cp.hue) : "var(--faint)") + '" title="' + esc(cp ? "Goal: " + cp.name : "No goal yet") + '">' +
+        '<button type="button" class="sd-chip-nm" data-sd="info" data-sdk="' + esc(k) + '" aria-label="' + esc(it.name) + ' (outer ring): show details"><i aria-hidden="true"></i><span>' + esc(it.name) + '</span></button>' +
+        '<button type="button" class="sd-chip-x" data-sd="back" data-sdk="' + esc(k) + '" aria-label="Send ' + esc(it.name) + ' back to the table">\u00d7</button></span>'; }).join("") : "");
     $("sdUndo").disabled = !hist.length;
     $("sdAuto").disabled = ST.five.length >= MAX || !ROWS.some(function (r) { return !where(r.id); });
   }
@@ -177,7 +192,7 @@
   /* v140: an app already in the Five or in orbit is shown in its goal sections too, marked #N / orbit (tap = details) */
   function sphCard(it) {
     var w = where(it.id); if (!w) return cardHtml(it);
-    return cardHtml(it).replace('class="sd-bub"', 'class="sd-bub sd-insph"').replace('<span class="sd-bub-c">', '<span class="sd-inb' + (w.orbit ? '' : ' sd-inb5') + '">' + (w.orbit ? 'orbit' : '#' + (w.five + 1)) + '</span><span class="sd-bub-c">');
+    return cardHtml(it).replace('class="sd-bub"', 'class="sd-bub sd-insph"').replace('<span class="sd-bub-c">', '<span class="sd-inb' + (w.orbit ? '' : w.outer ? ' sd-inb2' : ' sd-inb5') + '">' + (w.orbit ? 'orbit' : w.outer ? 'outer' : '#' + (w.five + 1)) + '</span><span class="sd-bub-c">');
   }
   /* v146: links on a goal (Claude chats, Claude Code sessions, web pages): tiles under the goal's apps, tap opens */
   var LK = { chat: { i: "\ud83d\udcac", l: "Chat" }, code: { i: "</>", l: "Code" }, web: { i: "\ud83d\udd17", l: "Link" } };
@@ -214,7 +229,7 @@
     var gs = goals(), out = [], placed = {};
     var sph = sorted(ROWS.filter(function (r) { return where(r.id) && (kindF === "all" || r.kind === kindF) && (!q || (r.name + " " + r.group).toLowerCase().indexOf(q) >= 0); }));
     gs.forEach(function (gg) {
-      var inS = sph.filter(function (r) { return (r.goals || []).indexOf(gg.id) >= 0; }).sort(function (a, b) { var wa = where(a.id), wb = where(b.id); return (wa.orbit ? 9 : wa.five) - (wb.orbit ? 9 : wb.five); });
+      var inS = sph.filter(function (r) { return (r.goals || []).indexOf(gg.id) >= 0; }).sort(function (a, b) { var wa = where(a.id), wb = where(b.id); return (wa.outer ? 10 : wa.orbit ? 9 : wa.five) - (wb.outer ? 10 : wb.orbit ? 9 : wb.five); });
       var its = list.filter(function (r) { return (r.goals || []).indexOf(gg.id) >= 0; });
       its.forEach(function (r) { placed[r.id] = 1; });
       var lead = gg.lead, isL = function (r) { return r.id === lead; }, rk = function (r) { return isL(r) ? 0 : r.gdim ? 2 : 1; }, lf = function (a, b) { return rk(a) - rk(b); };   // v150: lead, then active, then inactive   // v149: the goal's lead app comes first, badged
@@ -295,11 +310,11 @@
     $("sdTapN").setAttribute("aria-pressed", TAPN ? "true" : "false"); root.classList.toggle("sd-tapn-on", TAPN);
     $("sdSort").value = sortBy;
     $("sdMore").classList.toggle("sd-active", !!q || GRP !== "goal" || sortBy !== "pri");
-    $("sdT5").textContent = ST.five.length + "/" + H.max; $("sdTO").textContent = ST.orbit.length; $("sdTP").textContent = left.length;
+    $("sdT5").textContent = ST.five.length + "/" + H.max; $("sdTO").textContent = ST.orbit.length; $("sdTO2").textContent = ST.outer.length; $("sdTOW").hidden = !hasOuter(); $("sdTP").textContent = left.length;
   }
   function renderHud() {
     var d = ""; for (var i = 0; i < H.max; i++) { var k = ST.five[i], it = k && BY[k]; d += it ? '<i class="sd-on" style="--kc:' + KIND[it.kind].c + '">' + (it.logo && it.logo.url ? '<img src="' + esc(it.logo.url) + '" alt="" referrerpolicy="no-referrer">' : it.logo && it.logo.emoji ? esc(it.logo.emoji) : esc(mono(it.name))) + '</i>' : '<i>' + (i + 1) + '</i>'; }
-    $("sdHudDots").innerHTML = d; $("sdHudO").textContent = ST.five.length + "/" + H.max + " · orbit " + ST.orbit.length;
+    $("sdHudDots").innerHTML = d; $("sdHudO").textContent = ST.five.length + "/" + H.max + " · orbit " + ST.orbit.length + (ST.outer.length ? " · outer " + ST.outer.length : "");
   }
   function render(landing) { pull(); renderSphere(landing); renderLoad(); renderPool(); renderHud(); renderDbBtn(); }
   function nominees() { return sorted(ROWS.filter(function (r) { return r.nom && ST.five.indexOf(r.id) < 0; })); }
@@ -347,9 +362,10 @@
     if (INFO !== k) infoFrom = document.activeElement; INFO = k; GSET = false;
     var w = where(k), p = PRI[it.pri] || PRI[""], L = it.logo, MAX = H.max, free = ST.five.length < MAX, i;
     var logo = L && L.url ? '<img src="' + esc(L.url) + '" alt="" referrerpolicy="no-referrer">' : L && L.emoji ? '<span class="sd-ih-emo">' + esc(L.emoji) + '</span>' : '<span class="sd-ih-mono">' + esc(mono(it.name)) + '</span>';
-    var status = w ? (w.orbit ? "In orbit" : "Target #" + (w.five + 1)) : "On the table";
+    var status = w ? (w.orbit ? "In orbit" : w.outer ? "In the outer ring" : "Target #" + (w.five + 1)) : "On the table";
     var slots = ""; for (i = 0; i < MAX; i++) slots += '<button type="button" class="sd-slotbtn' + (w && w.five === i ? " sd-cur" : "") + '" data-sd="slot" data-i="' + i + '" aria-label="Make it target ' + (i + 1) + '">' + (i + 1) + '</button>';
     slots += '<button type="button" class="sd-slotbtn sd-orbbtn' + (w && w.orbit ? " sd-cur" : "") + '" data-sd="orbit">Orbit</button>';
+    if (hasOuter()) slots += '<button type="button" class="sd-slotbtn sd-orbbtn sd-orbbtn2' + (w && w.outer ? " sd-cur" : "") + '" data-sd="outer" title="The wider ring, for medium priority">Outer</button>';
     var primary = w ? '<button type="button" class="sd-btn sd-big" data-sd="back">Send back to the table</button>'
       : '<button type="button" class="sd-btn sd-primary sd-big" data-sd="add">' + (free ? "Add as #" + (ST.five.length + 1) : "Add to orbit") + '</button>';
     $("sdInfoCard").innerHTML =
@@ -418,8 +434,9 @@
     if (how === "add") H.add(k);
     else if (how === "slot") H.place(k, i);
     else if (how === "orbit") res = H.orbit(k);
+    else if (how === "outer") res = hasOuter() ? H.outer(k) : null;
     else if (how === "back") H.back(k);
-    else if (how === "center") { if (!before) H.add(k); else if (before.orbit && ST.five.length < H.max) H.place(k, ST.five.length); }
+    else if (how === "center") { if (!before) H.add(k); else if ((before.orbit || before.outer) && ST.five.length < H.max) H.place(k, ST.five.length); }
     if (JSON.stringify(H.state()) !== sig) { hist.push(snap); if (hist.length > 30) hist.shift(); }
     pull(); var after = where(k);
     render(after && !before ? null : k);
@@ -429,6 +446,7 @@
     else if (how === "orbit" && res === "five") toast("A slot in The Five was free, so " + name + " went there", true);
     else if (!after && before) toast(name + " is back on the table", true);
     else if (after && after.orbit && !(before && before.orbit)) toast(name + " is in orbit", true);
+    else if (after && after.outer && !(before && before.outer)) toast(name + " is in the outer ring", true);
     else if (after && !before && ST.five.length === H.max) toast("Your Five are set. " + name + " is #" + (after.five + 1), true);
   }
   /* v131: several to orbit in one move (one Undo step) */
@@ -468,6 +486,7 @@
     pull();
     var five = ST.five.map(function (k, i) { return dbLine(BY[k], i + 1, tl); }), noms = nominees().map(function (it) { return dbLine(it, 0, tl); });
     var rest = ST.orbit.filter(function (k) { return !BY[k].nom; }).map(function (k) { return BY[k].name; });
+    var rest2 = ST.outer.filter(function (k) { return !BY[k].nom; }).map(function (k) { return BY[k].name; });
     var c = H.core ? H.core() : null;
     var today = new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
     var L = [
@@ -487,6 +506,7 @@
     L.push("", "CURRENT FIVE" + (ST.five.length < H.max ? " (" + (H.max - ST.five.length) + " empty)" : ""), five.length ? five.join("\n") : "(none set yet)",
       "", "NOMINEES", noms.length ? noms.join("\n") : "(none)",
       "", "ALSO IN ORBIT, not nominated: " + (rest.length ? rest.join(", ") : "none"),
+      "", "OUTER RING (medium priority, kept in view), not nominated: " + (rest2.length ? rest2.join(", ") : "none"),
       "", "GOALS (what my apps are for)", (function () { var gr = H.goalReport ? H.goalReport() : []; return gr.length ? gr.map(function (g) { return "- " + g.name + (g.lead ? " (lead: " + g.lead + ")" : "") + " \u2014 in the sphere: " + (g.sphere.length ? g.sphere.join(", ") : "none") + (g.table.length ? "; also serving it, not in the sphere: " + g.table.join(", ") : "") + (g.links && g.links.length ? "; links: " + g.links.map(function (l) { return l.t + " (" + (LK[l.kind] || LK.web).l.toLowerCase() + ")"; }).join(", ") : ""); }).join("\n") : "(no goals set yet)"; })(),
       "", "Not connected yet: my career direction (Belay) and Apperse. If career goals matter for this choice, ask me directly.");
     return L.join("\n");
@@ -580,7 +600,7 @@
         '<span class="sd-rv-stamp sd-rv-sin" aria-hidden="true">In orbit</span><span class="sd-rv-stamp sd-rv-sout" aria-hidden="true">Not in orbit</span>' +
         '<div class="sd-ih"><span class="sd-ih-logo" style="--pc:' + (p.l ? p.c : "var(--hair)") + ';--kc:' + KIND[it.kind].c + '">' + logo + '</span>' +
           '<div class="sd-ih-t"><h3>' + esc(it.name) + '</h3><div class="sd-ih-m">' + KIND[it.kind].l + ' · ' + esc(it.group) + (p.l ? ' · <b style="color:' + p.c + '">' + p.l + '</b>' : '') + '</div>' +
-          '<div class="sd-rv-now' + (w && w.orbit ? " sd-in" : "") + '">' + (w && w.orbit ? "Now: in orbit" : "Now: not in orbit") + '</div>' + (it.nom ? ' <span class="sd-rv-nom">\u2605 Nominee</span>' : '') + '</div></div>' +
+          '<div class="sd-rv-now' + (w && (w.orbit || w.outer) ? " sd-in" : "") + '">' + (w && w.orbit ? "Now: in orbit" : w && w.outer ? "Now: in the outer ring" : "Now: not in orbit") + '</div>' + (it.nom ? ' <span class="sd-rv-nom">\u2605 Nominee</span>' : '') + '</div></div>' +
         goalChips(it) +
         '<div class="sd-rv-age' + (rvFresh(it.age) ? " sd-fresh" : it.age != null && it.age >= 14 ? " sd-stale" : "") + '">' + (rvFresh(it.age) ? "Updated " : "Last activity: ") + ageTxt(it.age) + '</div>' +
         '<div class="sd-ip">' + (it.total ? '<span class="sd-ip-bar"><i style="width:' + pct + '%;background:' + KIND[it.kind].c + '"></i></span><span>' + it.done + '/' + it.total + ' done</span>' : '<span>No subtasks yet</span>') + '</div>' +
@@ -596,7 +616,7 @@
     if (!RV || RV.i >= RV.ids.length) return;
     var k = RV.ids[RV.i], w = where(k), snap = H.snapshot(), sig = JSON.stringify(H.state());
     if (c === "in" && !w) H.orbit(k);
-    else if (c === "out" && w && w.orbit) H.back(k);
+    else if (c === "out" && w && (w.orbit || w.outer)) H.back(k);
     var changed = JSON.stringify(H.state()) !== sig;
     if (changed) { hist.push(snap); if (hist.length > 30) hist.shift(); }
     RV.log.push({ k: k, c: c, snap: snap, changed: changed });
@@ -773,6 +793,7 @@
       else if (a === "add") { closeInfo(); act(ik, "add"); }
       else if (a === "slot") { closeInfo(); act(ik, "slot", +el.getAttribute("data-i")); }
       else if (a === "orbit") { closeInfo(); act(ik, "orbit"); }
+      else if (a === "outer") { closeInfo(); act(ik, "outer"); }
       else if (a === "card") { closeInfo(); if (H.openCard) H.openCard(ik); }
       else if (a === "back") { if (k) act(k, "back"); else { closeInfo(); act(ik, "back"); } }
       else if (a === "lgup") { var fi = $("sdLogoFile"); if (fi) { fi.value = ""; fi.click(); } }
@@ -814,6 +835,7 @@
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openInfo(k); return; }
       else if (/^[1-9]$/.test(e.key) && +e.key <= H.max) act(k, "slot", +e.key - 1);
       else if (e.key === "o" || e.key === "O") act(k, "orbit");
+      else if (e.key === "m" || e.key === "M") act(k, "outer");
       else return;
       var next = root.querySelector(".sd-bub[data-sdk]"); if (next) next.focus();
     });
@@ -889,7 +911,7 @@
       if (overEl) overEl.classList.remove("sd-over");
       var t = drop ? targetAt(d.x, d.y) : null;
       d.g.remove(); d.src.classList.remove("sd-dragging");
-      if (t) { var kind = t.getAttribute("data-sddrop"); if (kind === "goal") goalDrop(d.k, t.getAttribute("data-goal")); else if (kind === "slot") act(d.k, "slot", +t.getAttribute("data-i")); else if (kind === "orbit") act(d.k, "orbit"); else if (kind === "pool") act(d.k, "back"); else if (kind === "center") act(d.k, "center"); }
+      if (t) { var kind = t.getAttribute("data-sddrop"); if (kind === "goal") goalDrop(d.k, t.getAttribute("data-goal")); else if (kind === "slot") act(d.k, "slot", +t.getAttribute("data-i")); else if (kind === "orbit") act(d.k, "orbit"); else if (kind === "outer") act(d.k, "outer"); else if (kind === "pool") act(d.k, "back"); else if (kind === "center") act(d.k, "center"); }
       else if (pendingRefresh) { pendingRefresh = false; render(); }
     }
     overEl = null;

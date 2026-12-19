@@ -516,3 +516,26 @@ html:has(#sdInfo:not([hidden]), #sdRv:not([hidden])) { overflow: hidden; }
 .sd-blockers ul { margin: .25rem 0 .5rem; padding-inline-start: 1rem; }
 .sd-blockers li { margin-inline-start: calc(var(--depth) * .65rem); }
 .sd-blockers small { color: var(--muted); }
+
+/* v218 · the outer ring (medium priority). With it the sphere draws three rings: the Five, orbit, and the wider outer ring. */
+.sd-orbit2 { position: absolute; inset: 2%; border-radius: 50%; border: 1.5px dashed color-mix(in oklch, var(--pri-m) 60%, transparent); background: color-mix(in oklch, var(--pri-m) 5%, transparent); transition: border-color .15s, background .15s; }
+.sd-orbit2.sd-over { border-color: var(--pri-m); border-style: solid; background: color-mix(in oklch, var(--pri-m) 16%, transparent); }
+.sd-sphere:not(.sd-two) .sd-orbit2 { display: none; }
+.sd-sphere.sd-two .sd-orbit { inset: 13%; }
+.sd-sphere.sd-two .sd-disc { inset: 25%; }
+.sd-sphere.sd-two .sd-slot { --sd-ring-radius: 24%; width: 16%; }
+.sd-sphere.sd-two .sd-moon { --sd-ring-radius: 37%; width: 9.5%; }
+.sd-sphere.sd-two .sd-moon.sd-moon2 { --sd-ring-radius: 48%; width: 9%; border-style: dashed; }
+.sd .sd-sphere.sd-two .sd-coremoon { width: 30%; height: 30%; max-width: 30%; max-height: 30%; padding: 2%; gap: 1px; }
+.sd-sphere.sd-two .sd-core { width: 32%; }
+.sd-sphere.sd-two .sd-core .sd-n { font-size: clamp(24px, 6vw, 36px); }
+.sd-sphere.sd-two .sd-coremoon .sd-cm-n { font-size: clamp(11px, 2.8vw, 15px); }
+.sd-sphere.sd-two .sd-coremoon .sd-cm-o { font-size: 10px; padding: 1px 6px; }
+.sd-sphere.sd-two .sd-coremoon .sd-cm-x { font-size: 9.5px; }
+.sd-sphere.sd-two .sd-slot .sd-face-name { font-size: clamp(8px, 2vw, 11px); }
+.sd-chips-h { flex-basis: 100%; margin-top: 4px; font-size: 11px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: color-mix(in oklch, var(--pri-m) 70%, var(--ink, currentColor)); }
+.sd-chip.sd-chip2 { border-style: dashed; border-color: color-mix(in oklch, var(--pri-m) 60%, var(--hair)); }
+.sd-chip.sd-chip2 .sd-chip-nm { padding-left: 10px; }
+.sd-inb.sd-inb2 { background: var(--pri-m); color: #2a2205; }
+.sd-slotbtn.sd-orbbtn2 { border-style: dashed; }
+.sd-tally[hidden] { display: none; }

@@ -50,9 +50,9 @@
   }
   mount.innerHTML = '<output id="testResult">Running…</output><main class="app" id="testSphere"></main>';
   const logo = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><circle cx="256" cy="256" r="240" fill="crimson"/></svg>');
-  const rows = Array.from({ length: 15 }, (_, i) => ({ id: 'app-' + i, name: 'App ' + (i + 1), kind: 'app', group: 'General Purpose', pri: 'medium', total: 2, done: 0, age: 0, goals: [], logo: { emoji: '🌐' } }));
+  const rows = Array.from({ length: 22 }, (_, i) => ({ id: 'app-' + i, name: 'App ' + (i + 1), kind: 'app', group: 'General Purpose', pri: 'medium', total: 2, done: 0, age: 0, goals: [], logo: { emoji: '🌐' } }));
   let core;
-  const host = { max: 5, rows: () => rows, state: () => ({ five: rows.slice(0, 5).map(r => r.id), orbit: rows.slice(5).map(r => r.id) }), core: () => core, goalList: () => [], openCore: () => { document.getElementById('testResult').textContent += '\nCore button opened successfully.'; } };
+  const host = { max: 5, rows: () => rows, state: () => ({ five: rows.slice(0, 5).map(r => r.id), orbit: rows.slice(5, 11).map(r => r.id), outer: rows.slice(11).map(r => r.id) }), outer: () => 'outer', core: () => core, goalList: () => [], openCore: () => { document.getElementById('testResult').textContent += '\nCore button opened successfully.'; } };
   const cases = [
     { label: 'long task + large source image', value: { name: 'Akatsuki', open: 2, logo: { url: logo }, next: 'Want the apps which can go into action and bring all of the reminders together on this device. '.repeat(5) } },
     { label: 'unbroken task text', value: { name: 'Akatsuki', open: 2, logo: { url: logo }, next: 'X'.repeat(400) } },
@@ -89,6 +89,16 @@
       const p = planet.getBoundingClientRect();
       const gap = Math.hypot((p.left + p.right - b.left - b.right) / 2, (p.top + p.bottom - b.top - b.bottom) / 2) - (p.width + b.width) / 2;
       assert(gap > 0, test.label + ': planet overlaps the center');
+    }
+    // v218: every planet stays inside the sphere's box, and no two planets overlap
+    const planets = [...mount.querySelectorAll('.sd-slot,.sd-moon')].map(p => p.getBoundingClientRect());
+    assert(mount.querySelectorAll('.sd-moon2').length === 11, test.label + ': outer ring moons missing');
+    for (const [pi, p] of planets.entries()) {
+      assert(p.left >= s.left - p.width * 0.3 && p.right <= s.right + p.width * 0.3 && p.top >= s.top - p.height * 0.3 && p.bottom <= s.bottom + p.height * 0.3, test.label + ': planet leaves the sphere');
+      for (const q of planets.slice(pi + 1)) {
+        const dd = Math.hypot((p.left + p.right - q.left - q.right) / 2, (p.top + p.bottom - q.top - q.bottom) / 2) - (p.width + q.width) / 2;
+        assert(dd > -1, test.label + ': two planets overlap');
+      }
     }
     checks.push(test.label + ': ' + b.width.toFixed(1) + ' × ' + b.height.toFixed(1));
   }
