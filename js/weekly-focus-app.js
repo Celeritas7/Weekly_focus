@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v217", BUILD_N = 217;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v218", BUILD_N = 218;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -714,7 +714,7 @@
   function rankedApps() {
     var five = targetOrder.filter(function (k) { return kindOf(k) === "app"; });
     var rest = flatSortActive(activeItems("app")).map(function (a) { return a.id; }).filter(function (k) { return five.indexOf(k) < 0 && !isCore(k); });
-    rest.sort(function (a, b) { var sa = getEntry(a).sph === true ? 0 : 1, sb = getEntry(b).sph === true ? 0 : 1; if (sa !== sb) return sa - sb;   // v111: orbit apps come before apps outside the sphere
+    rest.sort(function (a, b) { var sa = sphTier(a), sb = sphTier(b); if (sa !== sb) return sa - sb;   // v111: orbit apps come before apps outside the sphere; v218: inner orbit before the outer ring
       var ra = getEntry(a).rank, rb = getEntry(b).rank, na = typeof ra === "number", nb = typeof rb === "number"; if (na && nb) return ra - rb; if (na) return -1; if (nb) return 1; return 0; });
     return five.concat(rest);
   }
@@ -897,13 +897,17 @@
      the rest sit under "Also in the sphere". Membership = entries[id].sph — a per-item row, never the __board blob.
      Items outside the sphere stay in their columns, faint. ---- */
   function sphFlag(k) { if (getEntry(k).sph !== true) patch(k, { sph: true }); }
+  /* v218: the outer ring (medium priority). Still in the sphere (sph), marked entries[id].orb2 — a per-item flag, synced like sph */
+  function isOuter(k) { return getEntry(k).orb2 === true; }
+  function outerOff(k) { if (isOuter(k)) patch(k, { orb2: false }); }
+  function sphTier(k) { return getEntry(k).sph !== true ? 2 : isOuter(k) ? 1 : 0; }
   function inSphere(k) { return isCore(k) || isTarget(k) || getEntry(k).sph === true; }
   function sphereExtras() {
     var ra = rankedApps();
     return activeItems("app").concat(activeItems("study"), activeItems("office"))
       .filter(function (x) { return !isSpecialItem(x) && !isTarget(x.id) && !isCore(x.id) && getEntry(x.id).sph === true; })
       .map(function (x) { return x.id; })
-      .sort(function (a, b) { var ia = ra.indexOf(a), ib = ra.indexOf(b); if (ia < 0) ia = 1e6; if (ib < 0) ib = 1e6; return ia - ib || labelFor(a).name.toLowerCase().localeCompare(labelFor(b).name.toLowerCase()); });
+      .sort(function (a, b) { var ta = sphTier(a), tb = sphTier(b); if (ta !== tb) return ta - tb; var ia = ra.indexOf(a), ib = ra.indexOf(b); if (ia < 0) ia = 1e6; if (ib < 0) ib = 1e6; return ia - ib || labelFor(a).name.toLowerCase().localeCompare(labelFor(b).name.toLowerCase()); });
   }
   function sphereCount() { return targetOrder.length + sphereExtras().length; }
   function sphereOn() { return targetOrder.length > 0 || sphereExtras().length > 0; }
@@ -911,14 +915,14 @@
     if (isCore(k)) return false;
     if (isTarget(k) || (inSphere(k) && typeof at !== "number")) return false;
     targetOrder.forEach(sphFlag);   // pre-v101 targets join the sphere so a push to 6+ never drops them
-    sphFlag(k);
+    sphFlag(k); outerOff(k);
     if (typeof at === "number" && at < MAX_TARGETS) addTargetAt(k, at);
     else if (targetOrder.length < MAX_TARGETS) addTarget(k);
     syncRanks(); return true;
   }
   function sphereRemove(k) {
     if (isCore(k)) return;
-    removeTarget(k); if (getEntry(k).sph) patch(k, { sph: false });
+    removeTarget(k); if (getEntry(k).sph) patch(k, { sph: false }); outerOff(k);
     syncRanks();
   }
   function sphTile(k) {
@@ -3721,7 +3725,7 @@
       emoji: function (k, e) { return window.WFLogos.setEmoji(itemById(k), e); },
       site: function (k) { return window.WFLogos.useSite(itemById(k)); }
     },
-    state: function () { return { five: targetOrder.slice(), orbit: sphereExtras() }; },
+    state: function () { var ex = sphereExtras(); return { five: targetOrder.slice(), orbit: ex.filter(function (k) { return !isOuter(k); }), outer: ex.filter(isOuter) }; },
     add: function (k) { if (inSphere(k)) return; sphereAdd(k); sdNomWon(k); renderAll(); },
     /* slot i (0-based): a target moves within the Five; anything else is placed there and the last target drops to orbit */
     place: function (k, i) {
@@ -3783,17 +3787,30 @@
     /* orbit: a target only leaves the Five when an orbit item can take its slot (a free slot always pulls the next one up) */
     orbit: function (k) {
       /* v131: a new item goes straight to orbit, even while the Five has a free slot (before: it took the slot) */
-      if (!inSphere(k)) { if (isCore(k)) return "orbit"; targetOrder.forEach(sphFlag); sphFlag(k); sdCommit(); return "orbit"; }
-      if (!isTarget(k)) return "orbit";
+      if (!inSphere(k)) { if (isCore(k)) return "orbit"; targetOrder.forEach(sphFlag); sphFlag(k); outerOff(k); sdCommit(); return "orbit"; }
+      if (!isTarget(k)) { if (isOuter(k)) { outerOff(k); sdCommit(); } return "orbit"; }
       targetOrder.splice(targetOrder.indexOf(k), 1);   // v111: its slot stays empty
       sphFlag(k); if (entries[k] && entries[k].targetDone) patch(k, { targetDone: false });
       if (kindOf(k) === "app") patch(k, { rank: 9999 });   // after every other app, so the rank list agrees
       sdCommit(); return "orbit";
     },
     back: function (k) { if (!inSphere(k)) return; sphereRemove(k); renderAll(); },
-    snapshot: function () { var sph = {}; sdRows().forEach(function (r) { sph[r.id] = getEntry(r.id).sph === true; }); return { five: targetOrder.slice(), sph: sph }; },
+    /* v218: the outer ring. Same moves as orbit; the item keeps sph and gets orb2 */
+    outer: function (k) {
+      if (isCore(k) || !itemById(k)) return null;
+      if (!inSphere(k)) targetOrder.forEach(sphFlag);
+      if (isTarget(k)) {
+        targetOrder.splice(targetOrder.indexOf(k), 1);
+        if (entries[k] && entries[k].targetDone) patch(k, { targetDone: false });
+        if (kindOf(k) === "app") patch(k, { rank: 9999 });
+      }
+      sphFlag(k); if (!isOuter(k)) patch(k, { orb2: true });
+      sdCommit(); return "outer";
+    },
+    snapshot: function () { var sph = {}, orb2 = {}; sdRows().forEach(function (r) { sph[r.id] = getEntry(r.id).sph === true; orb2[r.id] = isOuter(r.id); }); return { five: targetOrder.slice(), sph: sph, orb2: orb2 }; },
     restore: function (s) {
       Object.keys(s.sph).forEach(function (k) { var want = s.sph[k], has = getEntry(k).sph === true; if (want !== has && itemById(k)) patch(k, { sph: want }); });
+      Object.keys(s.orb2 || {}).forEach(function (k) { var want = s.orb2[k], has = isOuter(k); if (want !== has && itemById(k)) patch(k, { orb2: want }); });
       targetOrder = s.five.filter(function (k) { var it = itemById(k); return it && isActive(it); });
       sdCommit();
     }
