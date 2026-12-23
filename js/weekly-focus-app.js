@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v218", BUILD_N = 218;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v219", BUILD_N = 219;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -733,6 +733,7 @@
     else rest.splice(Math.min(n - MAX_TARGETS - 1, rest.length), 0, id);
     while (five.length + nonApps.length > MAX_TARGETS) rest.unshift(five.pop());   // a full Five drops its last app to 6
     targetOrder = five.concat(nonApps); five.forEach(sphFlag);
+    if (isTarget(id)) outerOff(id);   // v219: like every other way into the Five, so a later push-out lands in orbit
     five.forEach(function (k, i) { if (getEntry(k).rank !== i + 1) patch(k, { rank: i + 1 }); });
     rest.forEach(function (k, j) { var e = getEntry(k); if (e.rank !== MAX_TARGETS + 1 + j) patch(k, { rank: MAX_TARGETS + 1 + j }); if (e.targetDone) patch(k, { targetDone: false }); });
     save(); cloudPushBoard(); renderAll();
