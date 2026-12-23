@@ -615,7 +615,7 @@
   function rvDecide(c) {
     if (!RV || RV.i >= RV.ids.length) return;
     var k = RV.ids[RV.i], w = where(k), snap = H.snapshot(), sig = JSON.stringify(H.state());
-    if (c === "in" && !w) H.orbit(k);
+    if (c === "in" && (!w || w.outer)) H.orbit(k);   // v219: an outer-ring app moves in to orbit
     else if (c === "out" && w && (w.orbit || w.outer)) H.back(k);
     var changed = JSON.stringify(H.state()) !== sig;
     if (changed) { hist.push(snap); if (hist.length > 30) hist.shift(); }

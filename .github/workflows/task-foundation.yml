@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - run: node --test tests/task-data.cjs tests/task-engine.cjs tests/week-history.cjs tests/roadmap-ack.cjs tests/roadmap-publication.cjs tests/cost-reply-durability.cjs tests/focus-group-scope.cjs tests/outbound-ownership.cjs tests/cc-reflection.cjs tests/tapal-address.cjs tests/app-tree.cjs
+      - run: node --test tests/task-data.cjs tests/task-engine.cjs tests/week-history.cjs tests/roadmap-ack.cjs tests/roadmap-publication.cjs tests/cost-reply-durability.cjs tests/focus-group-scope.cjs tests/outbound-ownership.cjs tests/cc-reflection.cjs tests/tapal-address.cjs tests/app-tree.cjs tests/sphere-outer.cjs
       - run: node tests/task-reminders.cjs
       - name: Install isolated reminder DOM test dependency
         run: npm install --no-save --package-lock=false --ignore-scripts happy-dom@20.8.4
