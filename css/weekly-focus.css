@@ -2110,3 +2110,6 @@ body.wdrag .wtile.empty{opacity:1;filter:none}
 .wf-kcard-moves button[disabled] { opacity:.55; cursor:not-allowed; }
 @media(max-width:720px){ .wf-kanban-board{ grid-template-columns:repeat(3,minmax(250px,86%)); scroll-snap-type:x mandatory; overscroll-behavior-x:contain; } .wf-kcol{ scroll-snap-align:start; } }
 @media(max-width:480px){ .wf-view-tabs button{min-width:72px;padding:6px 10px;} .wf-view-filter{flex:1;} .wf-view-filter select{max-width:none;flex:1;} .wf-kcard-moves button{min-height:40px;} }
+/* v220 · Vault: what a Japanese bank record still lacks */
+.v-warn{display:flex;align-items:flex-start;gap:8px;margin:8px 0 0;padding:8px 10px;border-radius:10px;font-size:12.5px;line-height:1.45;background:oklch(0.97 0.04 80);color:oklch(0.42 0.1 60);border:1px solid oklch(0.87 0.08 80)}
+.v-warn ul{flex:1;min-width:0;margin:0;padding-left:1.1em}

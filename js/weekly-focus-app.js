@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v219", BUILD_N = 219;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v220", BUILD_N = 220;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -8484,7 +8484,7 @@
     { k: "keys", l: "Keys", one: "key", emo: "\ud83d\udddd\ufe0f", hue: 285, sb: "Key", sl: "Copy the key only", shape: "kind", fs: [{ k: "t", l: "Label (what this key is for)" }, { k: "kind", l: "Type", tp: "sel", opts: ["API key", "API / integration (multi\u2011field)", "License / product key", "Recovery codes", "SSH key", "Wi\u2011Fi password", "Access token", "Other"], cl: "Type" }, { k: "val", l: "Key", tp: "pass" }, { k: "acct", l: "Account / service", cl: "Account" }, { k: "exp", l: "Expires (optional)", cl: "Expires" }, { k: "note", l: "Notes", tp: "ta" }], fsBy: { _: [{ k: "t", l: "Label (what this key is for)" }, { k: "kind", l: "Type", tp: "sel", opts: ["API key", "API / integration (multi\u2011field)", "License / product key", "Recovery codes", "SSH key", "Wi\u2011Fi password", "Access token", "Other"], cl: "Type" }, { k: "val", l: "Key", tp: "pass" }, { k: "acct", l: "Account / service", cl: "Account" }, { k: "exp", l: "Expires (optional)", cl: "Expires" }, { k: "note", l: "Notes", tp: "ta" }], "API / integration (multi\u2011field)": [{ k: "t", l: "Label (what this key is for)" }, { k: "kind", l: "Type", tp: "sel", opts: ["API key", "API / integration (multi\u2011field)", "License / product key", "Recovery codes", "SSH key", "Wi\u2011Fi password", "Access token", "Other"], cl: "Type" }, { k: "url", l: "Application URL", tp: "url", cl: "Application URL" }, { k: "appid", l: "Application ID", cl: "Application ID" }, { k: "akey", l: "Access key", tp: "pass", cl: "Access key" }, { k: "affid", l: "Affiliate ID", cl: "Affiliate ID" }, { k: "acct", l: "Account / service", cl: "Account" }, { k: "exp", l: "Expires (optional)", cl: "Expires" }, { k: "note", l: "Notes", tp: "ta" }] } },
     { k: "bank", l: "Bank details", one: "account", emo: "\ud83c\udfe6", hue: 160, sb: "Account no", sl: "Copy the account number only", ctry: true, fs: [{ k: "t", l: "Label (bank & account)" }, { k: "holder", l: "Account holder", cl: "Account holder" }, { k: "acc", l: "Account number", tp: "pass" }, { k: "ifsc", l: "IFSC / SWIFT", cl: "IFSC" }, { k: "branch", l: "Branch", cl: "Branch" }, { k: "note", l: "Notes", tp: "ta" }], fsBy: {
       IN: [{ k: "t", l: "Label (bank & account)" }, { k: "holder", l: "Account holder", cl: "Account holder" }, { k: "acc", l: "Account number", tp: "pass" }, { k: "ifsc", l: "IFSC / SWIFT", cl: "IFSC" }, { k: "branch", l: "Branch", cl: "Branch" }, { k: "note", l: "Notes", tp: "ta" }],
-      JP: [{ k: "t", l: "Label (bank & account)" }, { k: "bank", l: "Bank name \u9280\u884c\u540d", cl: "Bank" }, { k: "bcode", l: "Bank code \u91d1\u878d\u6a5f\u95a2\u30b3\u30fc\u30c9 (4 digits)", cl: "Bank code" }, { k: "branch", l: "Branch name \u652f\u5e97\u540d", cl: "Branch" }, { k: "brcode", l: "Branch code \u652f\u5e97\u30b3\u30fc\u30c9 (3 digits)", cl: "Branch code" }, { k: "type", l: "Account type \u53e3\u5ea7\u7a2e\u76ee", tp: "sel", opts: ["\u666e\u901a Futsu (ordinary)", "\u5f53\u5ea7 Toza (checking)", "\u8caf\u84c4 Chochiku (savings)"], cl: "Type" }, { k: "acc", l: "Account number \u53e3\u5ea7\u756a\u53f7 (7 digits)", tp: "pass" }, { k: "holder", l: "Account holder \u53e3\u5ea7\u540d\u7fa9 (katakana)", cl: "Holder" }, { k: "note", l: "Notes", tp: "ta" }]
+      JP: [{ k: "t", l: "Label (bank & account)" }, { k: "bank", l: "Bank name \u9280\u884c\u540d", cl: "Bank" }, { k: "bcode", l: "Bank code \u91d1\u878d\u6a5f\u95a2\u30b3\u30fc\u30c9 (4 digits)", cl: "Bank code" }, { k: "branch", l: "Branch name \u652f\u5e97\u540d", cl: "Branch" }, { k: "brcode", l: "Branch code \u652f\u5e97\u30b3\u30fc\u30c9 (3 digits)", cl: "Branch code" }, { k: "type", l: "Account type \u53e3\u5ea7\u7a2e\u76ee", tp: "sel", opts: ["\u666e\u901a Futsu (ordinary)", "\u5f53\u5ea7 Toza (checking)", "\u8caf\u84c4 Chochiku (savings)"], cl: "Type" }, { k: "acc", l: "Account number \u53e3\u5ea7\u756a\u53f7 (7 digits)", tp: "pass" }, { k: "holder", l: "Account holder \u53e3\u5ea7\u540d\u7fa9 (katakana)", cl: "Holder" }, { k: "swift", l: "SWIFT / BIC (only for transfers from abroad)", cl: "SWIFT" }, { k: "baddr", l: "Branch address in English (only for transfers from abroad)", cl: "Branch address", tp: "ta" }, { k: "note", l: "Notes", tp: "ta" }]
     } },
     { k: "implink", l: "Important links", one: "link", emo: "\ud83d\udccc", hue: 20, fs: [{ k: "t", l: "Label (Netbanking, Tax portal\u2026)" }, { k: "url", l: "URL", tp: "url" }, { k: "note", l: "Notes", tp: "ta" }] },
     /* v87: Prompts — long text for Claude etc. tp:"big" = tall monospace editor, 3-line preview, body-only copy */
@@ -8564,6 +8564,21 @@
     return "";
   }
   function vShapeOf(c, it) { if (!c) return ""; if (c.ctry) return vIsLegacy(c, it) ? "_" : vctryOf(it); if (c.shape) return String(((it && it.f) || {})[c.shape] || ""); return ""; }
+  /* v220: what a Japanese bank record still lacks for a normal transfer inside Japan. SWIFT and the branch address are optional. */
+  function vBankGaps(c, it) {
+    if (!c || c.k !== "bank" || vShapeOf(c, it) !== "JP") return [];
+    var f = (it && it.f) || {}, has = function (k) { return !!String(f[k] || "").trim(); }, out = [], n = vNfkc(f.acc).replace(/\D/g, "").length;
+    if (!has("branch")) out.push("Branch name \u652f\u5e97\u540d missing");
+    if (!has("brcode")) out.push("Branch code missing (3 digits)");
+    if (!has("bcode")) out.push("Bank code missing (4 digits)");
+    if (!has("acc")) out.push("Account number missing");
+    else if (n !== 7) out.push("Account number has " + n + (n === 1 ? " digit" : " digits") + "; transfers use 7" + (n === 10 && !has("brcode") ? ". The first 3 may be the branch code" : ""));
+    return out;
+  }
+  function vGapsHtml(c, it) {
+    var g = vBankGaps(c, it); if (!g.length) return "";
+    return '<div class="v-warn"><ul>' + g.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join("") + '</ul><button type="button" class="v-ico" data-vact="edit">Fill in</button></div>';
+  }
   function vfs(c, it) { if (!c) return []; if (!c.fsBy) return c.fs || []; return c.fsBy[vShapeOf(c, it)] || c.fsBy._ || c.fsBy.IN || c.fs || []; }
   /* v61: free-form extra fields on any record — f.x = [{l,v,s}] */
   function vXs(it) { var a = ((it && it.f) || {}).x; return Array.isArray(a) ? a : []; }
@@ -8821,7 +8836,7 @@
       '<button class="v-cta" data-vact="copyall" title="Copy the whole record' + (hasSec ? " \u2014 without secrets" : "") + '">Copy all</button>' +
       (hasSec ? '<button class="v-cta sec" data-vact="copysec" title="' + esc(c.sl || "Copy the secret only") + ' \u2014 clipboard clears after 60s">' + esc(c.sb || "Secret") + '</button>' : '') +
       '<button class="v-ico" data-vact="edit" title="Edit this item">Edit</button><button class="sub-del" data-vact="vdel" title="Delete">\u00d7</button></div>';
-    return '<li class="vault-item" data-vid="' + esc(it.id) + '" style="border-color:oklch(0.9 0.04 ' + c.hue + ')">' + head + (body ? '<div class="v-fields">' + body + '</div>' : "") + '</li>';
+    return '<li class="vault-item" data-vid="' + esc(it.id) + '" style="border-color:oklch(0.9 0.04 ' + c.hue + ')">' + head + vGapsHtml(c, it) + (body ? '<div class="v-fields">' + body + '</div>' : "") + '</li>';
   }
   var VM_OLD = null, VM_CAT = null, VM_ID = null, VM_CTRY = null, VM_FOLD = "", VM_RET = "", VM_SHAPE = "", VM_X = [];
   function vmRef() { var c = vcat(VM_CAT), o = { ctry: VM_CTRY }; if (c && c.shape) o[c.shape] = VM_SHAPE; return { f: o }; }
