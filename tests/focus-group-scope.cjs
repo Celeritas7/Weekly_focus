@@ -44,7 +44,7 @@ function context(storage=new Map()) {
     ["  function closeFgSheet()","  function paintFgSheet()"],
     ["  var FG_PEEK = ","  function fgAuto("],
     ["  var RM_JOURNAL =","  function pendingCount("],
-    ["  async function flushOutbox()","  function boardSig()"],
+    ["  var invSeq = 0","  function boardSig()"],
     ["  function fgPushGroup(g)","  // Preserve in-progress typing"],
     ["  function resetBoardState()","  var lastUid ="]
   ]) vm.runInContext(part(a,b),c);

@@ -11,7 +11,7 @@ const reply=(seq=10,status="logged",id="wish",b=board)=>({reply_seq:seq,src_addr
 const scopeKey=(prefix,o=owner,b=board)=>prefix+":scope:"+JSON.stringify([o,b]);
 function fixture(storage=new Map(),scope={owner,board},seed=true){
   let now=1795914000000,network=false,replyRows=[],ignoreCursor=false,hold=null,fault=null;
-  const polls=[],publishes=[],writes=[],reads=[],remote=new Map();
+  const polls=[],publishes=[],writes=[],reads=[],remote=new Map(),orders=new Map();
   class Clock extends Date{constructor(...args){super(...(args.length?args:[now]));}static now(){return now;}}
   const remoteKey=(o,b)=>JSON.stringify([o,b]);
   const firstWish=wish();Object.assign(firstWish.ak,{owner:scope.owner,board:scope.board});
@@ -19,10 +19,12 @@ function fixture(storage=new Map(),scope={owner,board},seed=true){
   remote.set(remoteKey(scope.owner,scope.board),copy(initialMeta));
   const db={from(table){assert.equal(table,"weekly_focus_entries");const q={method:"read",filters:{}};
     const b={select(columns,opts){q.columns=columns;q.count=opts?.count;return b;},eq(k,v){q.filters[k]=v;return b;},match(p){Object.assign(q.filters,p);return b;},order(k,opts){q.order=[k,{ascending:opts?.ascending}];return b;},range(from,to){q.range=[from,to];return b;},
-      upsert(row){q.method="write";q.row=copy(row);return b;},
+      upsert(row){q.method="write";q.row=copy(row);return b;},update(row){q.method="write";q.row=copy(row);return b;},maybeSingle(){q.method="check";return b;},
       setHeader(k,v){assert.equal(k,"Authorization");q.token=v;return b;},
       then(resolve,reject){return Promise.resolve().then(async()=>{
         const stage=q.method==="write"?"write":"pull";
+        // v221: the writer reads the row it is about to replace, then writes only if that row is unchanged.
+        if(q.method==="check")return {data:{payload:{meta:copy(remote.get(remoteKey(q.filters.user_id,q.filters.board_id))||{}),targetOrder:copy(orders.get(remoteKey(q.filters.user_id,q.filters.board_id))||[]),u:1,b:184},updated_at:"2026-11-28T00:00:00+00:00"},error:null};
         const o=q.row?.user_id||q.filters.user_id,b=q.row?.board_id||q.filters.board_id;
         assert.equal(q.token,"Bearer token-"+o);
         if(q.method==="read"){assert.equal(q.count,"exact");assert.equal(q.columns,"user_id,board_id,item_key,payload");assert.deepEqual(q.order,["item_key",{ascending:true}]);}
@@ -30,7 +32,7 @@ function fixture(storage=new Map(),scope={owner,board},seed=true){
         (q.method==="read"?reads:writes).push(copy(q));
         if(hold?.stage===stage){const gate=hold;hold=null;gate.hit();await gate.wait;}
         if(fault?.stage===stage){const f=fault;fault=null;if(f.mode==="lost"){if(q.method==="write")remote.set(remoteKey(o,b),copy(q.row.payload.meta));throw Error("response lost");}return {error:{message:"temporary failure"},data:null};}
-        if(q.method==="write"){assert.equal(q.row.item_key,"__board");if(q.token)assert.equal(q.token,"Bearer token-"+o);remote.set(remoteKey(o,b),copy(q.row.payload.meta));return {error:null};}
+        if(q.method==="write"){assert.equal(q.row.item_key,"__board");if(q.token)assert.equal(q.token,"Bearer token-"+o);remote.set(remoteKey(o,b),copy(q.row.payload.meta));orders.set(remoteKey(o,b),copy(q.row.payload.targetOrder));return {data:[{updated_at:q.row.updated_at}],error:null};}
         return {data:[{user_id:o,board_id:b,item_key:"__board",payload}],count:1,error:null};
       }).then(resolve,reject);}
     };return b;
@@ -58,7 +60,7 @@ function fixture(storage=new Map(),scope={owner,board},seed=true){
   for(const [a,b] of [["  var OB_ERR =","  /* v105: old-build guard."],["  var RM_SKIP =","  /* C6:"],
     ["  var RM_JOURNAL =","  function pendingCount("],["  function akLocalScope()","  /* ---- OUT:"],
     ["  var AK_PR =","  /* ---- badges"],["  function cloudPushEntry(","  function recSync()"],
-    ["  async function flushOutbox()","  function boardSig()"],["  async function cloudPullEntries()","  async function cloudPullInventory("],
+    ["  var invSeq = 0","  function boardSig()"],["  async function cloudPullEntries()","  async function cloudPullInventory("],
     ["  function boardSig()","  function fgPushGroup("]])vm.runInContext(part(a,b),c);
   for(const name of ["queue","wishArr","akWish","saveWish"]){
     vm.runInContext(source.match(new RegExp("^  function "+name+"\\(.*$","m"))[0],c);
@@ -494,8 +496,9 @@ test("R3A confirmed queue identity does not consume a later identical explicit e
   f.getWish().t="Temporary change";f.c.saveWish();f.getWish().t="Same title";f.c.saveWish();
   const current=f.c.outbox[boardSlot];assert.notEqual(current.boardOpId,before);
   const reopened=f.reopen();assert.equal(reopened.c.outbox[boardSlot].boardOpId,current.boardOpId);
-  reopened.enableNetwork();await reopened.c.cloudPullEntries();await reopened.c.flushOutbox();
-  assert.equal(reopened.getRemote().wish[0].t,"Same title");
+  // Same cloud as before the reload; an unrelated value there would be another device's edit (v221).
+  reopened.remote(f.getRemote());reopened.enableNetwork();await reopened.c.cloudPullEntries();await reopened.c.flushOutbox();
+  assert.equal(reopened.writes.length,1);assert.equal(reopened.getRemote().wish[0].t,"Same title");
 });
 test("R3A pending removal of an ordinary metadata key survives offline reopening",async()=>{
   const f=fixture();f.seedCache();f.getWish().t="First";f.c.saveWish();await uploadBoard(f);
