@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v220", BUILD_N = 220;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v221", BUILD_N = 221;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -4383,19 +4383,41 @@
     try { if (heldCount()) localStorage.setItem(k, JSON.stringify(HELD)); else localStorage.removeItem(k); }
     catch (e) { OB_ERR = "this device couldn’t store unsent changes (" + ((e && e.name) || "storage") + ")"; }
   }
-  function idOf(x) { return x && typeof x === "object" && x.id != null ? "i:" + x.id : "j:" + JSON.stringify(x); }
-  /* three-way list merge: start from the cloud list; drop what this device deleted, add what it added, replace what it edited (when the cloud still has the version it edited) */
+  /* v221: three-way merge of anything stored in a whole document (board keys, app list, Timeline, Inbox).
+     base = the cloud copy this device's edit was made on. Only one side changed → that side. Both changed → lists merge
+     per item and objects per field; the same field changed on both sides takes this device's (the latest save). */
+  function mergeSame(a, b) { return TaskData.canonical(a) === TaskData.canonical(b); }
+  function mergeObj(x) { return !!x && typeof x === "object" && !Array.isArray(x); }
+  function merge3Value(base, local, remote) {
+    if (mergeSame(local, base) || mergeSame(local, remote)) return remote;
+    if (mergeSame(remote, base)) return local;
+    if (Array.isArray(local) && Array.isArray(remote)) return merge3(base, local, remote);
+    if (!mergeObj(local) || !mergeObj(remote)) return local;
+    var B = mergeObj(base) ? base : {}, out = {};
+    Object.keys(Object.assign({}, remote, local)).forEach(function (k) { var v = merge3Value(B[k], local[k], remote[k]); if (v !== undefined) out[k] = v; });
+    return out;
+  }
+  function mergeKey(x) { return mergeObj(x) && x.id != null ? "i:" + x.id : "j:" + TaskData.canonical(x); }
   function merge3(base, local, remote) {
     if (!Array.isArray(local)) return remote;
     base = Array.isArray(base) ? base : []; remote = Array.isArray(remote) ? remote : [];
-    var B = {}, L = {}, Lord = []; base.forEach(function (x) { B[idOf(x)] = x; }); local.forEach(function (x) { var k = idOf(x); L[k] = x; Lord.push(k); });
-    var out = [], seen = {};
-    remote.forEach(function (x) {
-      var k = idOf(x); if (seen[k]) return; seen[k] = 1;
-      if (k in B && !(k in L)) return;
-      if (k in L && k in B && JSON.stringify(L[k]) !== JSON.stringify(B[k]) && JSON.stringify(x) === JSON.stringify(B[k])) out.push(L[k]); else out.push(x);
+    function index(list) { var m = new Map(); list.forEach(function (x) { var k = mergeKey(x); if (!m.has(k)) m.set(k, x); }); return m; }
+    var B = index(base), L = index(local), R = index(remote), keep = new Map();
+    R.forEach(function (x, k) { if (L.has(k)) keep.set(k, merge3Value(B.get(k), L.get(k), x)); else if (!B.has(k)) keep.set(k, x); });   // in the base but not here = deleted on this device
+    L.forEach(function (x, k) { if (!R.has(k) && (!B.has(k) || !mergeSame(x, B.get(k)))) keep.set(k, x); });   // deleted in the cloud, unless this device has just added or edited it
+    // The side that reordered the shared items sets the order; the other side's new items follow their neighbour.
+    function shared(m) { return Array.from(m.keys()).filter(function (k) { return B.has(k) && L.has(k) && R.has(k); }).join("\n"); }
+    var mine = shared(L) !== shared(B), order = Array.from((mine ? L : R).keys()).filter(function (k) { return keep.has(k); }), prev = null;
+    (mine ? R : L).forEach(function (x, k) {
+      if (!keep.has(k)) return;
+      if (order.indexOf(k) < 0) order.splice(prev === null ? (mine ? 0 : order.length) : order.indexOf(prev) + 1, 0, k);
+      prev = k;
     });
-    Lord.forEach(function (k) { if (!(k in B) && !seen[k]) { out.push(L[k]); seen[k] = 1; } });
+    return order.map(function (k) { return keep.get(k); });
+  }
+  function mergeTargets(base, local, remote) {   // the Five stays five: this device's picks keep their slots
+    var out = merge3Value(base || [], local, remote), isApp = function (k) { return kindOf(k) === "app"; };
+    for (var i = out.length - 1; i >= 0 && out.filter(isApp).length > 5; i--) if (isApp(out[i]) && local.indexOf(out[i]) < 0) { out = out.slice(); out.splice(i, 1); }
     return out;
   }
   function cacheOut() {
@@ -4737,6 +4759,7 @@
       if (snap && gLen(snap[f]) > 0 && gLen(payload && payload[f]) === 0 && !gAllow()) { entries[key] = deep(snap); save(); gBlocked(key === TL_ITEM ? "Timeline notes" : "Inbox"); return; }
       if (key === TL_ITEM) SNAP.tl = deep(payload); else SNAP.ib = deep(payload);
       heldSet(hs, payload, CONF[hs]);   // v105: survives a reload until the upload is confirmed (the outbox never stores these)
+      payload = deep(payload);   // v221: later edits must not change what is being merged and sent
     }
     if (rmItemKey(key)) {
       if (automatic && rmPending(key)) return; // convergence must not replace a queued explicit intent
@@ -4858,10 +4881,88 @@
     if ((typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true && !legacyBoardRoute()) || !cloudConfigured()) return;
     if (!invPulled) { heldSet("inv", { apps: state.apps, study: state.study, office: state.office || [] }, CONF.inv); updateCloudStatus(); return; }   // v105: kept on this device, merged three-way on top of the first pull (was: lost + "please redo")
     if (STALE) { heldSet("inv", { apps: state.apps, study: state.study, office: state.office || [] }, CONF.inv); staleToast("Older build \u2014 the app list stays on this device until you update."); return; }
-    if (SNAP.inv && !gAllow() && ((SNAP.inv.apps > 0 && !state.apps.length) || (SNAP.inv.study > 0 && !state.study.length))) { gBlocked("your app / study list"); cloudPullInventory(true); return; }
+    if (SNAP.inv && !gAllow() && ((SNAP.inv.apps > 0 && !state.apps.length) || (SNAP.inv.study > 0 && !state.study.length))) { gBlocked("your app / study list"); invTs = ""; cloudPullInventory(true); return; }
     SNAP.inv = { apps: state.apps.length, study: state.study.length };
-    queue("inv", { table: "weekly_focus_inventory", onConflict: "user_id,board_id", row: { board_id: cloud.board, apps: state.apps, study: state.study, office: state.office || [], updated_at: invTs || nowISO() } });
     heldSet("inv", { apps: state.apps, study: state.study, office: state.office || [] }, CONF.inv);   // v105: survives a reload until confirmed
+    invSeq++;
+    queue("inv", { table: "weekly_focus_inventory", onConflict: "user_id,board_id", row: { board_id: cloud.board, apps: deep(state.apps), study: deep(state.study), office: deep(state.office || []), updated_at: invTs || nowISO() } });
+  }
+
+  /* v221: the board row, app list, Timeline and Inbox are whole documents. Uploading this device's copy as it is would undo
+     whatever another device saved since this one last read it. So: read the cloud row, merge the queued edit onto it, and
+     write only if the row is still the one that was read; if not, start again from the new row. */
+  var invSeq = 0, invFlight = null;
+  function invDoc(r) { var n = normalizeInventory(r.apps, r.study); return { apps: n.apps, study: n.study, office: Array.isArray(r.office) ? r.office : [] }; }
+  function invRebase(remote) {   // remote = null when the cloud has no app list yet
+    var op = outbox.inv, held = HELD.inv || {}, local = invDoc((op && op.row) || held.v || state), base = invDoc((remote && (held.base || CONF.inv)) || {});
+    var next = remote ? { apps: merge3Value(base.apps, local.apps, remote.apps), study: merge3Value(base.study, local.study, remote.study), office: merge3Value(base.office, local.office, remote.office) } : local;
+    var changed = !mergeSame(next, { apps: state.apps, study: state.study, office: state.office || [] });
+    CONF.inv = deep(remote || invDoc({})); HELD.inv = { v: deep(next), base: deep(CONF.inv) }; saveHeld();
+    if (op) Object.assign(op.row, deep(next));
+    if (changed) { setInventory(next.apps, next.study, false); state.office = next.office; rebuildIndex(); }
+    SNAP.inv = { apps: state.apps.length, study: state.study.length };
+    return changed;
+  }
+  function boardMerged(b) {   // the cloud's board with this device's queued keys merged on top
+    var op = outbox["entry:" + BOARD_ITEM], mine = (op && op.row && op.row.payload) || {}, base = CONF.meta || {}, m = Object.assign({}, b.meta);
+    var t = Array.isArray(b.targetOrder) ? b.targetOrder : null;
+    ((op && op.dk) || []).forEach(function (k) {
+      if (k === "__t") { if (Array.isArray(mine.targetOrder)) t = t ? mergeTargets(CONF.t, mine.targetOrder, t) : mine.targetOrder; return; }
+      var v = merge3Value(base[k], (mine.meta || {})[k], m[k]);
+      if (v === undefined) delete m[k]; else m[k] = v;
+    });
+    return { meta: m, t: t };
+  }
+  function boardRebase(b) {
+    noteBoardBuild(b.b);
+    if (STALE) throw new Error("This board was saved by a newer version; update to upload.");
+    b = { meta: mergeObj(b.meta) ? b.meta : {}, targetOrder: Array.isArray(b.targetOrder) ? b.targetOrder : [] };
+    if (mergeSame(boardSnapshot(b), boardSnapshot({ meta: CONF.meta || {}, targetOrder: CONF.t || [] }))) return false;
+    var op = outbox["entry:" + BOARD_ITEM], next = boardMerged(b), own = { cvault: meta.cvault, cchats: meta.cchats };
+    meta = deep(next.meta); delete meta.cvault; delete meta.cchats;   // Vault / Chats live in their own rows
+    Object.keys(own).forEach(function (k) { if (own[k] !== undefined) meta[k] = own[k]; });
+    targetOrder = deep(next.t); CONF.meta = deep(b.meta); CONF.t = deep(b.targetOrder); SNAP.meta = deep(meta); SNAP.t = deep(targetOrder);
+    op.row.payload = deep({ targetOrder: targetOrder, meta: boardMetaOut(), u: Date.now(), b: APP_BUILD }); op.boardOpId = crypto.randomUUID();
+    return true;
+  }
+  function listRebase(key, remote) {   // Timeline / Inbox
+    var hs = key === TL_ITEM ? "tl" : "ib", f = blobField(key), op = outbox["entry:" + key], base = (HELD[hs] && HELD[hs].base) || CONF[hs] || {}, mine = op.row.payload;
+    if (mergeSame(remote, base)) return false;
+    var next = Object.assign({}, remote, mine); next[f] = merge3(base[f], mine[f], remote[f]);
+    op.row.payload = next; entries[key] = deep(next); CONF[hs] = deep(remote); HELD[hs] = { v: deep(next), base: deep(remote) }; saveHeld();
+    if (hs === "tl") SNAP.tl = deep(next); else SNAP.ib = deep(next);
+    return true;
+  }
+  function checkedDoc(q) { return q === "inv" || q === "entry:" + BOARD_ITEM || q === "entry:" + TL_ITEM || q === "entry:" + IB_ITEM; }
+  async function docWrite(q) {   // → the operation that went up and the exact row that was stored
+    var ctx = rmScope(), isInv = q === "inv", key = isInv ? null : q.slice(6), isBoard = key === BOARD_ITEM;
+    rmAssertScope(ctx);
+    var table = isInv ? "weekly_focus_inventory" : "weekly_focus_entries", at = { user_id: ctx.owner, board_id: ctx.board }; if (!isInv) at.item_key = key;
+    for (var n = 0; n < 4; n++) {
+      var got = await rmQuery(ctx, ctx.client.from(table).select(isInv ? "apps,study,office,updated_at" : "payload,updated_at").match(at).maybeSingle());
+      rmAssertScope(ctx);
+      if (!got || got.error) throw (got && got.error) || new Error("The cloud copy could not be checked; kept unsent.");
+      var op = outbox[q], seen = got.data, changed = false;   // an edit made while reading replaced the queued one
+      if (!op || STALE) throw new Error("Upload superseded or update required; kept unsent.");
+      if (seen) {
+        if (isInv) { var remote = invDoc(seen); if (!mergeSame(remote, invDoc((HELD.inv && HELD.inv.base) || CONF.inv || {}))) changed = invRebase(remote); }
+        else changed = isBoard ? boardRebase(seen.payload || {}) : listRebase(key, seen.payload || {});
+      }
+      if (isBoard) {
+        if (!boardOpValid(op, false)) throw new Error("Board queue scope or format mismatch; kept unsent.");
+        if (!op.boardOpId) op.boardOpId = crypto.randomUUID();
+        if (!saveOutbox()) throw new Error(OB_ERR || "Board queue could not be stored; kept unsent.");
+      }
+      var sent = deep(op), row = Object.assign({}, sent.row, at, { updated_at: nowISO() }), write;
+      if (changed) syncRender();
+      if (seen) { write = ctx.client.from(table).update(row).match(at); write = seen.updated_at == null ? write.is("updated_at", null) : write.eq("updated_at", seen.updated_at); }
+      else write = ctx.client.from(table).upsert(row, { onConflict: op.onConflict, ignoreDuplicates: true });
+      var done = await rmQuery(ctx, write.select("updated_at"));
+      rmAssertScope(ctx);
+      if (!done || done.error) throw (done && done.error) || new Error("Upload could not be confirmed; kept unsent.");
+      if ((done.data || []).length === 1) { sent.row = row; return { op: op, sent: sent }; }
+    }
+    throw new Error("Another device kept saving at the same moment; will retry.");
   }
 
   async function flushOutbox() {
@@ -4913,15 +5014,13 @@
           boardRestoreConfirmed();
           if (outbox[keys[i]]!==op) continue; // recovered transition owns this slot
           if (!boardOpValid(op,false)) throw new Error("Board queue scope or format mismatch; kept unsent.");
-          if (!op.boardOpId) op.boardOpId=crypto.randomUUID();
-          if (!saveOutbox()) throw new Error(OB_ERR || "Board queue could not be stored; kept unsent.");
-          var submitted=deep(op), ctx=rmScope();
-          rmAssertScope(ctx);
-          flight={scope:scope}; boardWriteFlight=flight; taskFencePulls();
-          r=await rmQuery(ctx,ctx.client.from(op.table).upsert(Object.assign({user_id:uidv},submitted.row),{onConflict:submitted.onConflict}));
-          rmAssertScope(ctx);
-          if (r.error) throw r.error;
-          boardConfirmWrite(op,submitted); // durable before any dequeue
+          flight={scope:scope}; boardWriteFlight=flight; taskFencePulls();   // no board read may be applied between the check and the write
+          var board=await docWrite(keys[i]); op=board.op; r={error:null};
+          boardConfirmWrite(op,board.sent); // durable before any dequeue
+        } else if (checkedDoc(keys[i])) {
+          if (keys[i]==="inv") { flight={inv:true}; invFlight=flight; }
+          var doc=await docWrite(keys[i]); op=doc.op; r={error:null};
+          if (keys[i]==="inv") { invSeq++; if (invTs && outbox.inv===op) invTs=doc.sent.row.updated_at; }
         } else if (op.method === "delete") r = await pin(sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match)));
         else r = await pin(sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), {
           onConflict: op.onConflict, ignoreDuplicates: op.method === "week-insert"
@@ -4948,12 +5047,13 @@
         }
         if (outbox[keys[i]] === op) delete outbox[keys[i]];   // v104: a newer edit queued while this one was in flight stays queued
         if (op.table === "weekly_focus_groups" || op.table === "weekly_focus_group_apps") FG_MUTATION++; // invalidate reads begun before this acknowledgment
-        if (keys[i] === "inv") { CONF.inv = { apps: deep(op.row.apps), study: deep(op.row.study), office: deep(op.row.office || []) }; if (!outbox.inv) heldClear("inv"); }   // v105: confirmed → it is the cloud copy now
-        else if (keys[i] === "entry:" + TL_ITEM || keys[i] === "entry:" + IB_ITEM) { var hs2 = keys[i] === "entry:" + TL_ITEM ? "tl" : "ib"; CONF[hs2] = deep(op.row.payload); if (!outbox[keys[i]]) heldClear(hs2); }
+        if (keys[i] === "inv") { CONF.inv = { apps: deep(op.row.apps), study: deep(op.row.study), office: deep(op.row.office || []) }; if (!outbox.inv) heldClear("inv"); else if (HELD.inv) { HELD.inv.base = deep(CONF.inv); saveHeld(); } }   // v105: confirmed → it is the cloud copy now
+        else if (keys[i] === "entry:" + TL_ITEM || keys[i] === "entry:" + IB_ITEM) { var hs2 = keys[i] === "entry:" + TL_ITEM ? "tl" : "ib"; CONF[hs2] = deep(op.row.payload); if (!outbox[keys[i]]) heldClear(hs2); else if (HELD[hs2]) { HELD[hs2].base = deep(CONF[hs2]); saveHeld(); } }
         if (!saveOutbox()) throw new Error(OB_ERR || "Local queue update could not be stored.");
         OB_ERR = null;
       } catch (e) { if (scope !== boardScope || !active()) return; if (navigator.onLine) { OB_ERR = String((e && (e.message || e.code)) || "upload failed"); console.warn("[wf] upload failed (" + keys[i] + "): " + OB_ERR); } continue; }
       finally {
+        if (flight && invFlight===flight) invFlight=null;
         if (flight && boardWriteFlight===flight) {
           boardWriteFlight=null;
           if (scope===boardScope) taskFencePulls(); // even an uncertain response invalidates in-flight reads
@@ -5162,14 +5262,11 @@
       Object.keys(map).forEach(function (k) { if (recKey(k)) { recRows[k] = map[k]; delete map[k]; delete remoteSubsBy[k]; } });
       if (map[BOARD_ITEM] && map[BOARD_ITEM].meta) recLegacy = { cvault: map[BOARD_ITEM].meta.cvault, cchats: map[BOARD_ITEM].meta.cchats };
       if (map[BOARD_ITEM]) {   // v104 (R4): per top-level key — a key with an unsent local change keeps the local value, every other key takes the cloud's
-        var b = map[BOARD_ITEM], bRm = b.meta || {}, bPend = outbox["entry:" + BOARD_ITEM], bPm = (bPend && bPend.row && bPend.row.payload) || {}, bDk = {}, bNm = {};
-        ((bPend && bPend.dk) || []).forEach(function (k) { bDk[k] = 1; });
+        var b = map[BOARD_ITEM], bRm = b.meta || {}, bNext = boardMerged(b);   // v221: merged per item, against the copy the queued edit was made on
         SNAP.meta = deep(bRm); SNAP.t = deep(Array.isArray(b.targetOrder) ? b.targetOrder : []); delete map[BOARD_ITEM];
         CONF.meta = deep(bRm); CONF.t = deep(SNAP.t); noteBoardBuild(b.b);   // v105
-        Object.keys(bRm).forEach(function (k) { if (!bDk[k]) bNm[k] = bRm[k]; });
-        Object.keys(bDk).forEach(function (k) { if (k !== "__t" && bPm.meta && bPm.meta[k] !== undefined) bNm[k] = bPm.meta[k]; });
-        targetOrder = bDk.__t && Array.isArray(bPm.targetOrder) ? bPm.targetOrder : (Array.isArray(b.targetOrder) ? b.targetOrder : targetOrder);
-        meta = bNm; boardU = b.u || 0;
+        if (bNext.t) targetOrder = bNext.t;
+        meta = bNext.meta; boardU = b.u || 0;
       }
       delete meta.cvault; delete meta.cchats; recApply(recRows, recLocal, recLegacy);   // v103
       SNAP.meta = SNAP.meta || {}; SNAP.meta.cvault = deep(meta.cvault); SNAP.meta.cchats = deep(meta.cchats);
@@ -5179,8 +5276,8 @@
         bQ.row.updated_at=nowISO(); bQ.boardOpId=crypto.randomUUID(); saveOutbox();
       }
       CONF.meta = CONF.meta || {};
-      if (!boardPulled && HELD.dk && Object.keys(HELD.dk).length) {   // v105: a pre-pull edit lands on top of the pulled board — lists merge three-way, scalars keep the local value
-        Object.keys(HELD.dk).forEach(function (k) { var h = HELD.dk[k], l = h.v, c = k === "__t" ? targetOrder : meta[k], m = (Array.isArray(l) && Array.isArray(c)) ? merge3(h.base, l, c) : l; if (k === "__t") targetOrder = m; else meta[k] = m; });
+      if (!boardPulled && HELD.dk && Object.keys(HELD.dk).length) {   // v105: a pre-pull edit lands on top of the pulled board — merged three-way
+        Object.keys(HELD.dk).forEach(function (k) { var h = HELD.dk[k], l = h.v, c = k === "__t" ? targetOrder : meta[k], m = k === "__t" ? mergeTargets(h.base, l, c) : merge3Value(h.base, l, c); if (k === "__t") targetOrder = m; else meta[k] = m; });
         delete HELD.dk; saveHeld(); boardDirty = true;
       }
       var cmo = $("cloudModal"); if (cmo && cmo.classList.contains("open")) setTimeout(paintTrash, 0);   // v105: the Deleted list refreshes while the panel is open
@@ -5227,7 +5324,8 @@
   }
   async function cloudPullInventory(force) {
     if (!syncReady()) return false;
-    var scope = boardScope, board = cloud.board;
+    if (invFlight) return false;   // v221: an upload is checking and writing this row; the next pull reads the result
+    var scope = boardScope, board = cloud.board, seq = invSeq;
     var scoped=typeof REVISION_MOUNT_ENABLED!=="undefined"&&REVISION_MOUNT_ENABLED===true,permit=scoped?rmScope():null;
     try {
       var query=sb.from("weekly_focus_inventory").select("apps,study,office,updated_at").eq("board_id", board);
@@ -5235,22 +5333,22 @@
       var r = await query.limit(1);
       if (scope !== boardScope||scoped&&!rmCurrent(permit)) return false;
       if (r.error) throw r.error;
+      if (invFlight || (invPulled && seq !== invSeq)) return false;   // v221: the list changed here while this answer was on its way
       if (!(r.data || []).length && boardKnown("inv")) { emptyWarn("app list"); return false; }
       if ((r.data || []).length && (((r.data[0].apps || []).length) || ((r.data[0].study || []).length))) SEEN.inv = true;   // v106   // v106: never merge unsent edits against an untrusted empty list
       invPulled = true;
       var rows = r.data || [];
-      SNAP.inv = rows.length ? { apps: (rows[0].apps || []).length, study: (rows[0].study || []).length } : { apps: 0, study: 0 };   // v102
-      CONF.inv = rows.length ? { apps: deep(rows[0].apps || []), study: deep(rows[0].study || []), office: deep(rows[0].office || []) } : { apps: [], study: [], office: [] };   // v105
-      if (HELD.inv && !outbox.inv && !STALE) {   // v105: unsent app-list edits (pre-pull, or from before a reload) land on top of the cloud list, three-way
-        var hv = HELD.inv.v || {}, hb = HELD.inv.base || {};
-        setInventory(merge3(hb.apps, hv.apps, CONF.inv.apps), merge3(hb.study, hv.study, CONF.inv.study), false);
-        state.office = merge3(hb.office, hv.office, CONF.inv.office); rebuildIndex(); heldClear("inv");
-        invTs = nowISO(); cloudPushInv(); ENTER = true; syncRender(); refreshGroupLists(); saveCache(); return true;
+      if (HELD.inv || outbox.inv) {   // unsent app-list edits (pre-pull, still queued, or from before a reload) land on top of the cloud list, three-way
+        var moved = invRebase(rows.length ? invDoc(rows[0]) : null);
+        if (!outbox.inv && !STALE) { invTs = nowISO(); cloudPushInv(); }
+        if (moved) { ENTER = true; syncRender(); refreshGroupLists(); }
+        saveCache(); return true;
       }
+      CONF.inv = rows.length ? deep(invDoc(rows[0])) : { apps: [], study: [], office: [] };   // v105
+      SNAP.inv = { apps: CONF.inv.apps.length, study: CONF.inv.study.length };   // v102
       if (!rows.length) { saveCache(); return false; }
       var remoteTs = rows[0].updated_at || "";
-      var hasInvPending = !!outbox["inv"];
-      if (force || (!hasInvPending && (!invTs || remoteTs > invTs))) {
+      if (force || !invTs || (remoteTs && Date.parse(remoteTs) !== Date.parse(invTs))) {   // v221: any other stamp is another save — device clocks are not compared
         setInventory(rows[0].apps, rows[0].study, false);
         state.office = Array.isArray(rows[0].office) ? rows[0].office : []; rebuildIndex();
         invTs = remoteTs || nowISO();
@@ -7016,7 +7114,7 @@
      survives in memory and cloudPullEntries would seed it into the next account's empty board. */
   function resetBoardState() {
     if(typeof REVISION_MOUNT_ENABLED !== "undefined" && REVISION_MOUNT_ENABLED===true){retireRevisionMount();suspendLegacyRoute();legacyView=false;paintScopeHold(false);}
-    boardScope++;closeReminderEditor();if(typeof tpClose==='function')tpClose();resetReminderStatuses();flushing = false; boardWriteFlight=null;
+    boardScope++;closeReminderEditor();if(typeof tpClose==='function')tpClose();resetReminderStatuses();flushing = false; boardWriteFlight=null; invFlight = null;
     fgReset(); if (typeof akReset === "function") akReset(); synced0 = false; offlineOpened = false;
     weekSelection = null; weekDraftSelections.clear(); weekOwnedDrafts.clear(); weekRecent.clear(); weekSaving = false; weekLegacyBlocked = false; if (typeof weekResetSync === "function") weekResetSync();
     state = { apps: [], study: [], office: [] }; itemIndex = {}; rebuildIndex();

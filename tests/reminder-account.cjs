@@ -98,7 +98,7 @@ async function fixture({compact=false}={}){
   const fixtureCode=String.raw`(function(){
     "use strict";
     var d=window.fixtureNative,cloud={...d.cloud},sb=null,session=null,authSub=null,boardScope=0,FA_T=0;
-    var flushing=false,boardWriteFlight=null,synced0=false,offlineOpened=false,localLoaded=false,ENTER=false;
+    var flushing=false,boardWriteFlight=null,invFlight=null,synced0=false,offlineOpened=false,localLoaded=false,ENTER=false;
     var weekSelection=null,weekDraftSelections=new Map(),weekOwnedDrafts=new Map(),weekRecent=new Map(),weekSaving=false,weekLegacyBlocked=false;
     var state={apps:[],study:[],office:[]},itemIndex={},treeOpen=new Map(),TASK_LOCKS={},entries={},targetOrder=[],meta={},detailOpen={},outbox={};
     var invTs="",invPulled=false,firstPull=true,boardU=0,lastCloudSig="",boardPulled=false,boardDirty=false,REC_SIG={},recMigrating=false,TRASH={},HELD={},CONF={},STALE=false,SEEN={};

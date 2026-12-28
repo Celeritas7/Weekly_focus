@@ -249,7 +249,7 @@ function localContext(db,storage=new Map()){
   Object.assign(c,{flushing:false,boardPulled:true,invPulled:true,BOARD_ITEM:"__board",TL_ITEM:"__tl",IB_ITEM:"__ib",
     OB_ERR:null,recMigrating:false,syncReady:()=>true,updateCloudStatus(){},deep:copy});
   vm.runInContext(source.slice(source.indexOf("  var OB_ERR ="),source.indexOf("  var HELD =")),c);
-  vm.runInContext(source.slice(source.indexOf("  async function flushOutbox()"),source.indexOf("  function boardSig()")),c);
+  vm.runInContext(source.slice(source.indexOf("  var invSeq = 0"),source.indexOf("  function boardSig()")),c);
   c.enqueue=(payload,base=c.entries[key],auto=false)=>{
     const op={table:"weekly_focus_entries",onConflict:"user_id,board_id,item_key",row:{board_id:board,item_key:key,payload:copy(payload),updated_at:NOW}};
     c.taskQueueIntent(op,key,base,auto);
