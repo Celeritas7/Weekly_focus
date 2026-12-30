@@ -51,7 +51,7 @@ function device(db,{storage=new Map(),skew=0}={}){
     session:{user:{id:"A"},access_token:"t"},cloud:{board:"b"},boardScope:0,sb:db,
     signedIn:()=>true,syncReady:()=>online,cloudConfigured:()=>true,STALE:false,previewSync:null,lifecyclePreview:()=>false,
     entries:{},outbox:{},meta:{},targetOrder:[],state:{apps:[],study:[],office:[]},TASK_LOCKS:{},entryReadStarted:0,entryReadApplied:0,
-    kindOf:id=>id.startsWith("study:")?"study":id.startsWith("office:")?"office":"app",
+    AK_KEY:"app:cost-requests",kindOf:id=>id.startsWith("study:")?"study":id.startsWith("office:")?"office":"app",
     BOARD_ITEM:"__board",TL_ITEM:"__timeline",IB_ITEM:"__inbox",WEEK_PREFIX:"__week:",APP_BUILD:"v221",BUILD_N:221,
     invTs:"",invPulled:false,boardU:0,firstPull:false,lastCloudSig:"",flushing:false,ENTER:false,FG_MUTATION:0,
     toast:m=>toasts.push(m),updateCloudStatus:noop,save:noop,nowISO:()=>new Clock().toISOString(),uid:()=>webcrypto.randomUUID(),
@@ -185,4 +185,81 @@ test("the Five never grows past five when both devices fill the last slot",async
   phone.c.targetOrder.push("app:a","app:b","app:c");phone.c.cloudPushBoard();await phone.settle();
   laptop.c.targetOrder.push("app:x","app:y");laptop.c.cloudPushBoard();await laptop.settle();
   const t=db.board().targetOrder;assert.equal(t.length,5);for(const k of ["app:one","app:two","app:x","app:y"])assert(t.includes(k),k);
+});
+
+/* v222: Vault and Chats, one row per record. */
+const own={user_id:"A",board_id:"b"},rec=(db,k)=>db.get(E,{...own,item_key:k}).payload;
+async function recPair(opts){
+  const db=seeded();
+  db.put(E,{...own,item_key:"__v:bank",updated_at:at,payload:{r:{id:"bank",cat:"bank",fold:null,u:1,f:{t:"Fixture bank",branch:"",holder:"H"}},u:1}});
+  db.put(E,{...own,item_key:"__c:chat",updated_at:at,payload:{r:{id:"chat",t:"Topic",url:"https://example.test/1",u:1},u:1}});
+  const phone=device(db),laptop=device(db,opts);await phone.open();await laptop.open();
+  for(const d of [phone,laptop]){d.v=(id="bank")=>d.c.meta.cvault.find(x=>x.id===id);d.ch=(id="chat")=>d.c.meta.cchats.find(x=>x.id===id);d.save=()=>d.c.cloudPushBoard();}
+  return {db,phone,laptop};
+}
+test("two devices editing different fields of one Vault record keep both changes",async()=>{
+  const {db,phone,laptop}=await recPair();
+  phone.v().f.branch="Main";phone.save();await phone.settle();
+  laptop.v().f.holder="New holder";laptop.save();await laptop.sync();
+  const f=rec(db,"__v:bank").r.f;assert.equal(f.branch,"Main");assert.equal(f.holder,"New holder");
+  assert.equal(laptop.v().f.branch,"Main");assert.deepEqual(laptop.pending(),[]);
+});
+test("a chat renamed on one device and starred on the other keeps both; the same field takes the latest save",async()=>{
+  const {db,phone,laptop}=await recPair();
+  phone.ch().t="Renamed";phone.ch().url="https://example.test/phone";phone.save();await phone.settle();
+  laptop.ch().star=true;laptop.ch().url="https://example.test/laptop";laptop.save();await laptop.settle();
+  const r=rec(db,"__c:chat").r;assert.equal(r.t,"Renamed");assert.equal(r.star,true);assert.equal(r.url,"https://example.test/laptop");
+});
+test("a record edited offline, twice and across a reload, merges with the other device's edit",async()=>{
+  const {db,phone,laptop}=await recPair();laptop.c.saveCacheNow();laptop.online(false);
+  laptop.v().f.holder="First";laptop.save();laptop.v().f.holder="Second";laptop.save();
+  phone.v().f.branch="Main";phone.save();await phone.settle();
+  const d=device(db,{storage:laptop.storage});await d.open();await d.sync();
+  const f=rec(db,"__v:bank").r.f;assert.equal(f.branch,"Main");assert.equal(f.holder,"Second");assert.deepEqual(d.pending(),[]);
+});
+test("a record save landing between the check and the upload is merged",async()=>{
+  const {db,laptop}=await recPair();
+  db.beforeWrite(()=>{const r=db.get(E,{...own,item_key:"__v:bank"});r.payload.r.f.branch="Raced";r.updated_at="2026-12-29T00:00:00+00:00";db.put(E,r);});
+  laptop.v().f.holder="Mine";laptop.save();await laptop.settle();
+  const f=rec(db,"__v:bank").r.f;assert.equal(f.branch,"Raced");assert.equal(f.holder,"Mine");
+});
+test("deleting a record that was edited elsewhere stays deleted, and Restore has the newest text",async()=>{
+  const {db,phone,laptop}=await recPair();
+  phone.v().f.branch="Main";phone.save();await phone.settle();
+  laptop.c.meta.cvault=[];laptop.save();await laptop.settle();
+  const p=rec(db,"__v:bank");assert(p.del);assert.equal(p.r.f.branch,"Main");assert.equal(laptop.c.TRASH["__v:bank"].r.f.branch,"Main");
+  await phone.pull();assert.equal(phone.v(),undefined);
+});
+test("editing a record that was deleted elsewhere brings it back with the edit",async()=>{
+  const {db,phone,laptop}=await recPair();
+  phone.c.meta.cchats=[];phone.save();await phone.settle();
+  laptop.ch().t="Still needed";laptop.save();await laptop.settle();
+  const p=rec(db,"__c:chat");assert(!p.del);assert.equal(p.r.t,"Still needed");
+});
+test("an edit that was open while the board refreshed is saved, not lost",async()=>{
+  const {db,laptop}=await recPair(),open=laptop.ch();
+  await laptop.pull();open.t="Typed during a refresh";laptop.save();await laptop.settle();
+  assert.equal(rec(db,"__c:chat").r.t,"Typed during a refresh");
+});
+test("new records from two devices are both kept, and an add followed by a delete stays deleted",async()=>{
+  const {db,phone,laptop}=await recPair();
+  phone.c.meta.cchats.push({id:"p",t:"P",u:1});phone.save();laptop.c.meta.cchats.push({id:"l",t:"L",u:1});laptop.save();
+  laptop.c.meta.cchats=laptop.c.meta.cchats.filter(x=>x.id!=="l");laptop.save();
+  await phone.sync();await laptop.sync();await phone.sync();
+  assert.deepEqual(ids(copy(phone.c.meta.cchats)),["chat","p"]);assert.deepEqual(ids(copy(laptop.c.meta.cchats)),["chat","p"]);assert(rec(db,"__c:l").del);
+});
+test("no copy of a Vault record stays on the device once it is uploaded",async()=>{
+  const {laptop}=await recPair();laptop.v().f.holder="private-fixture";laptop.save();await laptop.sync();laptop.c.saveCacheNow();
+  for(const [k,v] of laptop.storage)assert(!v.includes("private-fixture"),k);
+});
+test("the Vault form saves only what was changed in it",()=>{
+  const c={deep:copy,TaskData};vm.createContext(c);
+  vm.runInContext(part("  function mergeSame(","  function mergeKey(")+part("  function mergeKey(","  function mergeTargets(")+part("  function vmMerge(","  function closeVaultModal("),c);
+  const norm=(k,v)=>String(v).trim(),opened={f:{t:"Bank",holder:"H ",x:[{l:"A",v:"1"}]},fold:null};
+  const now={f:{t:"Bank",holder:"H ",branch:"Main",x:[{l:"A",v:"1"},{l:"B",v:"2"}]},fold:"Money"};   // the other device added a branch, a field and a folder
+  const form={t:"Bank 2",holder:"H",branch:"",x:[{l:"A",v:"1",s:0}]};
+  const r=copy(c.vmMerge(["t","holder","branch"],norm,opened,{f:form,fold:null},now));
+  assert.deepEqual(r,{f:{t:"Bank 2",holder:"H",branch:"Main",x:[{l:"A",v:"1",s:0},{l:"B",v:"2",s:0}]},fold:"Money"});
+  const cleared=copy(c.vmMerge(["t","holder","branch"],norm,now,{f:{t:"Bank",holder:"H",branch:""},fold:"Money"},now));
+  assert.equal(cleared.f.branch,"");assert.equal(cleared.f.x,undefined);
 });
