@@ -19,7 +19,7 @@ function context(storage=new Map()) {
   vm.createContext(c);
   vm.runInContext(part('  var WEEK_PREFIX = "__week_review:";','  function historyCount(items)'),c);
   vm.runInContext(part('  var RM_JOURNAL =','  function pendingCount('),c);
-  vm.runInContext(part('  var invSeq = 0','  function boardSig()'),c);
+  vm.runInContext(part('  function recKey(k)','  function boardMetaOut()')+part('  var invSeq = 0','  function boardSig()'),c);
   return c;
 }
 const review = (week,notes="",savedAt="2026-11-23T00:00:00Z") =>

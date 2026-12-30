@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v221", BUILD_N = 221;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v222", BUILD_N = 222;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -4767,6 +4767,7 @@
     }
     var op = { table: "weekly_focus_entries", onConflict: "user_id,board_id,item_key", row: { board_id: cloud.board, item_key: key, payload: payload, updated_at: nowISO() } };
     if (rmItemKey(key)) taskQueueIntent(op,key,previous,automatic);
+    if (recKey(key)) { var waiting = outbox["entry:" + key]; op.recBase = waiting ? waiting.recBase : (previous || null); }   // v222: the cloud's copy this edit was made on; kept only while the edit is unsent
     queue("entry:" + key, op);
   }
   function cloudDeleteEntry(key, previous) {
@@ -4820,6 +4821,25 @@
     if (recMigrating) return meta;   // old copies stay on the board until every record row is confirmed in the cloud
     var m = Object.assign({}, meta); delete m.cvault; delete m.cchats; return m;
   }
+  function recLast(k) { try { return JSON.parse(REC_SIG[k]); } catch (e) { return null; } }   // null = new, or a tombstone
+  /* v222: a refresh updates a record in place. An open rename, link or folder box holds on to the record object; swapping
+     the object made what was typed go to a copy nobody reads. */
+  function recAdopt(cur, next) {
+    next = deep(next); if (!cur || cur === next) return next;
+    Object.keys(cur).forEach(function (k) { if (!(k in next)) delete cur[k]; });
+    return Object.assign(cur, next);
+  }
+  function recRebase(key, remote) {   // the queued edit or delete of one record, merged onto the cloud's copy of it
+    var op = outbox["entry:" + key], mine = op.row.payload, K = key.indexOf("__v:") === 0 ? RECK[0] : RECK[1];
+    if (!mergeObj(remote.r) || mergeSame(remote.r, op.recBase)) return false;
+    var next = mine.del || !mergeObj(mine.r) ? remote.r : merge3Value(op.recBase, mine.r, remote.r);   // a delete stands; Restore then has the newest text
+    op.recBase = deep(remote.r);
+    if (mergeSame(next, mine.r)) return false;
+    op.row.payload = Object.assign({}, mine, { r: deep(next) });
+    if (mine.del) TRASH[key] = { r: deep(next), del: mine.del, n: K.n };
+    else (meta[K.f] || []).forEach(function (x) { if (x && K.p + x.id === key) { recAdopt(x, next); REC_SIG[key] = JSON.stringify(x); } });
+    return true;
+  }
   function recSync() {   // v104: also runs before the first pull — a record row is per key, so it can't overwrite anything else
     var now = Date.now(), kept = [];
     RECK.forEach(function (K) {
@@ -4829,15 +4849,15 @@
         if (!x || typeof x !== "object") return;
         if (x.id == null || x.id === "") x.id = uid();
         var k = K.p + x.id, s = JSON.stringify(x); seen[k] = 1;
-        if (REC_SIG[k] !== s) { REC_SIG[k] = s; cloudPushEntry(k, { r: deep(x), u: now }); }
+        if (REC_SIG[k] !== s) { var was = recLast(k); REC_SIG[k] = s; cloudPushEntry(k, { r: deep(x), u: now }, was); }
       });
       Object.keys(REC_SIG).forEach(function (k) { if (k.indexOf(K.p) === 0 && !seen[k] && REC_SIG[k] !== "del") gone.push(k); });
       if (gone.length > 1 && !gAllow()) {   // every delete in the app removes exactly one record — losing several in one save is a fault, so put them back
         gone.forEach(function (k) { try { arr.push(JSON.parse(REC_SIG[k])); } catch (e) {} });
         kept.push(gone.length + " " + K.n + " records");
       } else gone.forEach(function (k) {   // v104 (R3): soft delete — the row keeps the record next to del, so it can be restored
-        var last = null; try { last = JSON.parse(REC_SIG[k]); } catch (e) {}
-        REC_SIG[k] = "del"; cloudPushEntry(k, { r: last, del: now, u: now }); if (last) TRASH[k] = { r: last, del: now, n: K.n };
+        var last = recLast(k);
+        REC_SIG[k] = "del"; cloudPushEntry(k, { r: last, del: now, u: now }, last); if (last) TRASH[k] = { r: last, del: now, n: K.n };
       });
       meta[K.o] = arr.map(function (x) { return x && x.id; }).filter(function (v) { return v != null; });
     });
@@ -4851,7 +4871,8 @@
   function recApply(rows, local, legacy) {
     var now = Date.now(), migrate = false; TRASH = {};
     RECK.forEach(function (K) {
-      var byId = {}, loc = Array.isArray(local[K.f]) ? local[K.f] : [];
+      var byId = {}, loc = Array.isArray(local[K.f]) ? local[K.f] : [], held = {};
+      loc.forEach(function (x) { if (x && x.id != null) held[x.id] = x; });
       function fresh(x) { return x && x.id != null && !((K.p + x.id) in REC_SIG) && !((K.p + x.id) in rows); }
       (Array.isArray(legacy[K.f]) ? legacy[K.f] : []).forEach(function (x) { if (fresh(x)) { byId[x.id] = x; migrate = true; } });
       loc.forEach(function (x) { if (fresh(x)) byId[x.id] = x; });   // made on this device, not in the cloud yet
@@ -4867,7 +4888,7 @@
           return;
         }
         if (!p.r || typeof p.r !== "object") return;
-        byId[id] = p.r; REC_SIG[k] = JSON.stringify(p.r);
+        byId[id] = recAdopt(held[id], p.r); REC_SIG[k] = JSON.stringify(byId[id]);
       });
       var ord = Array.isArray(meta[K.o]) ? meta[K.o] : loc.map(function (x) { return x && x.id; }), pos = {};
       ord.forEach(function (id, i) { if (id != null) pos[String(id)] = i; });
@@ -4933,7 +4954,7 @@
     if (hs === "tl") SNAP.tl = deep(next); else SNAP.ib = deep(next);
     return true;
   }
-  function checkedDoc(q) { return q === "inv" || q === "entry:" + BOARD_ITEM || q === "entry:" + TL_ITEM || q === "entry:" + IB_ITEM; }
+  function checkedDoc(q) { return q === "inv" || q === "entry:" + BOARD_ITEM || q === "entry:" + TL_ITEM || q === "entry:" + IB_ITEM || (q.indexOf("entry:") === 0 && recKey(q.slice(6))); }
   async function docWrite(q) {   // → the operation that went up and the exact row that was stored
     var ctx = rmScope(), isInv = q === "inv", key = isInv ? null : q.slice(6), isBoard = key === BOARD_ITEM;
     rmAssertScope(ctx);
@@ -4946,7 +4967,7 @@
       if (!op || STALE) throw new Error("Upload superseded or update required; kept unsent.");
       if (seen) {
         if (isInv) { var remote = invDoc(seen); if (!mergeSame(remote, invDoc((HELD.inv && HELD.inv.base) || CONF.inv || {}))) changed = invRebase(remote); }
-        else changed = isBoard ? boardRebase(seen.payload || {}) : listRebase(key, seen.payload || {});
+        else changed = isBoard ? boardRebase(seen.payload || {}) : recKey(key) ? recRebase(key, seen.payload || {}) : listRebase(key, seen.payload || {});
       }
       if (isBoard) {
         if (!boardOpValid(op, false)) throw new Error("Board queue scope or format mismatch; kept unsent.");
@@ -4954,7 +4975,7 @@
         if (!saveOutbox()) throw new Error(OB_ERR || "Board queue could not be stored; kept unsent.");
       }
       var sent = deep(op), row = Object.assign({}, sent.row, at, { updated_at: nowISO() }), write;
-      if (changed) syncRender();
+      if (changed) { syncRender(); if (!isBoard && !isInv) { saveOutbox(); try { renderChats(); } catch (e) {} } }
       if (seen) { write = ctx.client.from(table).update(row).match(at); write = seen.updated_at == null ? write.is("updated_at", null) : write.eq("updated_at", seen.updated_at); }
       else write = ctx.client.from(table).upsert(row, { onConflict: op.onConflict, ignoreDuplicates: true });
       var done = await rmQuery(ctx, write.select("updated_at"));
@@ -5020,6 +5041,10 @@
         } else if (checkedDoc(keys[i])) {
           if (keys[i]==="inv") { flight={inv:true}; invFlight=flight; }
           var doc=await docWrite(keys[i]); op=doc.op; r={error:null};
+          if (op.recBase!==undefined) {
+            taskFencePulls();   // a read that began before this save must not put the older record back
+            if (outbox[keys[i]] && outbox[keys[i]]!==op) outbox[keys[i]].recBase=deep(doc.sent.row.payload.r);
+          }
           if (keys[i]==="inv") { invSeq++; if (invTs && outbox.inv===op) invTs=doc.sent.row.updated_at; }
         } else if (op.method === "delete") r = await pin(sb.from(op.table).delete().match(Object.assign({ user_id: uidv }, op.match)));
         else r = await pin(sb.from(op.table).upsert(Object.assign({ user_id: uidv }, op.row), {
@@ -8936,7 +8961,7 @@
       '<button class="v-ico" data-vact="edit" title="Edit this item">Edit</button><button class="sub-del" data-vact="vdel" title="Delete">\u00d7</button></div>';
     return '<li class="vault-item" data-vid="' + esc(it.id) + '" style="border-color:oklch(0.9 0.04 ' + c.hue + ')">' + head + vGapsHtml(c, it) + (body ? '<div class="v-fields">' + body + '</div>' : "") + '</li>';
   }
-  var VM_OLD = null, VM_CAT = null, VM_ID = null, VM_CTRY = null, VM_FOLD = "", VM_RET = "", VM_SHAPE = "", VM_X = [];
+  var VM_OLD = null, VM_CAT = null, VM_ID = null, VM_CTRY = null, VM_FOLD = "", VM_RET = "", VM_SHAPE = "", VM_X = [], VM_WAS = null;
   function vmRef() { var c = vcat(VM_CAT), o = { ctry: VM_CTRY }; if (c && c.shape) o[c.shape] = VM_SHAPE; return { f: o }; }
   function vmXHtml() {
     return '<div class="vm-xhead"><span>Extra fields</span><button type="button" class="tbtn" id="vmXAdd">+ Add field</button></div>' +
@@ -8953,7 +8978,7 @@
   function openVaultModal(catK, it, fold) {
     var c = vcat(catK), m = $("vaultModal"); if (!c || !m) return;
     var reopen = VM_CAT === catK && m.classList.contains("open");
-    if (!reopen) VM_RET = CHAT_VIEW;
+    if (!reopen) { VM_RET = CHAT_VIEW; VM_WAS = it && it.id ? deep(it) : null; }
     VM_CAT = catK; VM_ID = it ? it.id : null;
     VM_FOLD = fold != null ? String(fold) : (reopen ? VM_FOLD : vfoldOf(it));
     $("vmTitle").textContent = ((it && it.id) ? "Edit " : "Add ") + c.one;
@@ -8986,6 +9011,21 @@
     $("vmDelete").style.display = it ? "" : "none";
     m.classList.add("open");
     setTimeout(function () { var fi = $("vmF_t"); if (fi) fi.focus(); }, 50);
+  }
+  /* v222: the form shows a record as it was when opened. Saving takes only what was changed in the form; everything else
+     comes from the record as it is now, which another device may have updated meanwhile. */
+  function vmMerge(keys, norm, opened, form, now) {
+    if (!opened) return form;
+    function shown(rec) {   // the record as the form would hand it back if nothing were typed
+      var f = deep((rec && rec.f) || {});
+      keys.forEach(function (k) { f[k] = norm(k, f[k] == null ? "" : f[k]); });
+      var x = (Array.isArray(f.x) ? f.x : []).map(function (r) { return { l: String(r.l || "").trim() || "Field", v: String(r.v || "").trim(), s: r.s ? 1 : 0 }; });
+      if (x.length) f.x = x; else delete f.x;
+      return { f: f, fold: (rec && rec.fold) || null };
+    }
+    var next = merge3Value(shown(opened), form, shown(now || opened));
+    if (next.f && Array.isArray(next.f.x) && !next.f.x.length) delete next.f.x;
+    return next;
   }
   function closeVaultModal() { var m = $("vaultModal"); if (m) m.classList.remove("open"); VM_CAT = VM_ID = null; }
   function vCopyText(c, it, secretsOnly) {
@@ -9209,7 +9249,7 @@
       if (e.target.closest("#vmSave")) {
         var c = vcat(VM_CAT); if (!c) { closeVaultModal(); return; }
         var prevIt = null; if (VM_ID) vaultArr().forEach(function (x) { if (x.id === VM_ID) prevIt = x; });
-        var f = prevIt && prevIt.f ? JSON.parse(JSON.stringify(prevIt.f)) : {}, any = false;
+        var f = deep(((prevIt || VM_WAS || {}).f) || {}), any = false;
         vfs(c, vmRef()).forEach(function (fd) { var el2 = $("vmF_" + fd.k); var v = el2 ? (fd.tp === "big" ? el2.value.replace(/\s+$/, "") : el2.value.trim()) : ""; if (c.k === "addr") v = vNorm(fd, v).trim(); if (v.trim()) any = true; f[fd.k] = v; });
         if (c.ctry) { if (VM_CTRY) f.ctry = VM_CTRY; else if (!c.legacy) f.ctry = "IN"; }
         if (c.legacy && VM_CTRY && VM_OLD && (VM_OLD.a1 || VM_OLD.city)) { f.old = VM_OLD; delete f.a1; }
@@ -9220,6 +9260,11 @@
         if (!any) { closeVaultModal(); return; }
         var fold2 = VM_FOLD || null;
         var revived = false;   // v104
+        if (VM_ID && VM_WAS && VM_WAS.id === VM_ID) {
+          var byKey = {}; vfs(c, vmRef()).forEach(function (fd) { byKey[fd.k] = fd; });
+          var mg = vmMerge(Object.keys(byKey), function (k, v) { v = String(v); v = byKey[k].tp === "big" ? v.replace(/\s+$/, "") : v.trim(); return c.k === "addr" ? vNorm(byKey[k], v).trim() : v; }, VM_WAS, { f: f, fold: fold2 }, prevIt);
+          f = mg.f; fold2 = mg.fold || null;
+        }
         if (VM_ID && prevIt) { prevIt.f = f; prevIt.fold = fold2; prevIt.u = Date.now(); }
         else if (VM_ID) { vaultArr().push({ id: VM_ID, cat: VM_CAT, f: f, fold: fold2, u: Date.now() }); revived = true; }
         else {
