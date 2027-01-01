@@ -78,6 +78,7 @@ function fixture(storage=new Map()){
   vm.createContext(c);
   vm.runInContext(source.match(/^  function akStorageKey\(.*$/m)[0],c);
   vm.runInContext(source.slice(source.indexOf("  var RM_SKIP ="),source.indexOf("  /* C6:")),c);
+  vm.runInContext(source.slice(source.indexOf("  var boardRows="),source.indexOf("  async function cloudPullInventory(")),c);
   vm.runInContext(source.slice(source.indexOf("  var RM_JOURNAL ="),source.indexOf("  function pendingCount(")),c);
   vm.runInContext(source.slice(source.indexOf("  var OB_ERR ="),source.indexOf("  var HELD =")),c);
   vm.runInContext(hubSource,c);
@@ -506,7 +507,7 @@ test("v223 boards over one page are read whole; partial or inconsistent pages ne
   f.c.entries["study:last"]={};f.c.entries["app:aaa"]={};
   await f.c.rmSync();assert.equal(f.reads.filter(q=>q.range).length,2);assert.equal(f.calls.length,3);
   for(const page of [r=>({...r,data:[]}),r=>({...r,count:null}),(r,q)=>q.range[0]?{...r,count:r.count-1}:r,r=>({...r,data:[r.data[0],r.data[0]]}),()=>({data:null,error:{message:"down"}})]){
-    f.calls.length=0;f.c.rmPlan=null;f.page=page;await f.c.rmSync();assert.equal(f.calls.length,0);assert.equal(f.c.rmPlan,null);
+    f.calls.length=0;f.c.boardRows=null;f.page=page;await f.c.rmSync();assert.equal(f.calls.length,0);assert.equal(f.c.boardRows,null);
   }
   f.page=null;await f.c.rmSync();assert.equal(f.calls.length,0);
 });

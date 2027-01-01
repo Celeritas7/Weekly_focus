@@ -138,9 +138,14 @@
     busy = true;
     try {
       // 1. WF rows for the board (signed out + RLS on → error/empty → skip quietly).
-      var wf = await s.from('weekly_focus_entries').select('user_id,item_key,payload,updated_at').eq('board_id', board);
-      if (wf.error) throw wf.error;
-      var rows = wf.data || [];
+      //    v224: the app's kept copy, downloaded again only when the board changed. A reflection below still
+      //    matches the exact timestamp and payload, so a copy that just went stale writes nothing.
+      var rows = typeof window.__wfBoardRows === 'function' ? await window.__wfBoardRows(board) : null;
+      if (!rows) {
+        var wf = await s.from('weekly_focus_entries').select('user_id,item_key,payload,updated_at').eq('board_id', board);
+        if (wf.error) throw wf.error;
+        rows = wf.data || [];
+      }
       var byKey = {}, boardPayload = null;
       rows.forEach(function (r) {
         if (r.item_key === BOARD_ROW) boardPayload = r.payload || {};
@@ -307,12 +312,15 @@
   }
 
   // ------------------------------ boot ------------------------------
+  // v224 (egress): a hidden tab makes no automatic passes; showing it runs one. WF_CC_SYNC.now() always runs.
+  function visibleSync() { if (document.visibilityState !== 'hidden') return sync(); }
   function start() {
     // Seeded writer acceptance is explicitly driven by the fixture.
     if (window.__WF_SEED && window.__WF_SEED.previewSync) return;
     if (timer) return;
-    timer = setInterval(sync, SYNC_INTERVAL);
-    setTimeout(sync, 4000);                        // first pass once the app settles
+    timer = setInterval(visibleSync, SYNC_INTERVAL);
+    setTimeout(visibleSync, 4000);                 // first pass once the app settles
+    document.addEventListener('visibilitychange', visibleSync);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();

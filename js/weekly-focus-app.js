@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v223", BUILD_N = 223;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v224", BUILD_N = 224;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -5204,9 +5204,13 @@
     // Accumulate only temporary rows until the exact total is verified.
     var readIssue="Board refresh incomplete; previous local data kept.";
     try {
-      while (current()) {
+      // v224 (egress): an unchanged board is not downloaded again. The kept rows go through the same merge below.
+      var kept=await boardRowsKept(ctx);
+      if (!current()) return false;
+      if (kept) kept.forEach(function (row) { rows.push(deep(row)); });
+      while (!kept && current()) {
         var page=await rmQuery(ctx,ctx.client.from("weekly_focus_entries")
-          .select("user_id,board_id,item_key,payload",{count:"exact"})
+          .select(BOARD_COLS,{count:"exact"})
           .eq("user_id",ctx.owner).eq("board_id",ctx.board)
           .order("item_key",{ascending:true}).range(rows.length,rows.length+PAGE-1));
         if (!current()) return false;
@@ -5229,6 +5233,7 @@
         if (!page.data.length) throw new Error("Incomplete board page");
       }
       if (!current()) return false;
+      if (!kept) boardRowsKeep(ctx,new Map(rows.map(function (row) { return [row.item_key,deep(row)]; }))); // a copy: the merge below edits its rows
     } catch(e) {
       if (current()) {
         OB_ERR=readIssue;
@@ -5347,6 +5352,51 @@
       updateCloudStatus(); return true;
     } catch (e) { updateCloudStatus(); return false; }
   }
+  /* v224 (egress): one copy of the board's cloud rows, shared by the 15 s sync, Roadmap planning and the Command
+     Centre bridge. A light list of item_key + updated_at decides whether it still matches; payloads are downloaded
+     again only when it does not (or after an hour, for a row changed without a new updated_at). Every key is
+     compared, not just the newest time: devices stamp updated_at themselves, and a deleted row must show too.
+     Kept rows are never edited: callers that change rows take a copy. */
+  var boardRows=null, BOARD_ROWS_MAX=3600000, BOARD_COLS="user_id,board_id,item_key,payload,updated_at";
+  async function boardRowsRead(ctx,columns) {
+    var rows=new Map(), total=null, PAGE=500;
+    while (true) {
+      var page=await rmQuery(ctx,ctx.client.from("weekly_focus_entries").select(columns,{count:"exact"})
+        .eq("user_id",ctx.owner).eq("board_id",ctx.board)
+        .order("item_key",{ascending:true}).range(rows.size,rows.size+PAGE-1));
+      rmAssertScope(ctx);
+      if (!page || page.error) throw (page && page.error) || new Error("Missing board page");
+      if (!Array.isArray(page.data) || !Number.isSafeInteger(page.count) || page.count<0) throw new Error("Unverified board row count");
+      if (total===null) total=page.count;
+      if (page.count!==total || rows.size+page.data.length>total) throw new Error("Board result changed during pagination");
+      page.data.forEach(function (row) {
+        if (!taskObject(row) || typeof row.item_key!=="string" || !row.item_key || rows.has(row.item_key)) throw new Error("Invalid board row");
+        rows.set(row.item_key,row);
+      });
+      if (rows.size===total) return rows;
+      if (!page.data.length) throw new Error("Incomplete board page"); // a short read is never proof of deletion
+    }
+  }
+  function boardRowsSig(rows) {   // null when a row has no time: such a read is used once and never kept
+    var sig=[], ok=true; rows.forEach(function (row,key) { if (typeof row.updated_at!=="string" || !row.updated_at) ok=false; sig.push([key,row.updated_at]); });
+    return ok ? JSON.stringify(sig) : null;
+  }
+  function boardRowsKeep(ctx,rows) {
+    var sig=boardRowsSig(rows); boardRows=sig===null ? null : {ctx:ctx,at:Date.now(),sig:sig,rows:rows}; return rows;
+  }
+  async function boardRowsKept(ctx) {   // the kept rows if the cloud still matches them, else null; throws when it cannot tell
+    var held=boardRows && rmCurrent(boardRows.ctx) && Date.now()-boardRows.at<BOARD_ROWS_MAX ? boardRows : null;
+    return held && boardRowsSig(await boardRowsRead(ctx,"item_key,updated_at"))===held.sig ? held.rows : null;
+  }
+  async function boardRowsNow(ctx) {
+    return (await boardRowsKept(ctx)) || boardRowsKeep(ctx,await boardRowsRead(ctx,BOARD_COLS));
+  }
+  // For wf-cc-bridge-v2.js. null = not signed in, or another board: the bridge then reads for itself.
+  window.__wfBoardRows = async function (board) {
+    var ctx=rmScope(); if (!ctx || ctx.board!==board) return null;
+    return Array.from((await boardRowsNow(ctx)).values()).map(deep);
+  };
+
   async function cloudPullInventory(force) {
     if (!syncReady()) return false;
     if (invFlight) return false;   // v221: an upload is checking and writing this row; the next pull reads the result
@@ -5801,7 +5851,7 @@
     if (akTickStop) akTickStop(); akTickStop=null;
     clearInterval(akPoll); akPoll=null;
     clearTimeout(rmT); rmT=null;
-    rmBusy=false; rmBlocked={}; rmErr={}; rmDoneLogged=false; rmFairness=null; rmPlan=null;
+    rmBusy=false; rmBlocked={}; rmErr={}; rmDoneLogged=false; rmFairness=null; boardRows=null;
     akReplyBusy=null; akPollBusy=null; akPushBusy.clear();
     if (window.wf) {
       if (window.wf.banner) window.wf.banner.stop();
@@ -5929,41 +5979,8 @@
     if (row && (!taskObject(row.payload) || TaskData.writeIssue(row.payload))) throw new Error("Roadmap source needs a supported task format");
     return {row:row,current:current};
   }
-  /* v223 (egress): planning reads the whole board in one paged query, not one request per item.
-     A light list of item_key + updated_at comes first; the payloads are downloaded again only when that list
-     differs from the rows already held (or after an hour). Every key is compared, not just the newest time:
-     devices stamp updated_at themselves, so a slow clock must not hide an edit, and a deleted row must show.
+  /* v223 (egress): planning uses the board's kept rows, one paged read instead of one request per item.
      This only plans. rmValidatePublication still reads the one row fresh before each publish. */
-  var rmPlan=null, RM_PLAN_MAX=3600000;
-  async function rmReadRows(ctx,columns) {
-    var rows=new Map(), total=null, PAGE=500;
-    while (true) {
-      var page=await rmQuery(ctx,ctx.client.from("weekly_focus_entries").select(columns,{count:"exact"})
-        .eq("user_id",ctx.owner).eq("board_id",ctx.board)
-        .order("item_key",{ascending:true}).range(rows.size,rows.size+PAGE-1));
-      rmAssertScope(ctx);
-      if (!page || page.error) throw new Error("Roadmap board read failed");
-      if (!Array.isArray(page.data) || !Number.isSafeInteger(page.count) || page.count<0) throw new Error("Unverified Roadmap board row count");
-      if (total===null) total=page.count;
-      if (page.count!==total || rows.size+page.data.length>total) throw new Error("Roadmap board changed during pagination");
-      page.data.forEach(function (row) {
-        if (!taskObject(row) || typeof row.item_key!=="string" || !row.item_key || rows.has(row.item_key)) throw new Error("Invalid Roadmap board row");
-        rows.set(row.item_key,row);
-      });
-      if (rows.size===total) return rows;
-      if (!page.data.length) throw new Error("Incomplete Roadmap board read"); // a short read is never proof of deletion
-    }
-  }
-  function rmRowsSig(rows) {
-    var sig=[]; rows.forEach(function (row,key) { if (rmItemKey(key)) sig.push([key,row.updated_at]); }); return JSON.stringify(sig);
-  }
-  async function rmPlanRows(ctx) {
-    var held=rmPlan && rmCurrent(rmPlan.ctx) && Date.now()-rmPlan.at<RM_PLAN_MAX ? rmPlan : null;
-    if (held && rmRowsSig(await rmReadRows(ctx,"item_key,updated_at"))===held.sig) return held.rows;
-    var rows=await rmReadRows(ctx,"item_key,payload,updated_at");
-    rmPlan={ctx:ctx,at:Date.now(),sig:rmRowsSig(rows),rows:rows};
-    return rows;
-  }
   function rmPlanSource(rows,key) {
     if (!rmItemKey(key) || taskWriteIssue(key) || rmPublicationPending(key)) return null;
     var row=rows.get(key) || null;
@@ -6014,7 +6031,7 @@
     rmBusy = ctx;
     try {
       rmSweepBlank();
-      var rows = await rmPlanRows(ctx);
+      var rows = await boardRowsNow(ctx);
       if (!rmCurrent(ctx) || hub!==akHub || STALE || previewSync || akNotReady()) return;
       var board = ctx.board, seen = rmSeen(ctx), jobs = [], n = 0, q = 0;
       var keys=new Set(Object.keys(entries).filter(rmItemKey));

@@ -36,7 +36,7 @@ function database() {
           const a=q.row||q.filters;
           if(q.range){
             assert.equal(q.method,"read");assert.equal(typeof a.board_id,"string");assert.equal(typeof a.user_id,"string");
-            assert.equal(q.count,"exact");assert.equal(q.columns,"user_id,board_id,item_key,payload");
+            assert.equal(q.count,"exact");assert(["user_id,board_id,item_key,payload,updated_at","item_key,updated_at"].includes(q.columns)); // v224: full read or light list
             assert.deepEqual(q.order,["item_key",{ascending:true}]);
           }
           assert.equal(q.header,"Bearer token-"+a.user_id);

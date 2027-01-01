@@ -66,6 +66,11 @@ about 100 requests, including in hidden tabs. It now works like this:
   because devices stamp `updated_at` themselves, and deletions must show.
 - A read counts only when its exact row total is reached. A failed, short or
   inconsistent read holds the whole tick and never implies a deletion.
+- Since v224 the kept rows are shared with the 15-second sync and the Command
+  Centre bridge (`boardRows` in `js/weekly-focus-app.js`), so one change is
+  normally downloaded once for all three. SQL that edits
+  `weekly_focus_entries` by hand must also set `updated_at`; otherwise open
+  apps may not see the edit for up to an hour.
 - Planning only selects candidates. Rule 3 is unchanged: every send and every
   queued retry still reads its one task row fresh immediately beforehand.
 

@@ -81,7 +81,7 @@ function appFixture(storage=new Map()){
     rmPending:k=>!!(c.outbox["entry:"+k]||c.outbox["del:"+k]),taskReadStoredQueue:()=>({}),
     rmQuery:(ctx,q)=>q,async rmRead(ctx,k){return c.entries[k]?{payload:copy(c.entries[k])}:null;}};
   vm.createContext(c);const part=(a,b)=>appSource.slice(appSource.indexOf(a),appSource.indexOf(b,appSource.indexOf(a)+a.length));
-  for(const [a,b] of [["  function akLocalScope()","  /* ---- OUT:"],["  function akReqId(w)","  function akEdit(w)"],["  function akPurchaseSeq(","  /* ---- badges"],["  var RM_SKIP =","  /* C6:"],["  function rmScope()","  function rmDefer("]])vm.runInContext(part(a,b),c);
+  for(const [a,b] of [["  function akLocalScope()","  /* ---- OUT:"],["  function akReqId(w)","  function akEdit(w)"],["  function akPurchaseSeq(","  /* ---- badges"],["  var RM_SKIP =","  /* C6:"],["  var boardRows=","  async function cloudPullInventory("],["  function rmScope()","  function rmDefer("]])vm.runInContext(part(a,b),c);
   return {c,storage,requests,wishes,switch(owner,board="same"){c.boardScope++;c.session={user:{id:owner},access_token:"token-"+owner};c.cloud.board=board;c.rmBusy=false;c.akReplyBusy=null;c.akPollBusy=null;}};
 }
 test("Roadmap legacy seen history is never used to invent another owner's deletions",async()=>{

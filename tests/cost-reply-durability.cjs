@@ -27,7 +27,7 @@ function fixture(storage=new Map(),scope={owner,board},seed=true){
         if(q.method==="check")return {data:{payload:{meta:copy(remote.get(remoteKey(q.filters.user_id,q.filters.board_id))||{}),targetOrder:copy(orders.get(remoteKey(q.filters.user_id,q.filters.board_id))||[]),u:1,b:184},updated_at:"2026-11-28T00:00:00+00:00"},error:null};
         const o=q.row?.user_id||q.filters.user_id,b=q.row?.board_id||q.filters.board_id;
         assert.equal(q.token,"Bearer token-"+o);
-        if(q.method==="read"){assert.equal(q.count,"exact");assert.equal(q.columns,"user_id,board_id,item_key,payload");assert.deepEqual(q.order,["item_key",{ascending:true}]);}
+        if(q.method==="read"){assert.equal(q.count,"exact");assert.equal(q.columns,"user_id,board_id,item_key,payload,updated_at");assert.deepEqual(q.order,["item_key",{ascending:true}]);}
         const payload=q.method==="read"?{meta:copy(remote.get(remoteKey(o,b))||{}),targetOrder:[],u:1,b:184}:null;
         (q.method==="read"?reads:writes).push(copy(q));
         if(hold?.stage===stage){const gate=hold;hold=null;gate.hit();await gate.wait;}

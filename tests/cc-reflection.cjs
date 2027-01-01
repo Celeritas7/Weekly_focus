@@ -11,7 +11,8 @@ const initial = () => ({
   payload:{active:true, ccActive:false, subtasks:[{id:'leaf',done:false}], notes:'original', extra:{keep:true}}
 });
 function fixture() {
-  const f = {owner:'owner-a', team:'coding', rows:[initial()], writes:[], map:null, hook:null, warnings:[], events:0};
+  const f = {owner:'owner-a', team:'coding', rows:[initial()], writes:[], map:null, hook:null, warnings:[], events:0, downloads:0,
+    document:{readyState:'complete',visibilityState:'visible',addEventListener(k,fn){if(k==='visibilitychange')f.shown=fn;}}};
   const settings = new Map();
   function query(table) {
     let method='select', columns='*', filters=[], body, single=false;
@@ -44,6 +45,7 @@ function fixture() {
           rows.forEach(r=>Object.assign(r,clone(body)));
           return {error:null,data:single?(rows[0]?project(rows[0]):null):null};
         }
+        f.downloads++;
         const rows=f.rows.filter(r=>r.user_id===f.owner && matches(r)).map(project);
         return {error:null,data:single?(rows[0]||null):rows};
       }
@@ -64,10 +66,10 @@ function fixture() {
   }
   const window={__wfSb:{from:query},dispatchEvent(){f.events++;}};
   vm.runInNewContext(source,{
-    window,document:{readyState:'complete'},setInterval:()=>1,setTimeout:()=>1,
+    window,document:f.document,setInterval:fn=>{f.timer=fn;return 1;},setTimeout:()=>1,
     CustomEvent:class{},console:{warn:(...a)=>f.warnings.push(a.map(String).join(' '))}
   });
-  f.sync=()=>window.WF_CC_SYNC.now();
+  f.window=window;f.sync=()=>window.WF_CC_SYNC.now();
   return f;
 }
 test('CC reflection does not overwrite a concurrent task completion or note edit; next pass rereads', async()=>{
@@ -125,4 +127,27 @@ test('an incomplete observation is held rather than issuing an unguarded update'
   assert.equal(f.writes.length,0);
   assert.equal(f.map,null);
   assert.equal(f.events,0);
+});
+test('v224 a hidden tab makes no automatic pass; showing it runs one; a manual pass always runs', async()=>{
+  const f=fixture();f.document.visibilityState='hidden';
+  await f.timer();await f.shown();
+  assert.equal(f.downloads,0);assert.equal(f.events,0);
+  await f.sync();assert.equal(f.downloads,1);
+  f.document.visibilityState='visible';
+  await f.shown();assert.equal(f.downloads,2);await f.timer();assert.equal(f.downloads,3);
+});
+test("v224 the app's kept rows replace the download, and a stale copy still writes nothing", async()=>{
+  const f=fixture(),asked=[];let kept=clone(f.rows);
+  f.window.__wfBoardRows=async b=>{asked.push(b);return kept&&clone(kept);};
+  f.rows[0].payload.notes='edited elsewhere';f.rows[0].updated_at='2026-11-30T00:01:00.000Z';
+  await f.sync();
+  assert.deepEqual(asked,['my_week']);assert.equal(f.downloads,0);
+  assert.equal(f.writes[0].matched,0);assert.equal(f.rows[0].payload.notes,'edited elsewhere');assert.equal(f.events,0);
+  kept=clone(f.rows);await f.sync();
+  assert.equal(f.rows[0].payload.ccActive,true);assert.equal(f.rows[0].payload.notes,'edited elsewhere');assert.equal(f.downloads,0);
+  kept=null;await f.sync();assert.equal(f.downloads,1,'signed out or another board: the bridge reads for itself');
+});
+test('v224 a failed kept-rows read holds the pass', async()=>{
+  const f=fixture();f.window.__wfBoardRows=async()=>{throw Error('offline');};
+  await f.sync();assert.equal(f.downloads,0);assert.equal(f.writes.length,0);assert.equal(f.events,0);assert.equal(f.warnings.length,1);
 });
