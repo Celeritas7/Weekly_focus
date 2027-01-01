@@ -10,22 +10,28 @@ const scopeKey=(prefix,o=owner,b=board)=>prefix+":scope:"+JSON.stringify([o,b]);
 const rowKey=(o,b,k)=>JSON.stringify([o,b,k]);
 const initial=()=>({notes:"keep notes",subtasks:[{id:"leaf",t:"Confirmed title",done:false,u:10,extension:{keep:true}}]});
 function fixture(storage=new Map()){
-  let now=1795910400000,seq=0,hold=null,fault=null;
+  let now=1795910400000,seq=0,stamp=0,hold=null,fault=null;
   const rows=new Map(),reads=[],calls=[],accepted=[],receipts=new Map(),delivered=new Map(),events={};
   class Clock extends Date {constructor(...args){super(...(args.length?args:[now]));}static now(){return now;}}
   const db={
-    seed(k,p,o=owner,b=board){rows.set(rowKey(o,b,k),{user_id:o,board_id:b,item_key:k,payload:copy(p),updated_at:new Clock().toISOString()});},
+    seed(k,p,o=owner,b=board){rows.set(rowKey(o,b,k),{user_id:o,board_id:b,item_key:k,payload:copy(p),updated_at:new Date(now+(++stamp)).toISOString()});}, // every real write stamps a new time
     remove(k=item,o=owner,b=board){rows.delete(rowKey(o,b,k));},
     get(k=item,o=owner,b=board){return rows.get(rowKey(o,b,k));},
     fail(stage,mode,value){fault={stage,mode,value};},
     hold(stage,point="before"){let hit,release;const started=new Promise(r=>hit=r),wait=new Promise(r=>release=r);hold={stage,point,hit,wait};return {started,release};},
     from(table){assert.equal(table,"weekly_focus_entries");const q={filters:{},token:null};
-      const b={select(){return b;},match(p){Object.assign(q.filters,p);return b;},eq(k,v){q.filters[k]=v;return b;},maybeSingle(){return b;},
+      const b={select(columns,o){q.columns=columns;q.count=o&&o.count;return b;},order(k){assert.equal(k,"item_key");return b;},range(a,z){q.range=[a,z];return b;},match(p){Object.assign(q.filters,p);return b;},eq(k,v){q.filters[k]=v;return b;},maybeSingle(){return b;},
         setHeader(k,v){assert.equal(k,"Authorization");q.token=v;return b;},
         then(resolve,reject){return Promise.resolve().then(async()=>{
           assert.equal(q.token,"Bearer token-"+q.filters.user_id);reads.push(copy(q));
           const row=rows.get(rowKey(q.filters.user_id,q.filters.board_id,q.filters.item_key));
-          const result={data:row?copy(row):null,error:null};
+          let result={data:row?copy(row):null,error:null};
+          if(q.range){ // v223: the paged board read used for planning
+            assert.equal(q.count,"exact");const columns=q.columns.split(",");
+            const all=[...rows.values()].filter(r=>r.user_id===q.filters.user_id&&r.board_id===q.filters.board_id).sort((a,z)=>a.item_key<z.item_key?-1:1);
+            result={data:all.slice(q.range[0],q.range[1]+1).map(r=>copy(Object.fromEntries(columns.map(k=>[k,r[k]])))),count:all.length,error:null};
+            if(f.page)result=f.page(result,q)||result;
+          }
           if(hold?.stage==="read"){const h=hold;hold=null;h.hit();await h.wait;}
           if(fault?.stage==="read"){const f=fault;fault=null;if(f.mode==="lost")throw Error("read response lost");return {data:null,error:{message:"read unavailable"}};}
           return result;
@@ -56,7 +62,7 @@ function fixture(storage=new Map()){
     }
   };
   const c={TaskData,TaskEngine,crypto:webcrypto,TextEncoder,Date:Clock,
-    window:{addEventListener(k,fn){(events[k]||=(new Set())).add(fn);},removeEventListener(k,fn){events[k]?.delete(fn);}},document:{addEventListener(){},removeEventListener(){}},
+    window:{addEventListener(k,fn){(events[k]||=(new Set())).add(fn);},removeEventListener(k,fn){events[k]?.delete(fn);}},document:{visibilityState:"visible",addEventListener(){},removeEventListener(){}},
     navigator:{onLine:true},console:{info(){},warn(){}},setTimeout:()=>1,clearTimeout(){},setInterval:()=>1,clearInterval(){},
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)},
     session:{user:{id:owner},access_token:"token-A"},cloud:{board},boardScope:0,sb:db,
@@ -442,4 +448,71 @@ test("R3D cursor resets when board generation changes",async()=>{
   f.db.seed(item,f.c.entries[item],"B");f.db.seed("study:later",f.c.entries["study:later"],"B");
   await f.c.rmSync();assert.equal(attempted.length,50);assert(attempted.every(k=>k===item));
   assert.equal(f.c.rmFairness.ctx.owner,"B");
+});
+
+/* v223 (egress): planning uses one paged board read instead of one request per item. */
+const kinds=f=>({light:f.reads.filter(q=>q.range&&!/payload/.test(q.columns)).length,full:f.reads.filter(q=>q.range&&/payload/.test(q.columns)).length,single:f.reads.filter(q=>!q.range).length});
+const board100=f=>{for(let i=0;i<99;i++){const k="app:n"+String(i).padStart(3,"0"),p={subtasks:[{id:"s",t:"Task "+i,u:10}]};f.db.seed(k,p);f.c.entries[k]=copy(p);}};
+async function settle(f){for(let i=0;i<4;i++)await f.c.rmSync();f.reads.length=0;f.calls.length=0;}
+
+test("v223 a settled 100-item board costs one light request per tick and no payload",async()=>{
+  const f=fixture();board100(f);await f.c.rmSync();
+  assert.deepEqual(kinds(f),{light:0,full:1,single:50},"first tick: one board read, then one fresh read per publish");
+  await settle(f);assert.equal(Object.keys(f.seen()).length,100);
+  for(let i=0;i<5;i++){f.advance(30000);await f.c.rmSync();}
+  assert.deepEqual(kinds(f),{light:5,full:0,single:0});assert.equal(f.calls.length,0);
+});
+
+test("v223 a hidden tab makes no planning reads and catches up when shown",async()=>{
+  const f=fixture();f.c.document.visibilityState="hidden";
+  await f.c.rmSync();assert.equal(f.reads.length,0);assert.equal(f.calls.length,0);assert.equal(f.c.rmBusy,false);
+  f.c.document.visibilityState="visible";await f.c.rmSync();assert.equal(f.calls.length,1);
+});
+
+test("v223 one edit is published, even when stamped by a slow clock",async()=>{
+  const f=fixture();board100(f);await settle(f);
+  const k="app:n042",p={subtasks:[{id:"s",t:"Edited elsewhere",u:20}]};
+  f.advance(-86400000);f.db.seed(k,p);f.advance(86400000);
+  await f.c.rmSync();
+  assert.deepEqual(kinds(f),{light:1,full:1,single:1});
+  assert.equal(f.calls.length,1);assert.equal(f.calls[0].p.payload.title,"Edited elsewhere");
+});
+
+test("v223 a deleted row is noticed although the newest time is unchanged",async()=>{
+  const f=fixture();board100(f);await settle(f);f.db.remove("app:n042");
+  await f.c.rmSync();
+  assert.equal(f.calls.length,1);assert.equal(f.calls[0].p.src_addr.item_key,"app:n042");assert.equal(f.calls[0].p.payload.del,true);
+});
+
+test("v223 held and failed work is retried from the kept rows without another payload download",async()=>{
+  const f=fixture();f.db.fail("publish","reject");await f.c.rmSync();
+  assert.deepEqual(f.seen(),{});f.reads.length=0;
+  await f.c.rmSync();
+  assert.equal(Object.keys(f.seen()).length,1);assert.deepEqual(kinds(f),{light:1,full:0,single:1});
+});
+
+test("v223 kept rows never replace the fresh read before a publish",async()=>{
+  const f=fixture();f.db.fail("publish","reject");await f.c.rmSync();f.calls.length=0;
+  // The cloud changes after the light list is answered: the kept row is now old.
+  const gate=f.db.hold("read"),sync=f.c.rmSync();await gate.started;
+  const newer=initial();newer.subtasks[0].t="Newer";newer.subtasks[0].u=40;f.advance();f.db.seed(item,newer);
+  gate.release();await sync;assert.equal(f.calls.length,0);
+  await f.c.rmSync();assert.equal(f.calls.at(-1).p.payload.title,"Newer");
+});
+
+test("v223 boards over one page are read whole; partial or inconsistent pages never become deletions",async()=>{
+  const f=fixture();for(let i=0;i<620;i++)f.db.seed("zz:"+i,{});
+  f.db.seed("study:last",{subtasks:[{id:"s",t:"Second page",u:5}]});f.db.seed("app:aaa",{subtasks:[{id:"s",t:"First page",u:5}]});
+  f.c.entries["study:last"]={};f.c.entries["app:aaa"]={};
+  await f.c.rmSync();assert.equal(f.reads.filter(q=>q.range).length,2);assert.equal(f.calls.length,3);
+  for(const page of [r=>({...r,data:[]}),r=>({...r,count:null}),(r,q)=>q.range[0]?{...r,count:r.count-1}:r,r=>({...r,data:[r.data[0],r.data[0]]}),()=>({data:null,error:{message:"down"}})]){
+    f.calls.length=0;f.c.rmPlan=null;f.page=page;await f.c.rmSync();assert.equal(f.calls.length,0);assert.equal(f.c.rmPlan,null);
+  }
+  f.page=null;await f.c.rmSync();assert.equal(f.calls.length,0);
+});
+
+test("v223 kept rows expire after an hour and never cross accounts or boards",async()=>{
+  const f=fixture();await settle(f);f.advance(3600001);await f.c.rmSync();assert.deepEqual(kinds(f),{light:0,full:1,single:0});
+  f.reads.length=0;f.switch("B");await f.c.rmSync();
+  assert.deepEqual(kinds(f),{light:0,full:1,single:0});assert.equal(f.reads[0].filters.user_id,"B");assert.equal(f.calls.length,0);
 });

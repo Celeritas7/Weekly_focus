@@ -62,7 +62,9 @@ test("refused replay preserves the owned request instead of silently dropping it
 });
 function appFixture(storage=new Map()){
   const requests=[],wishes=[];const c={console:{info(){},warn(){}},localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))},
-    navigator:{onLine:true},session:{user:{id:"A"},access_token:"token-A"},cloud:{board:"same"},boardScope:0,sb:{},STALE:false,
+    navigator:{onLine:true},session:{user:{id:"A"},access_token:"token-A"},cloud:{board:"same"},boardScope:0,STALE:false,document:{visibilityState:"visible"},
+    sb:{from(){const q={select:()=>q,eq:()=>q,order:()=>q,range:()=>q,setHeader:()=>q,then(ok,bad){ // v223: the paged board read
+      const data=Object.keys(c.entries).sort().map(k=>({item_key:k,payload:copy(c.entries[k]),updated_at:"t"}));return Promise.resolve({data,count:data.length,error:null}).then(ok,bad);}};return q;}},
     entries:{},outbox:{},window:{},meta:{wish:wishes},entryReadApplied:0,entryReadStarted:0,previewSync:null,TaskData,deep:copy,
     signedIn:()=>!!c.session,offlineKnown:()=>false,storedUid:()=>null,akNotReady:()=>"",
     akHub:{async publish(p){
@@ -77,7 +79,7 @@ function appFixture(storage=new Map()){
     taskObject:x=>!!x&&typeof x==="object"&&!Array.isArray(x),rmSame:(a,b)=>TaskData.canonical(a)===TaskData.canonical(b),
     taskFencePulls(){c.entryReadApplied=++c.entryReadStarted;},
     rmPending:k=>!!(c.outbox["entry:"+k]||c.outbox["del:"+k]),taskReadStoredQueue:()=>({}),
-    async rmRead(ctx,k){return c.entries[k]?{payload:copy(c.entries[k])}:null;}};
+    rmQuery:(ctx,q)=>q,async rmRead(ctx,k){return c.entries[k]?{payload:copy(c.entries[k])}:null;}};
   vm.createContext(c);const part=(a,b)=>appSource.slice(appSource.indexOf(a),appSource.indexOf(b,appSource.indexOf(a)+a.length));
   for(const [a,b] of [["  function akLocalScope()","  /* ---- OUT:"],["  function akReqId(w)","  function akEdit(w)"],["  function akPurchaseSeq(","  /* ---- badges"],["  var RM_SKIP =","  /* C6:"],["  function rmScope()","  function rmDefer("]])vm.runInContext(part(a,b),c);
   return {c,storage,requests,wishes,switch(owner,board="same"){c.boardScope++;c.session={user:{id:owner},access_token:"token-"+owner};c.cloud.board=board;c.rmBusy=false;c.akReplyBusy=null;c.akPollBusy=null;}};
