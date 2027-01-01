@@ -230,7 +230,7 @@ function countedWeekPull(response){
   return {from(table){
     assert.equal(table,"weekly_focus_entries");const filters={};let header=null;
     const q={
-      select(columns,opts){assert.equal(columns,"user_id,board_id,item_key,payload");assert.equal(opts.count,"exact");return q;},
+      select(columns,opts){assert.equal(columns,"user_id,board_id,item_key,payload,updated_at");assert.equal(opts.count,"exact");return q;},
       eq(k,v){filters[k]=v;return q;},
       order(k,opts){assert.equal(k,"item_key");assert.equal(opts.ascending,true);return q;},
       range(from,to){assert.equal(from,0);assert.equal(to,499);return q;},

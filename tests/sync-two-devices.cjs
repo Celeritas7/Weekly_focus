@@ -11,8 +11,8 @@ const jsonb=x=>Array.isArray(x)?x.map(jsonb):x&&typeof x==="object"?Object.fromE
 
 function cloud(){
   const rows=new Map(),pk=(t,r)=>JSON.stringify([t,r.user_id,r.board_id,t==="weekly_focus_entries"?r.item_key:null]);
-  let before=null,lose=false;const log=[];
-  return {rows,log,
+  let before=null,lose=false,down=false;const log=[],pulls=[];
+  return {rows,log,pulls,offline(x){down=x;},drop(t,r){rows.delete(pk(t,r));},
     beforeWrite(fn){before=fn;},loseNext(){lose=true;},
     put(t,r){rows.set(pk(t,r),copy(r));},get(t,r){return copy(rows.get(pk(t,r)));},
     from(table){
@@ -28,9 +28,13 @@ function cloud(){
         if(q.op!=="read"&&lose){lose=false;throw Error("response lost");}
         const count=out.length;if(q.range)out=out.slice(q.range[0],q.range[1]+1);if(q.limit)out=out.slice(0,q.limit);
         out=copy(out);
+        if(q.op==="read"&&q.range&&table==="weekly_focus_entries"){
+          pulls.push(/payload/.test(q.cols)?"full":"light");if(down)throw Error("offline");
+          out=out.map(r=>Object.fromEntries(q.cols.split(",").map(k=>[k,r[k]])));
+        }
         return {data:q.single?(out[0]||null):q.op==="read"||q.returning?out:null,count,error:null};
       };
-      const b={select(_,o){q.returning=true;q.count=o&&o.count;return b;},eq(k,v){q.where[k]=v;return b;},is(k,v){q.where[k]=v;return b;},
+      const b={select(cols,o){q.cols=cols;q.returning=true;q.count=o&&o.count;return b;},eq(k,v){q.where[k]=v;return b;},is(k,v){q.where[k]=v;return b;},
         match(m){Object.assign(q.where,m);return b;},order(){return b;},range(a,z){q.range=[a,z];return b;},limit(n){q.limit=n;return b;},
         maybeSingle(){q.single=true;return b;},setHeader(){return b;},
         upsert(r,o){q.op="upsert";q.row=copy(r);q.opts=o||{};return b;},update(r){q.op="update";q.row=copy(r);return b;},delete(){q.op="delete";return b;},
@@ -262,4 +266,57 @@ test("the Vault form saves only what was changed in it",()=>{
   assert.deepEqual(r,{f:{t:"Bank 2",holder:"H",branch:"Main",x:[{l:"A",v:"1",s:0},{l:"B",v:"2",s:0}]},fold:"Money"});
   const cleared=copy(c.vmMerge(["t","holder","branch"],norm,now,{f:{t:"Bank",holder:"H",branch:""},fold:"Money"},now));
   assert.equal(cleared.f.branch,"");assert.equal(cleared.f.x,undefined);
+});
+
+/* v224 (egress): an unchanged board is not downloaded again, and the kept copy behaves exactly like a fresh one. */
+const view=d=>copy({entries:d.c.entries,meta:d.c.meta,order:d.c.targetOrder,outbox:d.pending(),conf:d.c.CONF});
+const since=(db,fn)=>{db.pulls.length=0;return fn().then(()=>db.pulls.slice());};
+test("v224 repeated refreshes of an unchanged board download only the light list and change nothing",async()=>{
+  const {db,phone}=await pair();await phone.pull();const was=view(phone),writes=db.log.length;
+  assert.deepEqual(await since(db,async()=>{for(let i=0;i<4;i++)await phone.pull();}),["light","light","light","light"]);
+  assert.deepEqual(view(phone),was);assert.equal(db.log.length,writes);
+});
+test("v224 another device's edit is downloaded once, even from a slow clock, and then kept",async()=>{
+  const {db,phone,laptop}=await pair({skew:-86400000});await phone.pull();
+  laptop.board(m=>{m.wish[0].t="Brown rice";});await laptop.settle();
+  assert.deepEqual(await since(db,()=>phone.pull()),["light","full"]);
+  assert.equal(phone.c.meta.wish[0].t,"Brown rice");
+  assert.deepEqual(await since(db,()=>phone.pull()),["light"]);
+});
+test("v224 a row deleted elsewhere disappears although no time changed",async()=>{
+  const {db,phone}=await pair(),row={user_id:"A",board_id:"b",item_key:"app:two",updated_at:at,payload:{notes:"x",subtasks:[]}};
+  db.put(E,row);await phone.pull();assert(phone.c.entries["app:two"]);
+  db.drop(E,row);assert.deepEqual(await since(db,()=>phone.pull()),["light","full"]);assert(!phone.c.entries["app:two"]);
+});
+test("v224 kept rows give the same result as a fresh download, with edits waiting to be sent",async()=>{
+  const results=[];
+  for(const fresh of [false,true]){
+    const {db,phone}=await pair();await phone.pull();phone.online(false);
+    phone.board(m=>{m.wish.push({id:"w9",t:"Unsent"});m.wish.splice(0,1);});
+    phone.note("__timeline","notes",[{id:"n1",t:"first"},{id:"n2",t:"Unsent note"}]);
+    phone.online(true);if(fresh)phone.c.boardRows=null;
+    assert.deepEqual(await since(db,()=>phone.c.cloudPullEntries()),[fresh?"full":"light"]);
+    assert.deepEqual(ids(copy(phone.c.meta.wish)),["w2","w9"]);assert(phone.pending().length>0);
+    await phone.sync();assert.deepEqual(phone.pending(),[]);
+    assert.deepEqual(ids(db.board().meta.wish),["w2","w9"]);assert.deepEqual(ids(db.entry("__timeline").notes),["n1","n2"]);
+    results.push({wish:db.board().meta.wish,notes:db.entry("__timeline").notes,local:copy(phone.c.meta),order:copy(phone.c.targetOrder)});
+  }
+  assert.deepEqual(results[0],results[1]);
+});
+test("v224 using the board never edits the kept rows",async()=>{
+  const {db,phone}=await pair();await phone.pull();const kept=()=>copy([...phone.c.boardRows.rows.values()]),was=kept();
+  phone.online(false);phone.board(m=>{m.wish[0].t="Local only";m.goals.push({id:"g9"});});phone.c.entries["__timeline"].notes.push({id:"local"});
+  const handed=await phone.c.window.__wfBoardRows("b");handed[0].payload.extra=true;
+  phone.online(true);await phone.c.cloudPullEntries();phone.c.meta.wish.length=0;phone.c.entries["__inbox"].items.length=0;
+  assert.deepEqual(kept(),was);assert(db.pulls.length>0);
+});
+test("v224 a failed light list holds the refresh and keeps the view",async()=>{
+  const {db,phone}=await pair();await phone.pull();const was=view(phone);
+  db.offline(true);assert.equal(await phone.c.cloudPullEntries(),false);assert.deepEqual(view(phone),was);
+  db.offline(false);assert.equal(await phone.c.cloudPullEntries(),true);
+});
+test("v224 the Command Centre link shares the kept rows, only for the signed-in board",async()=>{
+  const {db,phone}=await pair();await phone.pull();const rows=phone.c.window.__wfBoardRows;
+  assert.deepEqual(await since(db,async()=>{const got=copy(await rows("b"));assert.equal(got.length,3);assert(got.every(r=>r.user_id==="A"&&r.updated_at&&r.payload));}),["light"]);
+  assert.deepEqual(await since(db,async()=>{assert.equal(await rows("other"),null);phone.c.session=null;phone.c.signedIn=()=>false;assert.equal(await rows("b"),null);}),[]);
 });
