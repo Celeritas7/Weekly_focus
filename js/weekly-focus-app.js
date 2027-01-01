@@ -26,7 +26,7 @@
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function nowISO() { return new Date().toISOString(); }
-  var APP_BUILD = "v222", BUILD_N = 222;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
+  var APP_BUILD = "v223", BUILD_N = 223;   // v105: shown in the Cloud panel; compared with sw.js on the server and with the board row (old-build guard)
 
   /* ---------------- ring builder ---------------- */
   function ringSVG(pct, size, sw, cls) {
@@ -5801,7 +5801,7 @@
     if (akTickStop) akTickStop(); akTickStop=null;
     clearInterval(akPoll); akPoll=null;
     clearTimeout(rmT); rmT=null;
-    rmBusy=false; rmBlocked={}; rmErr={}; rmDoneLogged=false; rmFairness=null;
+    rmBusy=false; rmBlocked={}; rmErr={}; rmDoneLogged=false; rmFairness=null; rmPlan=null;
     akReplyBusy=null; akPollBusy=null; akPushBusy.clear();
     if (window.wf) {
       if (window.wf.banner) window.wf.banner.stop();
@@ -5929,6 +5929,47 @@
     if (row && (!taskObject(row.payload) || TaskData.writeIssue(row.payload))) throw new Error("Roadmap source needs a supported task format");
     return {row:row,current:current};
   }
+  /* v223 (egress): planning reads the whole board in one paged query, not one request per item.
+     A light list of item_key + updated_at comes first; the payloads are downloaded again only when that list
+     differs from the rows already held (or after an hour). Every key is compared, not just the newest time:
+     devices stamp updated_at themselves, so a slow clock must not hide an edit, and a deleted row must show.
+     This only plans. rmValidatePublication still reads the one row fresh before each publish. */
+  var rmPlan=null, RM_PLAN_MAX=3600000;
+  async function rmReadRows(ctx,columns) {
+    var rows=new Map(), total=null, PAGE=500;
+    while (true) {
+      var page=await rmQuery(ctx,ctx.client.from("weekly_focus_entries").select(columns,{count:"exact"})
+        .eq("user_id",ctx.owner).eq("board_id",ctx.board)
+        .order("item_key",{ascending:true}).range(rows.size,rows.size+PAGE-1));
+      rmAssertScope(ctx);
+      if (!page || page.error) throw new Error("Roadmap board read failed");
+      if (!Array.isArray(page.data) || !Number.isSafeInteger(page.count) || page.count<0) throw new Error("Unverified Roadmap board row count");
+      if (total===null) total=page.count;
+      if (page.count!==total || rows.size+page.data.length>total) throw new Error("Roadmap board changed during pagination");
+      page.data.forEach(function (row) {
+        if (!taskObject(row) || typeof row.item_key!=="string" || !row.item_key || rows.has(row.item_key)) throw new Error("Invalid Roadmap board row");
+        rows.set(row.item_key,row);
+      });
+      if (rows.size===total) return rows;
+      if (!page.data.length) throw new Error("Incomplete Roadmap board read"); // a short read is never proof of deletion
+    }
+  }
+  function rmRowsSig(rows) {
+    var sig=[]; rows.forEach(function (row,key) { if (rmItemKey(key)) sig.push([key,row.updated_at]); }); return JSON.stringify(sig);
+  }
+  async function rmPlanRows(ctx) {
+    var held=rmPlan && rmCurrent(rmPlan.ctx) && Date.now()-rmPlan.at<RM_PLAN_MAX ? rmPlan : null;
+    if (held && rmRowsSig(await rmReadRows(ctx,"item_key,updated_at"))===held.sig) return held.rows;
+    var rows=await rmReadRows(ctx,"item_key,payload,updated_at");
+    rmPlan={ctx:ctx,at:Date.now(),sig:rmRowsSig(rows),rows:rows};
+    return rows;
+  }
+  function rmPlanSource(rows,key) {
+    if (!rmItemKey(key) || taskWriteIssue(key) || rmPublicationPending(key)) return null;
+    var row=rows.get(key) || null;
+    if (row && (!taskObject(row.payload) || TaskData.writeIssue(row.payload))) throw new Error("Roadmap source needs a supported task format");
+    return {row:row};
+  }
   function rmProjection(ctx,key,id,row,seen) {
     var found=normSubs(row && row.payload.subtasks).find(function (s) { return String(s.id)===String(id); });
     if (found && String(found.t || "").trim()) return rmPayload(found);
@@ -5969,16 +6010,19 @@
   async function rmSync() {
     var ctx=rmScope(),hub=akHub;
     if (!ctx || !hub || rmBusy || STALE || akNotReady()) return;
+    if (document.visibilityState === "hidden") return; // v223: no planning reads in the background; showing the tab runs a tick
     rmBusy = ctx;
     try {
       rmSweepBlank();
+      var rows = await rmPlanRows(ctx);
+      if (!rmCurrent(ctx) || hub!==akHub || STALE || previewSync || akNotReady()) return;
       var board = ctx.board, seen = rmSeen(ctx), jobs = [], n = 0, q = 0;
       var keys=new Set(Object.keys(entries).filter(rmItemKey));
       Object.keys(seen).forEach(function (key) { keys.add(seen[key].k); });
       for (var k of keys) {
         if (!rmCurrent(ctx) || hub!==akHub) return;
         try {
-          var source=await rmReadPublication(ctx,k);
+          var source=rmPlanSource(rows,k);
           if (!source) continue;
           var ids=new Set(normSubs(source.row && source.row.payload.subtasks).map(function (s) { return String(s.id); }));
           Object.keys(seen).forEach(function (key) { var o=seen[key]; if (o.k===k) ids.add(String((o.source || o.p).id)); });

@@ -28,8 +28,9 @@ history.
 The outgoing `wf` → `rm` / `task.upsert` path now follows these rules:
 
 1. Candidate item addresses come from the local board and scoped publication
-   history. Content comes from a fresh `rmRead()` of the authoritative task
-   row, using the captured account, board and bearer credential. Local
+   history. Since v223 planning content comes from one paged read of the
+   board (see "Planning reads" below), using the captured account, board and
+   bearer credential; before v223 it was one `rmRead()` per item. Local
    snapshots are never the publication payload or evidence of deletion.
 2. An in-memory or durably stored ordinary task upsert/delete holds that
    item. Read-only/unsupported task formats, stale builds, source read
@@ -52,6 +53,21 @@ The outgoing `wf` → `rm` / `task.upsert` path now follows these rules:
 The validation and acceptance hooks are mandatory for this WF Roadmap path.
 A new transport paired with an older app bundle holds task publications when
 the hooks are missing. Cost publication keeps its existing contract.
+
+## Planning reads (v223)
+
+`rmSync()` used to read every task row separately on each 30-second tick,
+about 100 requests, including in hidden tabs. It now works like this:
+
+- A hidden tab does no planning. Showing the tab runs a tick at once.
+- A paged list of `item_key` and `updated_at` is compared with the rows held
+  in memory. Payloads are downloaded, in one paged query, only when that list
+  differs, when nothing is held, or after an hour. Every key is compared
+  because devices stamp `updated_at` themselves, and deletions must show.
+- A read counts only when its exact row total is reached. A failed, short or
+  inconsistent read holds the whole tick and never implies a deletion.
+- Planning only selects candidates. Rule 3 is unchanged: every send and every
+  queued retry still reads its one task row fresh immediately beforehand.
 
 ## Durable evidence and stable deletion
 
@@ -141,7 +157,7 @@ jobs must pass on the exact final PR head before manual merge.
 
 ## Remaining limits and handoff
 
-- Fresh point reads add requests during publication planning and retries.
+- Fresh point reads add one request per publication attempt and retry.
   Offline task edits remain available; outward publication waits for cloud
   confirmation. At most 50 planned publications are attempted per tick.
 - Source and accepted evidence use additional device storage. Stale or
